@@ -90,11 +90,15 @@ pub enum Refused {
 }
 
 /// Why [`Exec::calibrate_dispatch_costs`](crate::Exec::calibrate_dispatch_costs)
-/// installed no row.
+/// installed no row, or why
+/// [`Exec::profile_dispatch_costs`](crate::Exec::profile_dispatch_costs)
+/// returned no profile.
 ///
 /// Every variant leaves the pool's table as it was: nothing is installed, no
 /// partial row either, and [`Pool::dispatch_costs`](crate::Pool::dispatch_costs)
-/// returns what it returned before the call.
+/// returns what it returned before the call. A profile never installs
+/// anything, so it never returns `AlreadyCalibrated`, `ExplicitCosts` or
+/// `Rejected`.
 ///
 /// The enum is `#[non_exhaustive]`: match with a wildcard arm.
 ///
@@ -129,13 +133,22 @@ pub enum CalibrationError {
     /// section ran.
     #[error("a calibration needs a budget of at least {needed:?}")]
     BudgetTooSmall {
-        /// The smallest budget this token's ladder accepts.
+        /// The smallest budget this token's ladder (or the requested profile)
+        /// accepts.
         needed: core::time::Duration,
     },
     /// The budget ran out before the measurement at `width` finished.
     #[error("the calibration budget ran out while measuring width {width}")]
     BudgetExhausted {
-        /// The ladder width that was being measured.
+        /// The ladder (or profile) width that was being measured.
+        width: core::num::NonZeroUsize,
+    },
+    /// A profile width is outside `2..=budget` or not above the width before
+    /// it: the widths must be strictly increasing. Refused before any section
+    /// ran.
+    #[error("profile width {width} is below 2, above the token's budget or out of order")]
+    InvalidWidth {
+        /// The first width that failed.
         width: core::num::NonZeroUsize,
     },
     /// [`Exec::team`](crate::Exec::team) could not reserve the members

@@ -265,7 +265,13 @@ impl Awake {
         if self.calibrated_team.get().is_some() {
             return Err(CalibrationError::AlreadyCalibrated);
         }
-        Ok(self.costs.team_row())
+        Ok(self.built_team_row())
+    }
+
+    /// The team row the pool was built with, whatever was calibrated since: the
+    /// row a measurement sizes its batches from.
+    pub(crate) fn built_team_row(&self) -> &WidthCosts {
+        self.costs.team_row()
     }
 
     /// Installs a calibrated team row; `AlreadyCalibrated` if another call won.

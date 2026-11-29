@@ -22,6 +22,15 @@ All notable changes to `threadteam` are recorded here. The format follows
   nothing. `Exec::serial()`, a token of one slot and a pool built with `PoolBuilder::dispatch_costs` fail without
   touching the table. Only the team row is replaced; the default rows are unchanged, and every team-priced read takes
   the effective row once per decision.
+- `Exec::profile_dispatch_costs(widths, budget)`, `DispatchProfile`, `DispatchPoint`, `DispatchSample` and
+  `CalibrationError::InvalidWidth`: measures, at each requested width (strictly increasing in `2..=budget`), the
+  calibration's flat section and a tree split: a balanced binary tree of two-way `fork_sized` over the whole token
+  with that many leaves, each node splitting its leaves in half and its slots in proportion, loaded leaves minus the
+  load once. Per shape and width a warm-up and 9 batches; the estimate is their minimum (interference only adds
+  time), with the median kept for diagnosis, bounded by the wall-time `budget` as the calibration is. The token path
+  is the calibration's. Opt-in and measure-only: it installs nothing, so the table and the default rows are
+  unchanged, it runs after a calibration and on a pool built with `PoolBuilder::dispatch_costs`, and a measured value
+  is returned as it is (no acceptance band).
 
 ### Changed
 

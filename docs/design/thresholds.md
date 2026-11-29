@@ -294,6 +294,9 @@ impl Exec<'_> {
     pub fn width_for(&self, estimate: Duration, sections: u32) -> NonZeroUsize;
     // One-shot measurement of the team row, installed for every team-priced read of the pool (#92).
     pub fn calibrate_dispatch_costs(&mut self, budget: Duration) -> Result<WidthCosts, CalibrationError>;
+    // Measure-only profile of the flat section and of a balanced tree split at chosen widths; installs nothing.
+    pub fn profile_dispatch_costs(&mut self, widths: &[NonZeroUsize], budget: Duration)
+        -> Result<DispatchProfile, CalibrationError>;  // points(): width, flat and tree DispatchSample { min, median }
 }
 impl TeamExec<'_> { dispatch_cost, pays, width_for, dispatch_costs() }
 pub fn pays_at(estimate: Duration, sections: u32, dispatch_cost: Duration) -> bool;
@@ -332,6 +335,16 @@ budget 64). Section 3.6 keeps the historical reason for the earlier flat model; 
 row with anchors to width 64. A host that is not measured gets the
 flat generic row (team 3, in pool 15, outside 40 microseconds at the anchors 2, 4 and 6, and the width proportion
 above), which errs towards staying serial.
+
+`profile_dispatch_costs` answers what the four-anchor team row cannot: the measured value at each width a caller
+chooses among, and the cost of a nested tree split. Per requested width `w` it times two shapes, each loaded with
+10 us per share minus those 10 us: **flat**, the calibration's `limit(w).for_ranges(w, 1, ..)` on a team token, and
+**tree**, a balanced binary tree over the whole token (budget `B`) with `w` leaves, where a node of `t > 1` leaves
+and `s` slots forks `fork_sized(&[l_s, s - l_s], ..)` with `t / 2` leaves on the left and
+`l_s = (s / t) * (t / 2) + min(s % t, t / 2)`, so each leaf gets `B / w` or one more slot; the leaves run in
+parallel and the load counts once. The statistic is the minimum of the 9 batch means (interference only adds time),
+with their median returned beside it for diagnosis; the calibration keeps the median. The budget, the warm-up, the
+token path and the errors are the calibration's, over both shapes; nothing is installed or rejected.
 
 faer: `ParShape::Team(n, DispatchCosts)` carries the costs of its token (copied by `Par::shape`);
 `ParShape::dispatch_cost(width)` and `pays(estimate, sections, width)` delegate to threadteam for team shapes.

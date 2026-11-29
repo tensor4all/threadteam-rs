@@ -73,7 +73,7 @@ pub use cost::{
     HostClass, SplitCost, TransferRate, WidthCosts, PAYS,
 };
 pub use error::{CalibrationError, Error, Refused};
-pub use exec::Exec;
+pub use exec::{DispatchPoint, DispatchProfile, DispatchSample, Exec};
 #[cfg(loom)]
 #[doc(hidden)]
 pub use park::Parker;

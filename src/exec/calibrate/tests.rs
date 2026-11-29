@@ -2,7 +2,7 @@
 //! is decided by the sampler, never by the wall clock, except the one smoke
 //! test, which accepts any outcome.
 
-use super::{Sampler, K, LOAD_NS};
+use super::{tree_section, tree_shares, Sampler, Shape, K, LOAD_NS};
 use crate::cost::{pays_at, width_for_by, DispatchCosts, DispatchKind, SplitCost, WidthCosts};
 use crate::error::CalibrationError;
 use crate::team::TeamExec;
@@ -74,7 +74,13 @@ impl<F: Fn(usize) -> i64> Sampler for Scripted<F> {
         self.clock
     }
 
-    fn batch(&mut self, _token: &mut Exec<'_>, width: NonZeroUsize, iters: u32) -> Duration {
+    fn batch(
+        &mut self,
+        _token: &mut Exec<'_>,
+        _shape: Shape,
+        width: NonZeroUsize,
+        iters: u32,
+    ) -> Duration {
         self.batches += 1;
         if self.exhaust_at == Some(width.get()) {
             self.clock = Duration::MAX;
@@ -523,4 +529,262 @@ fn a_real_calibration_installs_what_it_returns_or_nothing() {
         .exec(4)
         .calibrate_dispatch_costs(Duration::from_millis(300));
     installs(team.pool(), r);
+}
+
+/// Sections of `shape` at `width` that cost `LOAD_NS + overhead(shape, width,
+/// k)` each in the `k`-th batch of that shape and width (the warm-up is
+/// `k = 0`), on a clock that stands still unless `exhaust_at` names a shape and
+/// width, whose first batch moves it past every budget.
+struct Shaped<F> {
+    overhead: F,
+    exhaust_at: Option<(Shape, usize)>,
+    /// Every batch run, in order.
+    ran: Vec<(Shape, usize)>,
+    clock: Duration,
+}
+
+fn shaped<F: Fn(Shape, usize, usize) -> i64>(overhead: F) -> Shaped<F> {
+    Shaped {
+        overhead,
+        exhaust_at: None,
+        ran: Vec::new(),
+        clock: Duration::ZERO,
+    }
+}
+
+impl<F: Fn(Shape, usize, usize) -> i64> Sampler for Shaped<F> {
+    fn elapsed(&self) -> Duration {
+        self.clock
+    }
+
+    fn batch(
+        &mut self,
+        _token: &mut Exec<'_>,
+        shape: Shape,
+        width: NonZeroUsize,
+        iters: u32,
+    ) -> Duration {
+        let key = (shape, width.get());
+        let k = self.ran.iter().filter(|&&r| r == key).count();
+        self.ran.push(key);
+        if self.exhaust_at == Some(key) {
+            self.clock = Duration::MAX;
+        }
+        let per = (LOAD_NS as i64 + (self.overhead)(shape, width.get(), k)).max(0) as u64;
+        Duration::from_nanos(per * u64::from(iters))
+    }
+}
+
+/// The timed batches in run order: smallest 10, middle 50 above the base.
+const SPREAD: [i64; 9] = [50, 10, 90, 30, 70, 20, 80, 40, 60];
+
+fn base(shape: Shape, w: usize) -> i64 {
+    match shape {
+        Shape::Flat => 1000 * w as i64,
+        Shape::Tree => 3000 * w as i64,
+    }
+}
+
+/// Batch `k` of a (shape, width): a slow warm-up, then [`SPREAD`] above the base.
+fn spread(shape: Shape, w: usize, k: usize) -> i64 {
+    base(shape, w) + if k == 0 { 1_000_000 } else { SPREAD[k - 1] }
+}
+
+fn widths(ws: &[usize]) -> Vec<NonZeroUsize> {
+    ws.iter().map(|&w| nz(w)).collect()
+}
+
+/// The estimate is the smallest timed batch and the diagnostic the middle one,
+/// for both shapes; points come back in request order.
+#[test]
+fn a_profile_reports_the_minimum_and_the_median_in_request_order() {
+    let pool = pool(4);
+    let mut exec = Exec::new(&pool, 4).unwrap();
+    let profile = exec
+        .profile_by(&widths(&[2, 3, 4]), BUDGET, &mut shaped(spread))
+        .unwrap();
+    let sample = |shape, w| super::DispatchSample {
+        min: ns(base(shape, w) + 10),
+        median: ns(base(shape, w) + 50),
+    };
+    let expected: Vec<_> = [2, 3, 4]
+        .into_iter()
+        .map(|w| super::DispatchPoint {
+            width: nz(w),
+            flat: sample(Shape::Flat, w),
+            tree: sample(Shape::Tree, w),
+        })
+        .collect();
+    assert_eq!(profile.points(), &expected[..]);
+
+    let mut s = shaped(spread);
+    let empty = exec.profile_by(&[], BUDGET, &mut s).unwrap();
+    assert!(empty.points().is_empty());
+    assert!(s.ran.is_empty(), "an empty profile ran a batch");
+}
+
+/// Widths outside `2..=budget` or out of order are refused before any batch.
+#[test]
+fn a_profile_refuses_invalid_widths() {
+    let pool = pool(4);
+    let mut exec = Exec::new(&pool, 4).unwrap();
+    let mut s = shaped(spread);
+    for (ws, width) in [(&[1, 2][..], 1), (&[2, 5], 5), (&[2, 2], 2), (&[4, 2], 2)] {
+        let r = exec.profile_by(&widths(ws), BUDGET, &mut s);
+        assert_eq!(
+            r,
+            Err(CalibrationError::InvalidWidth { width: nz(width) }),
+            "{ws:?}"
+        );
+    }
+    assert!(s.ran.is_empty());
+}
+
+/// Serial tokens, too small a budget and a deadline mid-profile: the errors of
+/// the calibration, with the minimum taken over both shapes.
+#[test]
+fn a_profile_is_bounded_by_its_budget() {
+    let pool = pool(4);
+    let mut exec = Exec::new(&pool, 4).unwrap();
+    let mut s = shaped(spread);
+    let two = widths(&[2]);
+    assert_eq!(
+        Exec::serial().profile_by(&two, BUDGET, &mut s),
+        Err(CalibrationError::Serial)
+    );
+    assert_eq!(
+        Exec::new(&pool, 1)
+            .unwrap()
+            .profile_by(&two, BUDGET, &mut s),
+        Err(CalibrationError::Serial)
+    );
+
+    // The calibration's ladder of a budget-4 token is [2, 4]: a profile of
+    // both shapes there needs twice its minimum.
+    let Err(CalibrationError::BudgetTooSmall { needed: ladder }) = Exec::new(&self::pool(4), 4)
+        .unwrap()
+        .calibrate_by(Duration::ZERO, &mut scripted(|_| 100))
+    else {
+        panic!("a zero budget is too small");
+    };
+    let ws = widths(&[2, 4]);
+    let needed = 2 * ladder;
+    let r = exec.profile_by(&ws, needed - Duration::from_nanos(1), &mut s);
+    assert_eq!(r, Err(CalibrationError::BudgetTooSmall { needed }));
+    assert!(s.ran.is_empty(), "a refused profile ran a batch");
+    assert!(exec.profile_by(&ws, needed, &mut s).is_ok());
+
+    for (shape, width) in [(Shape::Flat, 2), (Shape::Tree, 4)] {
+        let mut s = Shaped {
+            exhaust_at: Some((shape, width)),
+            ..shaped(spread)
+        };
+        let r = exec.profile_by(&ws, BUDGET, &mut s);
+        assert_eq!(
+            r,
+            Err(CalibrationError::BudgetExhausted { width: nz(width) })
+        );
+        assert_eq!(s.ran.last(), Some(&(shape, width)), "{shape:?} {width}");
+    }
+}
+
+/// A profile installs nothing, and runs after a calibration and on a pool with
+/// an owner's costs.
+#[test]
+fn a_profile_installs_nothing() {
+    let ws = widths(&[2, 4]);
+    let pool = pool(4);
+    let mut exec = Exec::new(&pool, 4).unwrap();
+    exec.profile_by(&ws, BUDGET, &mut shaped(spread)).unwrap();
+    assert_eq!(pool.dispatch_costs(), DispatchCosts::host_default());
+
+    let row = exec.calibrate_by(BUDGET, &mut scripted(twice)).unwrap();
+    let calibrated = pool.dispatch_costs();
+    assert_eq!(*calibrated.row(DispatchKind::Team), row);
+    exec.profile_by(&ws, BUDGET, &mut shaped(spread)).unwrap();
+    assert_eq!(pool.dispatch_costs(), calibrated);
+
+    let owner = DispatchCosts::host_default().with(DispatchKind::Team, row);
+    let owned = Pool::builder()
+        .threads(4)
+        .dispatch_costs(owner)
+        .acquire_timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    Exec::new(&owned, 4)
+        .unwrap()
+        .profile_by(&ws, BUDGET, &mut shaped(spread))
+        .unwrap();
+    assert_eq!(owned.dispatch_costs(), owner);
+}
+
+/// The slots of every leaf of a tree of `leaves` leaves over `slots` slots.
+fn leaf_slots(slots: usize, leaves: usize, out: &mut Vec<usize>) {
+    if leaves == 1 {
+        out.push(slots);
+        return;
+    }
+    for (s, t) in tree_shares(slots, leaves) {
+        leaf_slots(s, t, out);
+    }
+}
+
+#[test]
+fn tree_shares_split_leaves_in_half_and_slots_in_proportion() {
+    assert_eq!(tree_shares(6, 3), [(2, 1), (4, 2)]);
+    assert_eq!(tree_shares(96, 96), [(48, 48), (48, 48)]);
+    assert_eq!(tree_shares(5, 2), [(3, 1), (2, 1)]);
+    assert_eq!(tree_shares(7, 4), [(4, 2), (3, 2)]);
+    for slots in 1..=40 {
+        for leaves in 1..=slots {
+            let mut out = Vec::new();
+            leaf_slots(slots, leaves, &mut out);
+            assert_eq!(out.len(), leaves);
+            assert_eq!(out.iter().sum::<usize>(), slots, "{slots} / {leaves}");
+            let fair = slots / leaves;
+            assert!(
+                out.iter().all(|&s| s >= 1 && (s == fair || s == fair + 1)),
+                "{slots} / {leaves}: {out:?}"
+            );
+        }
+    }
+}
+
+/// The wall clock, any outcome; every tree section runs exactly its leaves,
+/// on a plain token and on a team token.
+#[test]
+fn a_real_profile_measures_both_shapes_or_reports_why_not() {
+    let pool = pool(4);
+    let ws = widths(&[2, 4]);
+    match Exec::new(&pool, 4)
+        .unwrap()
+        .profile_dispatch_costs(&ws, Duration::from_millis(300))
+    {
+        Ok(profile) => {
+            let measured: Vec<_> = profile.points().iter().map(|p| p.width).collect();
+            assert_eq!(measured, ws);
+            for p in profile.points() {
+                assert!(p.flat.min <= p.flat.median && p.tree.min <= p.tree.median);
+            }
+        }
+        Err(e) => assert!(
+            matches!(
+                e,
+                CalibrationError::BudgetExhausted { .. } | CalibrationError::TeamUnavailable
+            ),
+            "{e:?}"
+        ),
+    }
+    assert_eq!(pool.dispatch_costs(), DispatchCosts::host_default());
+
+    let team = pool_team(4);
+    for mut token in [Exec::new(&pool, 4).unwrap(), team.exec(4)] {
+        for q in 1..=4 {
+            let leaves = AtomicUsize::new(0);
+            tree_section(token.reborrow(), q, &|| {
+                leaves.fetch_add(1, Ordering::Relaxed);
+            });
+            assert_eq!(leaves.load(Ordering::Relaxed), q);
+        }
+    }
 }

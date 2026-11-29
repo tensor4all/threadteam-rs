@@ -22,6 +22,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 
 mod calibrate;
+pub use calibrate::{DispatchPoint, DispatchProfile, DispatchSample};
 
 /// `budget` slots of a [`Pool`], or the calling thread alone.
 ///

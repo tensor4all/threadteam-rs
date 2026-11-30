@@ -152,6 +152,41 @@ fn team_dispatch_does_not_allocate_after_warm_up() {
         );
     }
 
+    // A team wide enough for the two-level shape: the x86_64-avx512 row prices
+    // 12-wide sections in 3 groups, and the members stay hot between the
+    // sections, so the group heads publish and the groups combine. The group
+    // counters live in the pool; nothing is allocated per section.
+    let pool = Pool::builder()
+        .threads(12)
+        .dispatch_costs(threadteam::DispatchCosts::for_class(
+            threadteam::HostClass::X86_64Avx512,
+        ))
+        .idle_spin(Duration::from_secs(5))
+        .acquire_timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    park_workers(&pool);
+    if pool.width().get() == 12 {
+        let team = pool.into_team(12).unwrap();
+        let mut exec = team.exec(12);
+        let mut slots = [0usize; 12];
+        let mut wide = |exec: &mut Exec<'_>| {
+            exec.reborrow()
+                .fork_sized_slots(&[1; 12], &mut slots, |i, s, _| *s += i)
+                .unwrap();
+            exec.reborrow()
+                .for_ranges(12, std::num::NonZeroUsize::MIN, |r| {
+                    sink.fetch_add(r.len(), Ordering::Relaxed);
+                });
+        };
+        for _ in 0..50 {
+            wide(&mut exec);
+        }
+        for round in 0..20 {
+            assert_eq!(allocs_in(|| wide(&mut exec)), 0, "two-level round {round}");
+        }
+    }
+
     // Participant pinning on: minting a root token of a persistent team, running
     // a root team scope through it (which is where the pin section places the
     // participants) and dropping the token must not allocate. The leader saves

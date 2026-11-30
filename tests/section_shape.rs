@@ -89,6 +89,7 @@ fn leaf_results_are_bit_identical_flat_and_two_level() {
 fn barriers_of_a_two_level_section_pass() {
     let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let team = team();
+    let before = test_hooks::group_publishes();
     let runs = under(&[0, 3, 4], || {
         let seen: Vec<AtomicUsize> = (0..W).map(|_| AtomicUsize::new(0)).collect();
         team.exec(W)
@@ -107,12 +108,18 @@ fn barriers_of_a_two_level_section_pass() {
             .collect::<Vec<_>>()
     });
     assert!(runs.iter().all(|r| r == &vec![1; W]));
+    assert!(
+        test_hooks::group_publishes() > before,
+        "two levels never ran"
+    );
 }
 
-/// A panic in the leader's child, in a group head (child 5 with 12 children
-/// in 3 groups: positions 0, 4 and 8 head them) and in a group member
+/// A panic in the leader's child, in a group head and in a group member
 /// re-raises its payload after every other child finished, and the slots are
-/// usable afterwards, flat and two-level alike.
+/// usable afterwards, flat and two-level alike. Child `c >= 1` runs on target
+/// position `c - 1`; 11 targets in 3 groups are positions 0..4, 4..8 and
+/// 8..11, headed by positions 0, 4 and 8, so child 5 is a head and child 6 a
+/// member.
 #[test]
 fn a_panic_reaches_the_caller_after_every_child_finished() {
     let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -120,6 +127,7 @@ fn a_panic_reaches_the_caller_after_every_child_finished() {
     let q = 12;
     let shares = shares(q);
     for panicker in [0, 5, 6] {
+        let before = test_hooks::group_publishes();
         let runs = under(&[0, 3], || {
             let finished = AtomicUsize::new(0);
             let mut slots = vec![0usize; q];
@@ -142,16 +150,22 @@ fn a_panic_reaches_the_caller_after_every_child_finished() {
             slots
         });
         assert_eq!(runs[0], runs[1], "panicker {panicker}");
+        assert!(
+            test_hooks::group_publishes() > before,
+            "two levels never ran"
+        );
     }
 }
 
-/// A panic in a group head or member cancels the barrier for every peer,
-/// which leaves with `Cancelled` instead of waiting, as under the flat shape.
+/// A panic in a group head (participant 5, target position 4) or member
+/// (participant 6) cancels the barrier for every peer, which leaves with
+/// `Cancelled` instead of waiting, as under the flat shape.
 #[test]
 fn a_panic_cancels_the_barrier_of_a_two_level_section() {
     let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let team = team();
     for panicker in [5, 6] {
+        let before = test_hooks::group_publishes();
         let runs = under(&[0, 3], || {
             let cancelled = AtomicUsize::new(0);
             let r = catch_unwind(AssertUnwindSafe(|| {
@@ -170,6 +184,10 @@ fn a_panic_cancels_the_barrier_of_a_two_level_section() {
             cancelled.into_inner()
         });
         assert_eq!(runs, vec![W - 1; 2], "panicker {panicker}");
+        assert!(
+            test_hooks::group_publishes() > before,
+            "two levels never ran"
+        );
     }
     // The team is usable afterwards.
     let mut n = vec![0u8; 4];
@@ -199,6 +217,7 @@ fn parked_group_heads_keep_a_section_flat() {
     let team = |polls| {
         Pool::builder()
             .threads(W)
+            .idle_spin(Duration::from_secs(5))
             .acquire_timeout(Duration::from_secs(30))
             .dispatch_costs(DispatchCosts::for_class(HostClass::X86_64Avx512))
             .spin_polls(polls)
@@ -211,9 +230,13 @@ fn parked_group_heads_keep_a_section_flat() {
     let hot = team(u32::MAX);
     section(&hot);
     assert!(section(&hot) > 0, "hot members took the flat shape");
-    // Members park almost at once; after a pause every head is asleep.
+    // Members park almost at once; wait until every member is asleep.
     let cold = team(1);
     section(&cold);
-    std::thread::sleep(Duration::from_millis(200));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while test_hooks::parked_members(cold.pool()) < W - 1 {
+        assert!(std::time::Instant::now() < deadline, "members never parked");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     assert_eq!(section(&cold), 0, "parked heads took the two-level shape");
 }

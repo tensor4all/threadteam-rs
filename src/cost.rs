@@ -303,6 +303,29 @@ impl WidthCosts {
         Duration::from_nanos(self.ns_at_nodes(width, nodes))
     }
 
+    /// The fan-out of the two-level shape for a team section of `q`
+    /// participants, or 0 for the flat one (`docs/design/placement.md`,
+    /// "Dispatch").
+    ///
+    /// The flat section costs this row at `q`. The two-level one is a section
+    /// of the leader and `f` group heads followed by a section of one head and
+    /// the rest of its group, `D(f + 1) + D(ceil((q - 1) / f))`, for
+    /// `2 <= f <= (q - 1) / 2` (every group has two members or more). The
+    /// smallest such cost wins only when it is strictly below the flat one.
+    /// Single-node costs: the multi-node term is not used.
+    pub(crate) fn section_fanout(&self, q: usize) -> usize {
+        let d = q.saturating_sub(1);
+        let at = |w: usize| self.ns_at(NonZeroUsize::new(w).unwrap_or(NonZeroUsize::MIN));
+        let mut best = (at(q), 0);
+        for f in 2..=d / 2 {
+            let tree = at(f + 1).saturating_add(at(d.div_ceil(f)));
+            if tree < best.0 {
+                best = (tree, f);
+            }
+        }
+        best.1
+    }
+
     /// The cheapest cost over all widths and node counts: the minimum over the
     /// anchors (an interpolated value lies between its two anchors, the
     /// extrapolation never falls below the last anchor, and the multi-node term

@@ -138,7 +138,7 @@ fn a_wake_of_one_slot_leaves_the_other_asleep_until_its_own_change() {
 // `Completion` and `Barrier` code, with a zero spin budget so every waiter goes
 // straight to sleep on the shared parker.
 
-use threadteam::{Barrier, Completion, Waiter};
+use threadteam::{Barrier, Completion, Group, Waiter};
 
 /// The leader sleeps in `join` until the last of two members finishes; the
 /// member that brings the count to zero wakes it. A lost wake-up deadlocks.
@@ -157,6 +157,38 @@ fn the_last_member_wakes_a_leader_asleep_in_join() {
             .collect();
         done.wait(Some(&sync), &mut Waiter::new(0));
         assert!(done.is_done());
+        for m in ms {
+            m.join().unwrap();
+        }
+    });
+}
+
+/// A two-level join: two members of one group finish through the group
+/// counter, and the last one finishes the root in the group's name and wakes
+/// the leader asleep in `join`. What both members wrote before finishing is
+/// visible to the leader after it (a too weak group decrement shows up as a
+/// stale read); a lost wake-up deadlocks.
+#[test]
+fn the_last_member_of_a_group_wakes_a_leader_asleep_in_join() {
+    model(|| {
+        let done = Arc::new(Completion::new(1));
+        let group = Arc::new(Group::new());
+        group.arm(2);
+        let sync = Arc::new(Parker::new());
+        let out = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let ms: Vec<_> = (0..2)
+            .map(|i| {
+                let (done, group, sync, out) =
+                    (done.clone(), group.clone(), sync.clone(), out.clone());
+                thread::spawn(move || {
+                    out[i].store(i + 1, Ordering::Relaxed);
+                    unsafe { group.finish(Arc::as_ptr(&done), Some(&sync)) }
+                })
+            })
+            .collect();
+        done.wait(Some(&sync), &mut Waiter::new(0));
+        assert_eq!(out[0].load(Ordering::Relaxed), 1);
+        assert_eq!(out[1].load(Ordering::Relaxed), 2);
         for m in ms {
             m.join().unwrap();
         }

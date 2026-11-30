@@ -66,7 +66,7 @@ Every wait is an episode of three phases.
 | wait | condition | sleeps on |
 | --- | --- | --- |
 | reserved member | `gen` changed, the reservation ended, or the member was lent | its slot's `Parker` (unchanged: the leader wakes only the slots it changed) |
-| leader in `join` | `remaining == 0` | the pool's `sync` `Parker`, woken by the member that brings `remaining` to 0 |
+| leader in `join` | `remaining == 0` | the pool's `sync` `Parker`, woken by the member that brings `remaining` to 0 (in a two-level section, the member that brings its group's counter and then `remaining` to 0; [`placement.md`](placement.md), "Dispatch") |
 | participant in `barrier` | `epoch` changed, or the section was cancelled | the pool's `sync` `Parker`, woken by the last arrival and by `fail` |
 | unreserved `IDLE` member (after a scoped `Exec::team` ended) | claimed, released, `idle_spin` elapsed, **or the spin budget of polls spent** | returns to Rayon (whose idle worker sleeps after 33 rounds); a team released between calls no longer keeps its members polling for the whole `idle_spin` |
 | acquisition (`acquire`, `claim_cold`) | unchanged (`backoff`) | — |

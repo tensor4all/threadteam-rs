@@ -657,3 +657,36 @@ fn width_profile_rejects_a_length_mismatch() {
     let mut out = [NonZeroUsize::MIN; 3];
     width_profile_by(us(10), 1, nz(4), |_| us(1), &mut out);
 }
+
+#[test]
+fn apple_row_keeps_every_12_thread_section_flat() {
+    let row = *DispatchCosts::for_class(HostClass::Aarch64Apple).team_row();
+    for q in 0..=12 {
+        assert_eq!(row.section_fanout(q), 0, "q = {q}");
+    }
+}
+
+#[test]
+fn section_fanout_is_two_level_only_where_the_row_says_it_is_cheaper() {
+    let row = *DispatchCosts::for_class(HostClass::X86_64Avx512).team_row();
+    let at = |w: usize| row.ns_at(nz(w));
+    for q in 0..=96 {
+        let f = row.section_fanout(q);
+        if f == 0 {
+            continue;
+        }
+        let d = q - 1;
+        assert!((2..=d / 2).contains(&f), "q = {q}, f = {f}");
+        assert!(at(f + 1) + at(d.div_ceil(f)) < at(q), "q = {q}");
+    }
+    // Narrow sections stay flat on every class row.
+    for class in [
+        HostClass::X86_64Avx512,
+        HostClass::X86_64Avx2,
+        HostClass::Aarch64Apple,
+        HostClass::Generic,
+    ] {
+        let row = *DispatchCosts::for_class(class).team_row();
+        assert_eq!(row.section_fanout(8), 0, "{class:?}");
+    }
+}

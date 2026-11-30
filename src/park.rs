@@ -271,6 +271,53 @@ impl Completion {
     }
 }
 
+/// The counter of one group of a two-level section: the members of the group
+/// decrement it, and the one that brings it to zero finishes the section's
+/// root [`Completion`] in the group's name (a combining tree of two levels).
+/// Lives in the pool's member slots, not in the section, and is armed by the
+/// group's head before it publishes the section to the rest of the group.
+#[doc(hidden)]
+pub struct Group {
+    remaining: Pad<AtomicUsize>,
+}
+
+impl Default for Group {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Group {
+    /// An unarmed group.
+    pub fn new() -> Self {
+        Group {
+            remaining: Pad(AtomicUsize::new(0)),
+        }
+    }
+
+    /// `n` members outstanding. The head calls this before the publication that
+    /// lets the other members see the group; the previous use of the counter
+    /// ended before that publication (its root reached zero first).
+    pub fn arm(&self, n: usize) {
+        self.remaining.0.store(n, Ordering::Relaxed);
+    }
+
+    /// One member finished; the last one finishes `root` for the whole group.
+    ///
+    /// AcqRel: the last decrement acquires every earlier member's writes and
+    /// releases them through the root's SeqCst decrement to the leader.
+    ///
+    /// # Safety
+    ///
+    /// As [`Completion::finish`] for `root`: valid when called, not dereferenced
+    /// after its decrement, and `sync` outlives the call independently of it.
+    pub unsafe fn finish(&self, root: *const Completion, sync: Option<&Parker>) {
+        if self.remaining.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+            Completion::finish(root, sync);
+        }
+    }
+}
+
 /// A one-shot flag that a single thread sleeps on until another thread sets it.
 ///
 /// A worker of another pool that submitted work to a pool waits here, so it

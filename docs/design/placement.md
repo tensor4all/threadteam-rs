@@ -434,6 +434,27 @@ spin, a few yields, then sleep, described in [`waiting.md`](waiting.md). Nothing
 (`tests/team_alloc_free.rs`; acquisition allocates a small `Vec` and, for
 members not already awake, the claim jobs).
 
+**Wide sections publish and join in two levels.** With `d` dispatched targets the
+leader of a flat section does `d` generation bumps and `d` wake checks on remote
+slot lines, and `d` members decrement one completion line; on a 96-thread
+two-socket host a hot 96-wide section costs about 3x a binary tree of two-way
+forks (threadteam-rs#98). A section whose width `q` the pool's team row prices
+cheaper in two levels instead cuts its targets into `f` contiguous groups whose
+sizes differ by at most one. The leader publishes only to the first member of
+each group (its head); a head publishes the section to the rest of its group
+before it runs its own share. Every member decrements its head's group counter
+and the one that brings it to zero decrements the section's completion, which
+counts groups; only the leader waits. The group counter and the word that names
+it are fields of each member slot, so nothing is allocated per section, and
+the shares, their order, the join, the barrier, the panic propagation and
+cancellation are those of the flat section. The shape is chosen from the team
+row `D` the section is priced from (the class row, the owner's, or the
+calibrated one): two levels of fan-out `f` when
+`min over 2 <= f <= (q-1)/2 of D(f + 1) + D(ceil((q - 1) / f)) < D(q)`, else
+flat; the choice per width is tabled when the pool is built (and when a row is
+calibrated). The `aarch64-apple` row keeps every section up to width 16 flat,
+`x86_64-avx512` switches at 12.
+
 `split`/`fork` partition the members by team index: child `c` covers a
 contiguous index range; child 0 is led by the calling thread and the other
 children by the first member of their range, which receives `f(c, child)` as

@@ -657,3 +657,64 @@ fn width_profile_rejects_a_length_mismatch() {
     let mut out = [NonZeroUsize::MIN; 3];
     width_profile_by(us(10), 1, nz(4), |_| us(1), &mut out);
 }
+
+#[test]
+fn apple_row_keeps_every_section_up_to_16_flat() {
+    let row = *DispatchCosts::for_class(HostClass::Aarch64Apple).team_row();
+    assert_ne!(row.section_fanout(17), 0, "the first two-level width moved");
+    for q in 0..=16 {
+        assert_eq!(row.section_fanout(q), 0, "q = {q}");
+    }
+}
+
+#[test]
+fn section_fanout_is_two_level_only_where_the_row_says_it_is_cheaper() {
+    let row = *DispatchCosts::for_class(HostClass::X86_64Avx512).team_row();
+    let at = |w: usize| row.ns_at(nz(w));
+    for q in 0..=96 {
+        let f = row.section_fanout(q);
+        if f == 0 {
+            continue;
+        }
+        let d = q - 1;
+        assert!((2..=d / 2).contains(&f), "q = {q}, f = {f}");
+        assert!(at(f + 1) + at(d.div_ceil(f)) < at(q), "q = {q}");
+    }
+    // Narrow sections stay flat on every class row.
+    for class in [
+        HostClass::X86_64Avx512,
+        HostClass::X86_64Avx2,
+        HostClass::Aarch64Apple,
+        HostClass::Generic,
+    ] {
+        let row = *DispatchCosts::for_class(class).team_row();
+        assert_eq!(row.section_fanout(8), 0, "{class:?}");
+    }
+}
+
+/// The shape the x86_64-avx512 row gives wide sections: a return to flat at a
+/// wide width (or a different fan-out) fails here.
+#[test]
+fn avx512_row_fanouts_at_wide_widths() {
+    let row = *DispatchCosts::for_class(HostClass::X86_64Avx512).team_row();
+    let got: Vec<usize> = [11, 12, 16, 32, 48, 64, 96]
+        .iter()
+        .map(|&q| row.section_fanout(q))
+        .collect();
+    assert_eq!(got, [0, 3, 3, 4, 6, 7, 8]);
+}
+
+/// A multi-node term is charged to every section of both shapes, so the
+/// two-level one pays it twice: a large term keeps every width flat.
+#[test]
+fn a_multi_node_term_prices_both_shapes() {
+    let row = DispatchCosts::for_class(HostClass::X86_64Avx512)
+        .team_row()
+        .with_multi_node(us(100), Duration::ZERO);
+    assert!((0..=96).all(|q| row.section_fanout(q) == 0));
+    // A term proportional to the width only favours the two-level shape more.
+    let per = DispatchCosts::for_class(HostClass::X86_64Avx512)
+        .team_row()
+        .with_multi_node(Duration::ZERO, Duration::from_nanos(100));
+    assert_ne!(per.section_fanout(96), 0);
+}

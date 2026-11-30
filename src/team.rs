@@ -717,6 +717,7 @@ where
         (slot_of as *const S).cast(),
         geometry,
         awake.map(|a| &a.waits),
+        awake.map_or(0, |a| a.fanout(geometry.dispatched, slot_of)),
     );
     let dispatched = geometry.dispatched;
     let guard = JoinGuard(&sec);

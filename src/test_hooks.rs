@@ -8,7 +8,7 @@
 
 pub use crate::park::{Mutation, Point};
 use crate::pool::Pool;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 type Hook = Arc<dyn Fn(Point) + Send + Sync>;
@@ -53,4 +53,37 @@ pub(crate) fn fire(point: Point) {
 /// deliberately stalled the protocol.
 pub fn wake_parked(pool: &Pool) {
     pool.awake.wake_parked();
+}
+
+/// `usize::MAX`: no override.
+static FANOUT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Forces the shape of every team section: `Some(0)` (or 1) flat, `Some(f)` a
+/// two-level publish and join of `f` groups (clamped to the section, flat when
+/// it has fewer than four dispatched members), `None` the pool's own choice.
+pub fn set_fanout(fanout: Option<usize>) {
+    FANOUT.store(fanout.unwrap_or(usize::MAX), Ordering::SeqCst);
+}
+
+pub(crate) fn fanout() -> Option<usize> {
+    let f = FANOUT.load(Ordering::Relaxed);
+    (f != usize::MAX).then_some(f)
+}
+
+static GROUP_PUBLISHES: AtomicUsize = AtomicUsize::new(0);
+
+/// Group heads that published a section to the rest of their group so far, so
+/// that a test can see the two-level path ran.
+pub fn group_publishes() -> usize {
+    GROUP_PUBLISHES.load(Ordering::SeqCst)
+}
+
+pub(crate) fn count_group_publish() {
+    GROUP_PUBLISHES.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Members of `pool` asleep in their parker now, so that a test can wait until
+/// they are all parked instead of sleeping for a guessed time.
+pub fn parked_members(pool: &Pool) -> usize {
+    pool.awake.parked_members()
 }

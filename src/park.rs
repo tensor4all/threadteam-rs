@@ -128,6 +128,14 @@ impl Parker {
         self.parked.fetch_sub(1, Ordering::AcqRel);
     }
 
+    /// Whether a member is parked here now: a hint, not a synchronization (the
+    /// member may park or wake right after), so a plain load. It reads the line
+    /// the [`wake`](Self::wake) that follows reads anyway (LLVM lowers that
+    /// `fetch_add(0)` to a fence and a load on x86-64), and writes nothing.
+    pub fn parked_hint(&self) -> bool {
+        self.parked.load(Ordering::Relaxed) != 0
+    }
+
     /// Wakes every parked member; call after changing the state they wait on.
     pub fn wake(&self) {
         hook(Point::WakeBegin);
@@ -267,6 +275,53 @@ impl Completion {
                     None => std::hint::spin_loop(),
                 }
             }
+        }
+    }
+}
+
+/// The counter of one group of a two-level section: the members of the group
+/// decrement it, and the one that brings it to zero finishes the section's
+/// root [`Completion`] in the group's name (a combining tree of two levels).
+/// Lives in the pool's member slots, not in the section, and is armed by the
+/// group's head before it publishes the section to the rest of the group.
+#[doc(hidden)]
+pub struct Group {
+    remaining: Pad<AtomicUsize>,
+}
+
+impl Default for Group {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Group {
+    /// An unarmed group.
+    pub fn new() -> Self {
+        Group {
+            remaining: Pad(AtomicUsize::new(0)),
+        }
+    }
+
+    /// `n` members outstanding. The head calls this before the publication that
+    /// lets the other members see the group; the previous use of the counter
+    /// ended before that publication (its root reached zero first).
+    pub fn arm(&self, n: usize) {
+        self.remaining.0.store(n, Ordering::Relaxed);
+    }
+
+    /// One member finished; the last one finishes `root` for the whole group.
+    ///
+    /// AcqRel: the last decrement acquires every earlier member's writes and
+    /// releases them through the root's SeqCst decrement to the leader.
+    ///
+    /// # Safety
+    ///
+    /// As [`Completion::finish`] for `root`: valid when called, not dereferenced
+    /// after its decrement, and `sync` outlives the call independently of it.
+    pub unsafe fn finish(&self, root: *const Completion, sync: Option<&Parker>) {
+        if self.remaining.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+            Completion::finish(root, sync);
         }
     }
 }

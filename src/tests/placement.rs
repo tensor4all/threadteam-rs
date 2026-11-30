@@ -74,6 +74,7 @@ fn a_section_carries_the_oversubscription_flag_it_was_built_with() {
         std::ptr::null(),
         geometry(false),
         None,
+        0,
     );
     assert!(!quiet.over);
     let crowded = Section::new(
@@ -83,6 +84,7 @@ fn a_section_carries_the_oversubscription_flag_it_was_built_with() {
         std::ptr::null(),
         geometry(true),
         None,
+        0,
     );
     assert!(crowded.over);
 }

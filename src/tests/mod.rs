@@ -2,6 +2,7 @@
 mod latch;
 #[cfg(all(feature = "parallel", target_os = "linux"))]
 mod placement;
+mod shape;
 mod split;
 mod waiting;
 

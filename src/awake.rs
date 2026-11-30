@@ -119,7 +119,31 @@ impl Slot {
     }
 }
 
+/// The member slots of a pool, and beside their address (which every publish
+/// reads) the word that keeps a narrow section from reading anything else.
+#[repr(C)]
+struct Slots {
+    slots: Box<[Slot]>,
+    /// The fewest dispatched targets any section of this pool's current row
+    /// publishes in two levels (`usize::MAX`: none), from the built row or,
+    /// once installed, the calibrated one. A pricing hint read with Relaxed
+    /// ordering: the fan-out table stays the authority above it.
+    two_level_from: AtomicUsize,
+}
+
+impl core::ops::Deref for Slots {
+    type Target = [Slot];
+    fn deref(&self) -> &[Slot] {
+        &self.slots
+    }
+}
+
 /// The waiting state of one pool (`docs/design/waiting.md`).
+///
+/// On lines of its own: the member that finishes a section's last share
+/// writes `sync` (its wake check), so no field a leader reads on every section
+/// (the slots, the fan-out table) may share a line with it.
+#[repr(align(128))]
 pub(crate) struct Waits {
     /// Where leaders sleep in `join` and participants in `barrier`. One per
     /// pool: a member may wake it after its last decrement, when the section
@@ -136,7 +160,7 @@ pub(crate) struct Waits {
 
 /// Shared state of the awake members of one pool.
 pub(crate) struct Awake {
-    slots: Box<[Slot]>,
+    slots: Slots,
     /// What the joins and barriers of this pool's sections sleep on, and the
     /// pool's spin budget (`docs/design/waiting.md`).
     pub(crate) waits: Waits,
@@ -149,10 +173,18 @@ pub(crate) struct Awake {
     costs: DispatchCosts,
     /// The owner installed `costs`; such a pool is never calibrated.
     explicit_costs: bool,
-    /// The team row `Exec::calibrate_dispatch_costs` measured, set at most once.
-    /// One `OnceLock` publishes the whole row at once: a reader sees the old row
-    /// or the new one, never a mix, with one acquire load and no lock.
-    calibrated_team: OnceLock<WidthCosts>,
+    /// The team row `Exec::calibrate_dispatch_costs` measured, set at most once,
+    /// with the section fan-outs derived from it. One `OnceLock` publishes both
+    /// at once: a reader sees the old row or the new one, never a mix, with one
+    /// acquire load and no lock.
+    calibrated_team: OnceLock<(WidthCosts, Box<[u16]>)>,
+    /// `fanout[q]`: the fan-out of a team section of `q` participants priced
+    /// from the built team row ([`WidthCosts::section_fanout`]), 0 for flat.
+    fanout: Box<[u16]>,
+    /// `groups[id]`: the counter of the group that member slot `id` heads in a
+    /// two-level section. Apart from the slots so that a flat section touches
+    /// exactly the slot lines it touched before two-level sections existed.
+    groups: Box<[crate::park::Group]>,
     /// Participant pinning (`PoolBuilder::pin_participants`, on by default).
     pub(crate) pin: bool,
     /// Which CPUs of the caller's set the participants take
@@ -189,8 +221,14 @@ impl Awake {
         pin_strategy: crate::pin::PinStrategy,
         spin_polls: u32,
     ) -> Self {
+        let explicit_costs = costs.is_some();
+        let costs = costs.unwrap_or_else(DispatchCosts::host_default);
+        let fanout = fanouts(costs.team_row(), width);
         Awake {
-            slots: (0..width).map(|_| Slot::new()).collect(),
+            slots: Slots {
+                slots: (0..width).map(|_| Slot::new()).collect(),
+                two_level_from: AtomicUsize::new(two_level_from(&fanout)),
+            },
             waits: Waits {
                 sync: Parker::new(),
                 spin_polls,
@@ -201,8 +239,10 @@ impl Awake {
             shutdown: AtomicBool::new(false),
             release_epoch: AtomicUsize::new(0),
             defaults,
-            explicit_costs: costs.is_some(),
-            costs: costs.unwrap_or_else(DispatchCosts::host_default),
+            explicit_costs,
+            fanout,
+            groups: (0..width).map(|_| crate::park::Group::new()).collect(),
+            costs,
             calibrated_team: OnceLock::new(),
             pin,
             pin_strategy,
@@ -228,7 +268,46 @@ impl Awake {
     pub(crate) fn team_row(&self) -> &WidthCosts {
         self.calibrated_team
             .get()
-            .unwrap_or_else(|| self.costs.team_row())
+            .map_or_else(|| self.costs.team_row(), |c| &c.0)
+    }
+
+    /// The fan-out of a section of `dispatched` targets, `slot_of` mapping a
+    /// target position to its slot (0: flat).
+    ///
+    /// The team row prices the two shapes for hot members
+    /// ([`WidthCosts::section_fanout`], tabled per width, one load and one
+    /// index). Parked members change the comparison: each level then adds an OS
+    /// wake latency, which the flat section pays once for all targets. So a
+    /// section the row prices two-level stays flat when any of its group heads
+    /// is parked, read from the head's own parker ([`Parker::parked_hint`],
+    /// the read-modify-write the publish's wake makes on the same line anyway).
+    /// A section below the row's first two-level width compares one word and
+    /// reads nothing else.
+    pub(crate) fn fanout(&self, dispatched: usize, slot_of: impl Fn(usize) -> usize) -> usize {
+        #[cfg(feature = "test-hooks")]
+        if let Some(f) = crate::test_hooks::fanout() {
+            return if f < 2 || dispatched < 4 {
+                0
+            } else {
+                f.min(dispatched / 2)
+            };
+        }
+        // A section narrower than the first two-level width of the row reads
+        // nothing else: this word sits with `slots`, which the publish reads.
+        if dispatched < self.slots.two_level_from.load(Ordering::Relaxed) {
+            return 0;
+        }
+        let table = self.calibrated_team.get().map_or(&self.fanout, |c| &c.1);
+        let f = table.get(dispatched + 1).map_or(0, |&f| usize::from(f));
+        let parked = (0..f).any(|k| {
+            let head = slot_of(group(dispatched, f, k).start);
+            self.slots[head].park.parked_hint()
+        });
+        if parked {
+            0
+        } else {
+            f
+        }
     }
 
     /// Whether the team row has a multi-node term, read from the built row: the
@@ -270,9 +349,13 @@ impl Awake {
 
     /// Installs a calibrated team row; `AlreadyCalibrated` if another call won.
     pub(crate) fn install_team_row(&self, row: WidthCosts) -> Result<(), CalibrationError> {
+        let fanout = fanouts(&row, self.slots.len());
+        let from = two_level_from(&fanout);
         self.calibrated_team
-            .set(row)
-            .map_err(|_| CalibrationError::AlreadyCalibrated)
+            .set((row, fanout))
+            .map_err(|_| CalibrationError::AlreadyCalibrated)?;
+        self.slots.two_level_from.store(from, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Records the node of each member's CPU in a placement: member `k >= 1`, on
@@ -396,6 +479,51 @@ impl Awake {
         }
     }
 
+    /// Keeps every section of this pool flat until the guard drops, then
+    /// restores the first two-level width of the row in force: a calibration
+    /// measures flat sections, so the row it installs prices the flat shape the
+    /// two-level decision compares against (`Exec::calibrate_dispatch_costs`).
+    /// No section reads anything more: it is the word a narrow section compares.
+    pub(crate) fn flat_while_calibrating(&self) -> impl Drop + '_ {
+        struct Restore<'a>(&'a Awake);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let aw = self.0;
+                let table = aw.calibrated_team.get().map_or(&aw.fanout, |c| &c.1);
+                aw.slots
+                    .two_level_from
+                    .store(two_level_from(table), Ordering::Relaxed);
+            }
+        }
+        self.slots
+            .two_level_from
+            .store(usize::MAX, Ordering::Relaxed);
+        Restore(self)
+    }
+
+    /// Members whose parker has a sleeper now (test hook).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn parked_members(&self) -> usize {
+        self.slots.iter().filter(|s| s.park.parked_hint()).count()
+    }
+
+    /// Number of member slots (tests).
+    #[cfg(test)]
+    pub(crate) fn len_slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// The first two-level width in force and the fan-out the table gives a
+    /// section of `participants` (tests).
+    #[cfg(test)]
+    pub(crate) fn shape_state(&self, participants: usize) -> (usize, usize) {
+        let table = self.calibrated_team.get().map_or(&self.fanout, |c| &c.1);
+        (
+            self.slots.two_level_from.load(Ordering::Relaxed),
+            table.get(participants).map_or(0, |&f| usize::from(f)),
+        )
+    }
+
     /// Wakes every parked member (see [`Parker`]); a test hook, the entries wake
     /// only the slots they changed.
     #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
@@ -405,16 +533,40 @@ impl Awake {
         }
     }
 
-    /// Publishes `section` to its `n` targets (position `p` gets argument `p + 1`).
+    /// Publishes `section` to its targets (position `p` gets argument `p + 1`).
     ///
     /// The caller leads every target (its slot is `RESERVED` for the caller)
     /// and keeps `section` alive until its completion counter reaches zero.
-    /// Each target's generation is bumped and its own parker woken (one atomic
-    /// read-modify-write on its slot when it does not sleep); members the
-    /// section does not address are not touched.
+    /// Each published target's generation is bumped and its own parker woken
+    /// (one atomic read-modify-write on its slot when it does not sleep). A flat
+    /// section is published to every target here; a two-level one
+    /// (`Section::fanout`) only to its group heads, which publish it to the
+    /// rest of their groups ([`publish_group`](Self::publish_group)). Members
+    /// the section does not address are not touched.
     pub(crate) fn publish(&self, section: &Section) {
+        if section.fanout == 0 {
+            self.publish_to(section, 0..section.dispatched);
+        } else {
+            self.publish_to(
+                section,
+                (0..section.fanout).map(|k| group(section.dispatched, section.fanout, k).start),
+            );
+        }
+        trace!(self, None, Publish);
+    }
+
+    /// The head of the group at positions `group` arms the group's counter
+    /// (on its slot `head`) and publishes `section` to the rest of the group.
+    fn publish_group(&self, section: &Section, head: usize, group: core::ops::Range<usize>) {
+        #[cfg(feature = "test-hooks")]
+        crate::test_hooks::count_group_publish();
+        self.groups[head].arm(group.len());
+        self.publish_to(section, group.start + 1..group.end);
+    }
+
+    fn publish_to(&self, section: &Section, positions: impl Iterator<Item = usize> + Clone) {
         let ptr = (section as *const Section).cast_mut();
-        for pos in 0..section.dispatched {
+        for pos in positions.clone() {
             let s = &self.slots[section.slot(pos)];
             s.arg.store(pos + 1, Ordering::Relaxed);
             s.ptr.store(ptr, Ordering::Relaxed);
@@ -423,10 +575,9 @@ impl Awake {
         }
         // Wake after every generation is bumped, so that a spinning member
         // starts without waiting for the wake checks of the slots after it.
-        for pos in 0..section.dispatched {
+        for pos in positions {
             self.slots[section.slot(pos)].park.wake();
         }
-        trace!(self, None, Publish);
     }
 
     /// Lends (or takes back) the members' threads to Rayon: while lent, a
@@ -727,7 +878,7 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
                     trace!(aw, Some(id), SectionBegin);
                     // SAFETY: as above; `aw` outlives this loop, so the wake
                     // after the last decrement does not touch the section.
-                    unsafe { Section::execute_member(ptr, arg) };
+                    unsafe { Section::execute_member(aw, ptr, arg) };
                     trace!(aw, Some(id), SectionEnd);
                 }
             }
@@ -807,7 +958,11 @@ pub(crate) struct Section {
     /// section's closure, which captures it.
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
     pin: bool,
-    /// Dispatched participants that have not finished.
+    /// Number of groups of a two-level publish and join, 0 for flat
+    /// ([`Awake::fanout`]).
+    fanout: usize,
+    /// Dispatched participants (flat) or groups (two-level) that have not
+    /// finished.
     done: crate::park::Completion,
     barrier: crate::park::Barrier,
     cancelled: crate::sync::AtomicBool,
@@ -848,6 +1003,7 @@ impl Section {
         slot_data: *const (),
         geometry: Geometry,
         waits: Option<&Waits>,
+        fanout: usize,
     ) -> Self {
         let Geometry {
             dispatched,
@@ -864,7 +1020,8 @@ impl Section {
             slot_data,
             over,
             pin,
-            done: crate::park::Completion::new(dispatched),
+            fanout,
+            done: crate::park::Completion::new(if fanout == 0 { dispatched } else { fanout }),
             barrier: crate::park::Barrier::new(size),
             cancelled: crate::sync::AtomicBool::new(false),
             waits: waits.map_or(core::ptr::null(), |w| w as *const Waits),
@@ -887,29 +1044,45 @@ impl Section {
         (self.call)(self.data, self, arg);
     }
 
-    /// Runs a dispatched share on a member thread and signals completion.
+    /// Runs a dispatched share on a member thread and signals completion: to
+    /// the section's counter when it is flat, else to the counter of the
+    /// member's group, after publishing the section to the rest of the group
+    /// when the member is its head.
     ///
     /// # Safety
     ///
     /// `ptr` is the section published for this member; it stays alive until
-    /// the completion counter reaches zero. It is not used after the final
-    /// decrement.
+    /// its completion counter reaches zero, which needs this share's finish
+    /// (and, for a head, its whole group's). It is not used after that finish.
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
-    unsafe fn execute_member(ptr: *const Section, arg: usize) {
+    unsafe fn execute_member(aw: &Awake, ptr: *const Section, arg: usize) {
         // The pool's waiting state outlives the section: read it now, use it
         // after the decrement that may let the leader free the section.
         let waits = (*ptr).waits;
-        {
+        let head = {
             let sec = &*ptr;
+            let head = (sec.fanout != 0).then(|| {
+                let pos = arg - 1;
+                let group = group_at(sec.dispatched, sec.fanout, pos);
+                let head = sec.slot(group.start);
+                if pos == group.start {
+                    aw.publish_group(sec, head, group);
+                }
+                head
+            });
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sec.call_here(arg)));
             if let Err(p) = r {
                 sec.fail(p);
             }
+            head
+        };
+        let root = core::ptr::addr_of!((*ptr).done);
+        let sync = waits.as_ref().map(|w| &w.sync);
+        match head {
+            // The group counter lives in `aw`, which outlives the section.
+            Some(head) => aw.groups[head].finish(root, sync),
+            None => crate::park::Completion::finish(root, sync),
         }
-        crate::park::Completion::finish(
-            core::ptr::addr_of!((*ptr).done),
-            waits.as_ref().map(|w| &w.sync),
-        );
     }
 
     /// The pool's waiting state, if the section has a pool.
@@ -1036,4 +1209,49 @@ impl Drop for LendGuard<'_> {
     fn drop(&mut self) {
         self.awake.lend(self.ids, false);
     }
+}
+
+/// `fanout[q]` for `q in 0..=width`: the fan-out of a team section of `q`
+/// participants priced from `row` ([`WidthCosts::section_fanout`]).
+///
+/// ponytail: `O(width^2)` row lookups, once per pool build or calibration
+/// (about 4.5 k at 96 threads); bound the fan-out search if pools reach
+/// thousands of threads.
+fn fanouts(row: &WidthCosts, width: usize) -> Box<[u16]> {
+    (0..=width)
+        .map(|q| u16::try_from(row.section_fanout(q)).unwrap_or(0))
+        .collect()
+}
+
+/// The positions of group `k` of a two-level section of `dispatched` targets
+/// in `fanout` groups: contiguous ranges over `0..dispatched` whose lengths
+/// differ by at most one, longer ones first.
+fn group(dispatched: usize, fanout: usize, k: usize) -> core::ops::Range<usize> {
+    let (base, r) = (dispatched / fanout, dispatched % fanout);
+    let start = k * base + k.min(r);
+    start..start + base + usize::from(k < r)
+}
+
+/// The group of position `pos` ([`group`]).
+fn group_at(dispatched: usize, fanout: usize, pos: usize) -> core::ops::Range<usize> {
+    let (base, r) = (dispatched / fanout, dispatched % fanout);
+    let long = r * (base + 1);
+    group(
+        dispatched,
+        fanout,
+        if pos < long {
+            pos / (base + 1)
+        } else {
+            r + (pos - long) / base
+        },
+    )
+}
+
+/// The fewest dispatched targets with a two-level fan-out in `fanout`
+/// (indexed by participants), `usize::MAX` when there is none.
+fn two_level_from(fanout: &[u16]) -> usize {
+    fanout
+        .iter()
+        .position(|&f| f != 0)
+        .map_or(usize::MAX, |q| q - 1)
 }

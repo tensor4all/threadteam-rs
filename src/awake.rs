@@ -57,9 +57,6 @@ const IDLE: usize = 1;
 const YIELD: usize = 2;
 const RESERVED: usize = 3;
 
-/// `Slot::up` of a share that finishes the section's own completion.
-const ROOT: usize = usize::MAX;
-
 /// Pure spin for a while, then yield the CPU between polls.
 ///
 /// Used where progress needs cooperation with other threads on the same CPUs:
@@ -86,12 +83,6 @@ struct Slot {
     gen: AtomicUsize,
     ptr: AtomicPtr<Section>,
     arg: AtomicUsize,
-    /// Which counter this member's share finishes, written with `arg`: [`ROOT`]
-    /// for the section's own completion (flat), else the slot whose `group`
-    /// counts it; its own index makes the member the head of that group.
-    up: AtomicUsize,
-    /// The group counter of a two-level section this member heads.
-    group: crate::park::Group,
     /// Idle policy written by the releasing leader before `IDLE` is stored.
     idle_spin_ns: AtomicU64,
     idle_yield: AtomicBool,
@@ -118,8 +109,6 @@ impl Slot {
             gen: AtomicUsize::new(0),
             ptr: AtomicPtr::new(core::ptr::null_mut()),
             arg: AtomicUsize::new(0),
-            up: AtomicUsize::new(ROOT),
-            group: crate::park::Group::new(),
             idle_spin_ns: AtomicU64::new(0),
             idle_yield: AtomicBool::new(false),
             spin_budget: AtomicU32::new(crate::park::THROTTLED_POLLS),
@@ -131,6 +120,11 @@ impl Slot {
 }
 
 /// The waiting state of one pool (`docs/design/waiting.md`).
+///
+/// On lines of its own: the member that finishes a section's last share
+/// writes `sync` (its wake check), so no field a leader reads on every section
+/// (the slots, the fan-out table) may share a line with it.
+#[repr(align(128))]
 pub(crate) struct Waits {
     /// Where leaders sleep in `join` and participants in `barrier`. One per
     /// pool: a member may wake it after its last decrement, when the section
@@ -168,6 +162,10 @@ pub(crate) struct Awake {
     /// `fanout[q]`: the fan-out of a team section of `q` participants priced
     /// from the built team row ([`WidthCosts::section_fanout`]), 0 for flat.
     fanout: Box<[u16]>,
+    /// `groups[id]`: the counter of the group that member slot `id` heads in a
+    /// two-level section. Apart from the slots so that a flat section touches
+    /// exactly the slot lines it touched before two-level sections existed.
+    groups: Box<[crate::park::Group]>,
     /// Participant pinning (`PoolBuilder::pin_participants`, on by default).
     pub(crate) pin: bool,
     /// Which CPUs of the caller's set the participants take
@@ -220,6 +218,7 @@ impl Awake {
             defaults,
             explicit_costs,
             fanout: fanouts(costs.team_row(), width),
+            groups: (0..width).map(|_| crate::park::Group::new()).collect(),
             costs,
             calibrated_team: OnceLock::new(),
             pin,
@@ -249,16 +248,36 @@ impl Awake {
             .map_or_else(|| self.costs.team_row(), |c| &c.0)
     }
 
-    /// The fan-out of a team section of `participants` (0: flat), from the
-    /// same row as [`team_row`](Self::team_row): one load and one index.
-    pub(crate) fn fanout(&self, participants: usize) -> usize {
+    /// The fan-out of a section of `dispatched` targets, `slot_of` mapping a
+    /// target position to its slot (0: flat).
+    ///
+    /// The team row prices the two shapes for hot members
+    /// ([`WidthCosts::section_fanout`], tabled per width, one load and one
+    /// index). Parked members change the comparison: each level then adds an OS
+    /// wake latency, which the flat section pays once for all targets. So a
+    /// section the row prices two-level stays flat when any of its group heads
+    /// is parked, read from the head's own parker ([`Parker::parked_hint`],
+    /// the read-modify-write the publish's wake makes on the same line anyway).
+    /// Fewer than four targets cannot form two groups of two and read nothing.
+    pub(crate) fn fanout(&self, dispatched: usize, slot_of: impl Fn(usize) -> usize) -> usize {
+        if dispatched < 4 {
+            return 0;
+        }
         #[cfg(feature = "test-hooks")]
         if let Some(f) = crate::test_hooks::fanout() {
-            let d = participants.saturating_sub(1);
-            return if f < 2 || d < 4 { 0 } else { f.min(d / 2) };
+            return if f < 2 { 0 } else { f.min(dispatched / 2) };
         }
         let table = self.calibrated_team.get().map_or(&self.fanout, |c| &c.1);
-        table.get(participants).map_or(0, |&f| usize::from(f))
+        let f = table.get(dispatched + 1).map_or(0, |&f| usize::from(f));
+        let parked = (0..f).any(|k| {
+            let head = slot_of(group(dispatched, f, k).start);
+            self.slots[head].park.parked_hint()
+        });
+        if parked {
+            0
+        } else {
+            f
+        }
     }
 
     /// Whether the team row has a multi-node term, read from the built row: the
@@ -440,47 +459,39 @@ impl Awake {
     ///
     /// The caller leads every target (its slot is `RESERVED` for the caller)
     /// and keeps `section` alive until its completion counter reaches zero.
-    /// A flat section is published to every target here; a two-level one
+    /// Each published target's generation is bumped and its own parker woken
+    /// (one atomic read-modify-write on its slot when it does not sleep). A flat
+    /// section is published to every target here; a two-level one
     /// (`Section::fanout`) only to its group heads, which publish it to the
     /// rest of their groups ([`publish_group`](Self::publish_group)). Members
     /// the section does not address are not touched.
     pub(crate) fn publish(&self, section: &Section) {
         if section.fanout == 0 {
-            self.publish_to(section, 0..section.dispatched, |_| ROOT);
+            self.publish_to(section, 0..section.dispatched);
         } else {
-            let heads = (0..section.fanout).map(|k| section.group(k).start);
-            // A head's `up` is its own slot: it finishes its own group counter.
-            self.publish_to(section, heads, |slot| slot);
+            self.publish_to(
+                section,
+                (0..section.fanout).map(|k| group(section.dispatched, section.fanout, k).start),
+            );
         }
         trace!(self, None, Publish);
     }
 
-    /// The head on slot `head` of the group that starts at position `pos`
-    /// arms its counter and publishes `section` to the rest of the group.
-    fn publish_group(&self, section: &Section, head: usize, pos: usize) {
-        let group = section.group_at(pos);
+    /// The head of the group at positions `group` arms the group's counter
+    /// (on its slot `head`) and publishes `section` to the rest of the group.
+    fn publish_group(&self, section: &Section, head: usize, group: core::ops::Range<usize>) {
         #[cfg(feature = "test-hooks")]
         crate::test_hooks::count_group_publish();
-        self.slots[head].group.arm(group.len());
-        self.publish_to(section, group.start + 1..group.end, |_| head);
+        self.groups[head].arm(group.len());
+        self.publish_to(section, group.start + 1..group.end);
     }
 
-    /// Bumps the generation of each target in `positions` (one atomic
-    /// read-modify-write on its slot), then wakes its parker; `up(slot)` is
-    /// the counter its share finishes.
-    fn publish_to(
-        &self,
-        section: &Section,
-        positions: impl Iterator<Item = usize> + Clone,
-        up: impl Fn(usize) -> usize,
-    ) {
+    fn publish_to(&self, section: &Section, positions: impl Iterator<Item = usize> + Clone) {
         let ptr = (section as *const Section).cast_mut();
         for pos in positions.clone() {
-            let id = section.slot(pos);
-            let s = &self.slots[id];
+            let s = &self.slots[section.slot(pos)];
             s.arg.store(pos + 1, Ordering::Relaxed);
             s.ptr.store(ptr, Ordering::Relaxed);
-            s.up.store(up(id), Ordering::Relaxed);
             // fetch_add: always the latest value, whichever thread led before.
             s.gen.fetch_add(1, Ordering::SeqCst);
         }
@@ -778,7 +789,6 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
                     waiter = None;
                     let ptr = slot.ptr.load(Ordering::Relaxed);
                     let arg = slot.arg.load(Ordering::Relaxed);
-                    let up = slot.up.load(Ordering::Relaxed);
                     // SAFETY: the leader keeps the section alive until its
                     // completion counter reaches zero, which happens only
                     // after the call below decremented it.
@@ -790,7 +800,7 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
                     trace!(aw, Some(id), SectionBegin);
                     // SAFETY: as above; `aw` outlives this loop, so the wake
                     // after the last decrement does not touch the section.
-                    unsafe { Section::execute_member(aw, id, ptr, arg, up) };
+                    unsafe { Section::execute_member(aw, ptr, arg) };
                     trace!(aw, Some(id), SectionEnd);
                 }
             }
@@ -915,6 +925,7 @@ impl Section {
         slot_data: *const (),
         geometry: Geometry,
         waits: Option<&Waits>,
+        fanout: usize,
     ) -> Self {
         let Geometry {
             dispatched,
@@ -931,43 +942,13 @@ impl Section {
             slot_data,
             over,
             pin,
-            fanout: 0,
-            done: crate::park::Completion::new(dispatched),
+            fanout,
+            done: crate::park::Completion::new(if fanout == 0 { dispatched } else { fanout }),
             barrier: crate::park::Barrier::new(size),
             cancelled: crate::sync::AtomicBool::new(false),
             waits: waits.map_or(core::ptr::null(), |w| w as *const Waits),
             panic: AtomicPtr::new(core::ptr::null_mut()),
         }
-    }
-
-    /// This section published in `fanout` groups (0: flat). Call before it is
-    /// published; `fanout` is at most `dispatched / 2`.
-    pub(crate) fn with_fanout(mut self, fanout: usize) -> Self {
-        debug_assert!(fanout == 0 || (2..=self.dispatched / 2).contains(&fanout));
-        self.fanout = fanout;
-        self.done =
-            crate::park::Completion::new(if fanout == 0 { self.dispatched } else { fanout });
-        self
-    }
-
-    /// The positions of group `k` of a two-level section: `fanout` contiguous
-    /// ranges over `0..dispatched` whose lengths differ by at most one, longer
-    /// ones first.
-    fn group(&self, k: usize) -> core::ops::Range<usize> {
-        let (base, r) = (self.dispatched / self.fanout, self.dispatched % self.fanout);
-        let start = k * base + k.min(r);
-        start..start + base + usize::from(k < r)
-    }
-
-    /// The group whose head is at position `pos`.
-    fn group_at(&self, pos: usize) -> core::ops::Range<usize> {
-        let (base, r) = (self.dispatched / self.fanout, self.dispatched % self.fanout);
-        let long = r * (base + 1);
-        self.group(if pos < long {
-            pos / (base + 1)
-        } else {
-            r + (pos - long) / base
-        })
     }
 
     /// Slot of the target at `pos`.
@@ -985,36 +966,43 @@ impl Section {
         (self.call)(self.data, self, arg);
     }
 
-    /// Runs a dispatched share on member slot `id` and signals completion to
-    /// `up` (`Slot::up`): first, as a group head (`up == id`), it publishes the
-    /// section to the rest of its group.
+    /// Runs a dispatched share on a member thread and signals completion: to
+    /// the section's counter when it is flat, else to the counter of the
+    /// member's group, after publishing the section to the rest of the group
+    /// when the member is its head.
     ///
     /// # Safety
     ///
-    /// `ptr` is the section published for this member with `arg` and `up`; it
-    /// stays alive until its completion counter reaches zero, which needs this
-    /// share's finish (and, for a head, its whole group's). It is not used after
-    /// that finish.
+    /// `ptr` is the section published for this member; it stays alive until
+    /// its completion counter reaches zero, which needs this share's finish
+    /// (and, for a head, its whole group's). It is not used after that finish.
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
-    unsafe fn execute_member(aw: &Awake, id: usize, ptr: *const Section, arg: usize, up: usize) {
+    unsafe fn execute_member(aw: &Awake, ptr: *const Section, arg: usize) {
         // The pool's waiting state outlives the section: read it now, use it
         // after the decrement that may let the leader free the section.
         let waits = (*ptr).waits;
-        {
+        let head = {
             let sec = &*ptr;
-            if up == id {
-                aw.publish_group(sec, id, arg - 1);
-            }
+            let head = (sec.fanout != 0).then(|| {
+                let pos = arg - 1;
+                let group = group_at(sec.dispatched, sec.fanout, pos);
+                let head = sec.slot(group.start);
+                if pos == group.start {
+                    aw.publish_group(sec, head, group);
+                }
+                head
+            });
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sec.call_here(arg)));
             if let Err(p) = r {
                 sec.fail(p);
             }
-        }
+            head
+        };
         let root = core::ptr::addr_of!((*ptr).done);
         let sync = waits.as_ref().map(|w| &w.sync);
-        match aw.slots.get(up) {
+        match head {
             // The group counter lives in `aw`, which outlives the section.
-            Some(head) => head.group.finish(root, sync),
+            Some(head) => aw.groups[head].finish(root, sync),
             None => crate::park::Completion::finish(root, sync),
         }
     }
@@ -1155,4 +1143,28 @@ fn fanouts(row: &WidthCosts, width: usize) -> Box<[u16]> {
     (0..=width)
         .map(|q| u16::try_from(row.section_fanout(q)).unwrap_or(0))
         .collect()
+}
+
+/// The positions of group `k` of a two-level section of `dispatched` targets
+/// in `fanout` groups: contiguous ranges over `0..dispatched` whose lengths
+/// differ by at most one, longer ones first.
+fn group(dispatched: usize, fanout: usize, k: usize) -> core::ops::Range<usize> {
+    let (base, r) = (dispatched / fanout, dispatched % fanout);
+    let start = k * base + k.min(r);
+    start..start + base + usize::from(k < r)
+}
+
+/// The group of position `pos` ([`group`]).
+fn group_at(dispatched: usize, fanout: usize, pos: usize) -> core::ops::Range<usize> {
+    let (base, r) = (dispatched / fanout, dispatched % fanout);
+    let long = r * (base + 1);
+    group(
+        dispatched,
+        fanout,
+        if pos < long {
+            pos / (base + 1)
+        } else {
+            r + (pos - long) / base
+        },
+    )
 }

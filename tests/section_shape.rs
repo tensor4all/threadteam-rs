@@ -178,3 +178,42 @@ fn a_panic_cancels_the_barrier_of_a_two_level_section() {
         .unwrap();
     assert_eq!(n, vec![1; 4]);
 }
+
+/// With a row that prices 12-wide sections two-level, hot members get the
+/// two-level shape and parked ones the flat shape: each level would add an
+/// OS wake latency that the flat section pays once.
+#[test]
+fn parked_group_heads_keep_a_section_flat() {
+    use threadteam::{DispatchCosts, HostClass};
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    test_hooks::set_fanout(None);
+    let section = |team: &Team| {
+        let mut slots = vec![0u8; W];
+        let before = test_hooks::group_publishes();
+        team.exec(W)
+            .fork_sized_slots(&[1; W], &mut slots, |_, s, _| *s = 1)
+            .unwrap();
+        assert_eq!(slots, vec![1; W]);
+        test_hooks::group_publishes() - before
+    };
+    let team = |polls| {
+        Pool::builder()
+            .threads(W)
+            .acquire_timeout(Duration::from_secs(30))
+            .dispatch_costs(DispatchCosts::for_class(HostClass::X86_64Avx512))
+            .spin_polls(polls)
+            .build()
+            .unwrap()
+            .into_team(W)
+            .expect("an idle pool")
+    };
+    // Members spin far longer than the sections are apart: never parked.
+    let hot = team(u32::MAX);
+    section(&hot);
+    assert!(section(&hot) > 0, "hot members took the flat shape");
+    // Members park almost at once; after a pause every head is asleep.
+    let cold = team(1);
+    section(&cold);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(section(&cold), 0, "parked heads took the two-level shape");
+}

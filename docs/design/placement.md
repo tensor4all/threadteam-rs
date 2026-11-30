@@ -452,7 +452,13 @@ row `D` the section is priced from (the class row, the owner's, or the
 calibrated one): two levels of fan-out `f` when
 `min over 2 <= f <= (q-1)/2 of D(f + 1) + D(ceil((q - 1) / f)) < D(q)`, else
 flat; the choice per width is tabled when the pool is built (and when a row is
-calibrated). The `aarch64-apple` row keeps every section up to width 16 flat,
+calibrated). The row prices hot members. Parked members add one OS wake latency
+per level, which a flat section pays once for all its targets, so a section the
+row prices two-level stays flat when one of its group heads is parked: the
+leader reads each head's parker with the read-modify-write its wake would make
+on that line anyway, so the check costs no extra line transfer. The group
+counters are a per-slot array of their own and the pool's `sync` parker sits on
+its own lines, so a flat section touches exactly the lines it did before. The `aarch64-apple` row keeps every section up to width 16 flat,
 `x86_64-avx512` switches at 12.
 
 `split`/`fork` partition the members by team index: child `c` covers a

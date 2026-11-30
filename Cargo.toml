@@ -60,6 +60,11 @@ name = "wake_probe"
 harness = false
 
 [[bench]]
+name = "tree_flat_probe"
+harness = false
+required-features = ["parallel"]
+
+[[bench]]
 name = "idle_trace"
 harness = false
 required-features = ["trace", "parallel"]

@@ -455,10 +455,11 @@ flat; the choice per width is tabled when the pool is built (and when a row is
 calibrated). The row prices hot members. Parked members add one OS wake latency
 per level, which a flat section pays once for all its targets, so a section the
 row prices two-level stays flat when one of its group heads is parked: the
-leader reads each head's parker with the read-modify-write its wake would make
-on that line anyway, so the check costs no extra line transfer. The group
-counters are a per-slot array of their own and the pool's `sync` parker sits on
-its own lines, so a flat section touches exactly the lines it did before. The `aarch64-apple` row keeps every section up to width 16 flat,
+leader reads each head's parker counter, a plain load of the line its wake reads
+anyway. The group counters are a per-slot array of their own, the pool's `sync`
+parker sits on its own lines, and a section narrower than the row's first
+two-level width compares one word kept beside the slot array's address and reads
+nothing else, so a flat section touches the lines it did before. The `aarch64-apple` row keeps every section up to width 16 flat,
 `x86_64-avx512` switches at 12.
 
 `split`/`fork` partition the members by team index: child `c` covers a

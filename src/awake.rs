@@ -119,6 +119,25 @@ impl Slot {
     }
 }
 
+/// The member slots of a pool, and beside their address (which every publish
+/// reads) the word that keeps a narrow section from reading anything else.
+#[repr(C)]
+struct Slots {
+    slots: Box<[Slot]>,
+    /// The fewest dispatched targets any section of this pool's current row
+    /// publishes in two levels (`usize::MAX`: none), from the built row or,
+    /// once installed, the calibrated one. A pricing hint read with Relaxed
+    /// ordering: the fan-out table stays the authority above it.
+    two_level_from: AtomicUsize,
+}
+
+impl core::ops::Deref for Slots {
+    type Target = [Slot];
+    fn deref(&self) -> &[Slot] {
+        &self.slots
+    }
+}
+
 /// The waiting state of one pool (`docs/design/waiting.md`).
 ///
 /// On lines of its own: the member that finishes a section's last share
@@ -141,7 +160,7 @@ pub(crate) struct Waits {
 
 /// Shared state of the awake members of one pool.
 pub(crate) struct Awake {
-    slots: Box<[Slot]>,
+    slots: Slots,
     /// What the joins and barriers of this pool's sections sleep on, and the
     /// pool's spin budget (`docs/design/waiting.md`).
     pub(crate) waits: Waits,
@@ -204,8 +223,12 @@ impl Awake {
     ) -> Self {
         let explicit_costs = costs.is_some();
         let costs = costs.unwrap_or_else(DispatchCosts::host_default);
+        let fanout = fanouts(costs.team_row(), width);
         Awake {
-            slots: (0..width).map(|_| Slot::new()).collect(),
+            slots: Slots {
+                slots: (0..width).map(|_| Slot::new()).collect(),
+                two_level_from: AtomicUsize::new(two_level_from(&fanout)),
+            },
             waits: Waits {
                 sync: Parker::new(),
                 spin_polls,
@@ -217,7 +240,7 @@ impl Awake {
             release_epoch: AtomicUsize::new(0),
             defaults,
             explicit_costs,
-            fanout: fanouts(costs.team_row(), width),
+            fanout,
             groups: (0..width).map(|_| crate::park::Group::new()).collect(),
             costs,
             calibrated_team: OnceLock::new(),
@@ -258,14 +281,21 @@ impl Awake {
     /// section the row prices two-level stays flat when any of its group heads
     /// is parked, read from the head's own parker ([`Parker::parked_hint`],
     /// the read-modify-write the publish's wake makes on the same line anyway).
-    /// Fewer than four targets cannot form two groups of two and read nothing.
+    /// A section below the row's first two-level width compares one word and
+    /// reads nothing else.
     pub(crate) fn fanout(&self, dispatched: usize, slot_of: impl Fn(usize) -> usize) -> usize {
-        if dispatched < 4 {
-            return 0;
-        }
         #[cfg(feature = "test-hooks")]
         if let Some(f) = crate::test_hooks::fanout() {
-            return if f < 2 { 0 } else { f.min(dispatched / 2) };
+            return if f < 2 || dispatched < 4 {
+                0
+            } else {
+                f.min(dispatched / 2)
+            };
+        }
+        // A section narrower than the first two-level width of the row reads
+        // nothing else: this word sits with `slots`, which the publish reads.
+        if dispatched < self.slots.two_level_from.load(Ordering::Relaxed) {
+            return 0;
         }
         let table = self.calibrated_team.get().map_or(&self.fanout, |c| &c.1);
         let f = table.get(dispatched + 1).map_or(0, |&f| usize::from(f));
@@ -320,9 +350,12 @@ impl Awake {
     /// Installs a calibrated team row; `AlreadyCalibrated` if another call won.
     pub(crate) fn install_team_row(&self, row: WidthCosts) -> Result<(), CalibrationError> {
         let fanout = fanouts(&row, self.slots.len());
+        let from = two_level_from(&fanout);
         self.calibrated_team
             .set((row, fanout))
-            .map_err(|_| CalibrationError::AlreadyCalibrated)
+            .map_err(|_| CalibrationError::AlreadyCalibrated)?;
+        self.slots.two_level_from.store(from, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Records the node of each member's CPU in a placement: member `k >= 1`, on
@@ -1167,4 +1200,13 @@ fn group_at(dispatched: usize, fanout: usize, pos: usize) -> core::ops::Range<us
             r + (pos - long) / base
         },
     )
+}
+
+/// The fewest dispatched targets with a two-level fan-out in `fanout`
+/// (indexed by participants), `usize::MAX` when there is none.
+fn two_level_from(fanout: &[u16]) -> usize {
+    fanout
+        .iter()
+        .position(|&f| f != 0)
+        .map_or(usize::MAX, |q| q - 1)
 }

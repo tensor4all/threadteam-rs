@@ -129,12 +129,11 @@ impl Parker {
     }
 
     /// Whether a member is parked here now: a hint, not a synchronization (the
-    /// member may park or wake right after). A read-modify-write rather than a
-    /// load, so that it takes the line for writing, as the [`wake`](Self::wake)
-    /// that follows on the same parker does: the hint costs the leader no
-    /// second transfer of the line.
+    /// member may park or wake right after), so a plain load. It reads the line
+    /// the [`wake`](Self::wake) that follows reads anyway (LLVM lowers that
+    /// `fetch_add(0)` to a fence and a load on x86-64), and writes nothing.
     pub fn parked_hint(&self) -> bool {
-        self.parked.fetch_add(0, Ordering::Relaxed) != 0
+        self.parked.load(Ordering::Relaxed) != 0
     }
 
     /// Wakes every parked member; call after changing the state they wait on.

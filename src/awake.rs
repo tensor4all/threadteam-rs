@@ -479,6 +479,51 @@ impl Awake {
         }
     }
 
+    /// Keeps every section of this pool flat until the guard drops, then
+    /// restores the first two-level width of the row in force: a calibration
+    /// measures flat sections, so the row it installs prices the flat shape the
+    /// two-level decision compares against (`Exec::calibrate_dispatch_costs`).
+    /// No section reads anything more: it is the word a narrow section compares.
+    pub(crate) fn flat_while_calibrating(&self) -> impl Drop + '_ {
+        struct Restore<'a>(&'a Awake);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let aw = self.0;
+                let table = aw.calibrated_team.get().map_or(&aw.fanout, |c| &c.1);
+                aw.slots
+                    .two_level_from
+                    .store(two_level_from(table), Ordering::Relaxed);
+            }
+        }
+        self.slots
+            .two_level_from
+            .store(usize::MAX, Ordering::Relaxed);
+        Restore(self)
+    }
+
+    /// Members whose parker has a sleeper now (test hook).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn parked_members(&self) -> usize {
+        self.slots.iter().filter(|s| s.park.parked_hint()).count()
+    }
+
+    /// Number of member slots (tests).
+    #[cfg(test)]
+    pub(crate) fn len_slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// The first two-level width in force and the fan-out the table gives a
+    /// section of `participants` (tests).
+    #[cfg(test)]
+    pub(crate) fn shape_state(&self, participants: usize) -> (usize, usize) {
+        let table = self.calibrated_team.get().map_or(&self.fanout, |c| &c.1);
+        (
+            self.slots.two_level_from.load(Ordering::Relaxed),
+            table.get(participants).map_or(0, |&f| usize::from(f)),
+        )
+    }
+
     /// Wakes every parked member (see [`Parker`]); a test hook, the entries wake
     /// only the slots they changed.
     #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]

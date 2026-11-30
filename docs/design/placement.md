@@ -444,23 +444,28 @@ sizes differ by at most one. The leader publishes only to the first member of
 each group (its head); a head publishes the section to the rest of its group
 before it runs its own share. Every member decrements its head's group counter
 and the one that brings it to zero decrements the section's completion, which
-counts groups; only the leader waits. The group counter and the word that names
-it are fields of each member slot, so nothing is allocated per section, and
-the shares, their order, the join, the barrier, the panic propagation and
+counts groups; only the leader waits. A member finds its group and head from
+its own position, and the group counters are allocated with the pool (one per
+member slot), so nothing is allocated per section, and the shares, their order, the join, the barrier, the panic propagation and
 cancellation are those of the flat section. The shape is chosen from the team
 row `D` the section is priced from (the class row, the owner's, or the
 calibrated one): two levels of fan-out `f` when
 `min over 2 <= f <= (q-1)/2 of D(f + 1) + D(ceil((q - 1) / f)) < D(q)`, else
 flat; the choice per width is tabled when the pool is built (and when a row is
-calibrated). The row prices hot members. Parked members add one OS wake latency
+calibrated). A row with a multi-node term prices every section of both shapes
+on two nodes (the table is per width, not per team), which charges the term once
+to the flat section and twice to the two-level one; such a row therefore keeps
+more widths flat, also for a team on one node. The row prices hot members. Parked members add one OS wake latency
 per level, which a flat section pays once for all its targets, so a section the
 row prices two-level stays flat when one of its group heads is parked: the
 leader reads each head's parker counter, a plain load of the line its wake reads
 anyway. The group counters are a per-slot array of their own, the pool's `sync`
 parker sits on its own lines, and a section narrower than the row's first
 two-level width compares one word kept beside the slot array's address and reads
-nothing else, so a flat section touches the lines it did before. The `aarch64-apple` row keeps every section up to width 16 flat,
-`x86_64-avx512` switches at 12.
+nothing else, so a flat section touches the lines it did before. The
+`aarch64-apple` row keeps every section up to width 16 flat, `x86_64-avx512`
+switches at 12. `benches/tree_flat_probe.rs` times both shapes hot, parked and
+with only the group heads hot.
 
 `split`/`fork` partition the members by team index: child `c` covers a
 contiguous index range; child 0 is led by the calling thread and the other
@@ -1163,7 +1168,11 @@ serial_estimate >= PAYS * sections * D(width)        (PAYS = 3)
   (threadteam-rs#92). It runs the shipped probe (`benches/dispatch_cost.rs`,
   `team/load10us-minus-10us`): back-to-back `for_ranges(w, 1, ..)` calls on a
   team token, the full entry a consumer pays, at widths 2, 4 and 6 up to the
-  token's budget plus the budget. A token with team authority measures on
+  token's budget plus the budget. Every section of the pool is flat while it
+  measures, so the installed row is a row of flat sections, the cost the
+  two-level choice compares the two-level shape against; a row measured on
+  the shape it chose would price the two-level width with a two-level cost
+  and could flip it back to flat. A token with team authority measures on
   itself; a plain token reserves members for the call and measures on a team
   token over them whose scope records its placement as a `Team`'s whole-team
   scope does. It takes the median of 9 batches per width and accepts the

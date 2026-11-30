@@ -81,3 +81,9 @@ pub fn group_publishes() -> usize {
 pub(crate) fn count_group_publish() {
     GROUP_PUBLISHES.fetch_add(1, Ordering::SeqCst);
 }
+
+/// Members of `pool` asleep in their parker now, so that a test can wait until
+/// they are all parked instead of sleeping for a guessed time.
+pub fn parked_members(pool: &Pool) -> usize {
+    pool.awake.parked_members()
+}

@@ -264,6 +264,10 @@ impl Exec<'_> {
         if budget < needed {
             return Err(CalibrationError::BudgetTooSmall { needed });
         }
+        // Every section is flat while the ladder runs, so the row measures the
+        // flat shape that `WidthCosts::section_fanout` compares the two-level
+        // one against; the guard drops before the row is installed.
+        let flat = awake.flat_while_calibrating();
         let anchors = if self.team.is_some() {
             // A token with team authority measures on itself: the sections are
             // the ones its own consumers dispatch.
@@ -304,6 +308,7 @@ impl Exec<'_> {
         // The ladder is 2, 4, 6 below the budget and then the budget, capped at
         // u16::MAX, with the budget at least 2: at most four strictly increasing
         // widths in 2..=u16::MAX, which `from_anchors` always accepts.
+        drop(flat);
         let row = WidthCosts::from_anchors(&anchors[..len])
             .expect("a ladder of at most four strictly increasing widths from 2 to u16::MAX");
         awake.install_team_row(row)?;

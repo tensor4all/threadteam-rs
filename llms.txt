@@ -13,6 +13,7 @@ broadcast across a team. No Rayon type appears in the public API, and there is n
 - [Placement](docs/design/placement.md): what a team owns and how nesting is rejected.
 - [Waiting](docs/design/waiting.md): how a join is structured and what it costs.
 - [Thresholds](docs/design/thresholds.md): when splitting pays for itself, with the data behind it.
+- [Substrate decision](docs/design/substrate-decision.md): keep the Rayon substrate until a measurement separates it, and the measurement that would flip that.
 - [Repository rules](REPOSITORY_RULES.md): conventions for changes, tests, and releases.
 
 ## Repository

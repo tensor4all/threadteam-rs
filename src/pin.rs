@@ -709,6 +709,22 @@ pub(crate) fn home_pin(home: Home, owner: Owner) -> Option<LeaderPin> {
     place_leader(&here, home, owner)
 }
 
+/// Pins the calling thread onto `home` for one inline region of a single
+/// participant (the width-1 case of `PoolBuilder::cpus`), and gives it the mask
+/// it had when the guard drops, on return and on unwind. The previous mask is a
+/// stack `CpuMask`: nothing allocates.
+///
+/// Nothing changes when the mask is one CPU already (the caller is pinned, or an
+/// enclosing region put it there) or does not hold `home` (a leader is never
+/// moved outside the mask its caller gave it), or when the kernel refuses.
+pub(crate) fn inline_pin(home: usize) -> Option<LeaderPin> {
+    let here = read_here()?;
+    if count(&here) == 1 || !contains(&here, home) {
+        return None;
+    }
+    LeaderPin::enter(&here, home)
+}
+
 /// Runs `f` with the calling thread's mask widened to `S` when it leads a
 /// placed root scope, and puts `{S[0]}` back when `f` returns or unwinds. On
 /// any other thread, or in a scope that placed nobody, it just calls `f`.

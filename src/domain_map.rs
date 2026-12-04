@@ -364,6 +364,11 @@ impl Placer {
         self
     }
 
+    /// Whether the pool has an explicit CPU set (`PoolBuilder::cpus`).
+    pub(crate) fn has_cpus(&self) -> bool {
+        self.explicit.is_some()
+    }
+
     /// The `proc_bind` entry of nesting level `depth`; the last entry serves
     /// every deeper level.
     pub(crate) fn bind(&self, depth: usize) -> ProcBind {
@@ -384,7 +389,10 @@ impl Placer {
         width: usize,
     ) -> Arc<Resolved> {
         let mask = match (mask, bind) {
-            (Some(mask), _) if width >= 2 => match &self.explicit {
+            // A region of one participant is placed only under an explicit set
+            // (spec 3.4: a hard constraint "including at width one"); without
+            // one there is nothing to pin.
+            (Some(mask), _) if width >= 2 || self.explicit.is_some() => match &self.explicit {
                 Some(allowed) => mask.intersect(allowed),
                 None => *mask,
             },
@@ -545,7 +553,9 @@ impl Placer {
     /// participants is [`Pin::TooFew`].
     fn compute(&self, key: Key) -> Resolved {
         let unknown = |list: Option<Arc<PlaceList>>, pin: Pin| Resolved::unknown(key, list, pin);
-        if key.mask == MaskKey::EMPTY || (key.origin.is_none() && key.width < 2) {
+        if key.mask == MaskKey::EMPTY
+            || (key.origin.is_none() && key.width < 2 && self.explicit.is_none())
+        {
             return unknown(None, Pin::Unpinned);
         }
         if key.mask.count() < key.width {

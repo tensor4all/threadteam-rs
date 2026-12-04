@@ -644,6 +644,26 @@ impl<'p> Exec<'p> {
         self.map.get_or_init(|| self.resolve())
     }
 
+    /// The pin of a region of one participant that runs inline on the calling
+    /// thread under an explicit CPU set (`PoolBuilder::cpus`): the caller is on
+    /// the CPU the region's map names until the guard drops, which gives its own
+    /// mask back. `None` without a set, for a child (it selects what its parent
+    /// placed), for a wider region, or when the leader's mask holds none of the
+    /// set.
+    fn inline_pin(&self) -> Option<crate::pin::LeaderPin> {
+        let pool = self.pool?;
+        if self.budget.get() != 1 || self.child || self.origin.is_some() {
+            return None;
+        }
+        if !pool.awake.placer.has_cpus() {
+            return None;
+        }
+        match self.resolved().pin() {
+            Pin::Cpus(cpus) => crate::pin::inline_pin(usize::from(*cpus.first()?)),
+            _ => None,
+        }
+    }
+
     /// Looks this region's placement up (see [`places`](Exec::places)).
     fn resolve(&self) -> Arc<Resolved> {
         let width = self.budget.get();
@@ -671,7 +691,7 @@ impl<'p> Exec<'p> {
             };
         }
         let bind = self.proc_bind.unwrap_or_else(|| placer.bind(0));
-        if bind == ProcBind::Unpinned || width < 2 {
+        if bind == ProcBind::Unpinned || (width < 2 && !placer.has_cpus()) {
             return placer.unknown(width);
         }
         placer.root(crate::pin::region_mask().as_ref(), bind, width)
@@ -1016,6 +1036,11 @@ impl<'p> Exec<'p> {
                 sched::run_tasks(pool, tasks, &self.track, |k| body(k, None));
             }
             _ => {
+                let _pin = if self.team.is_none() {
+                    self.inline_pin()
+                } else {
+                    None
+                };
                 for k in 0..tasks {
                     // The members of child `k`, as `split_raw` hands them out.
                     // This arm runs every share on the calling thread, which
@@ -1070,6 +1095,11 @@ impl<'p> Exec<'p> {
             }
             (None, Some(pool)) if tasks > 1 => sched::run_tasks(pool, tasks, track, body),
             _ => {
+                let _pin = if self.team.is_none() {
+                    self.inline_pin()
+                } else {
+                    None
+                };
                 for k in 0..tasks {
                     body(k);
                 }
@@ -1147,6 +1177,7 @@ impl<'p> Exec<'p> {
         let pool = match self.pool {
             Some(pool) if self.budget.get() > 1 => pool,
             _ => {
+                let _pin = self.inline_pin();
                 let _live = self.track.task();
                 f(0);
                 return Ok(());
@@ -1275,6 +1306,7 @@ impl<'p> Exec<'p> {
                 return sched::enter(pool, &self.track, move || f(width));
             }
         }
+        let _pin = self.inline_pin();
         f(NonZeroUsize::MIN)
     }
 
@@ -1463,6 +1495,9 @@ impl<'p> Exec<'p> {
             Some(pool) if self.budget.get() > 1 => pool,
             _ => {
                 let policy = self.pool.map_or(WaitPolicy::DEFAULT, Pool::wait_policy);
+                // The map is read before the pin, from the caller's own mask.
+                let map = Arc::clone(self.resolved());
+                let _pin = self.inline_pin();
                 return Ok(f(TeamExec {
                     awake: None,
                     ids: &[],
@@ -1470,7 +1505,7 @@ impl<'p> Exec<'p> {
                     track: self.track.alias(),
                     over: false,
                     lead_node: crate::pin::NO_NODE,
-                    map: OnceLock::from(Arc::clone(self.resolved())),
+                    map: OnceLock::from(map),
                     origin: None,
                 }));
             }

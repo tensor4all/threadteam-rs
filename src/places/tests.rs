@@ -21,7 +21,7 @@ pub(crate) fn xeon_llc_is_node() -> Topology {
 
 /// Two sockets of 8 single-thread cores, SNC2 (four nodes of 4 CPUs), the L3
 /// reported per socket.
-fn xeon_snc2() -> Topology {
+pub(crate) fn xeon_snc2() -> Topology {
     Topology::from_sets(
         Some(vec![r(0, 7), r(8, 15)]),
         Some(vec![
@@ -378,4 +378,40 @@ fn assign_rejects_out_of_range_inputs() {
     }; 2];
     assert!(!assign_into(Policy::Primary, part(0, 2), 2, &mut out));
     assert!(assign_into(Policy::Primary, part(0, 2), 1, &mut []));
+}
+
+#[test]
+fn inherit_partition_cuts_a_partition_in_the_next_level() {
+    let t = xeon_llc_is_node();
+    let nodes = places(&t, Places::NumaDomains);
+    let cores = places(&t, Places::Cores);
+    let threads = places(&t, Places::Threads);
+    // Node 1 (positions 8..16) as threads: places 8..16, led by its first.
+    let one = std::iter::once(part(1, 1));
+    assert_eq!(
+        inherit_partition(&nodes, &threads, one, 1),
+        Some((part(8, 8), 8))
+    );
+    // As cores: node 1's four cores (cores come in the order of their lowest
+    // position).
+    let one = std::iter::once(part(1, 1));
+    assert_eq!(
+        inherit_partition(&nodes, &cores, one, 1),
+        Some((part(4, 4), 4))
+    );
+    // The hull of two partitions; the leader on the second.
+    let two = [part(0, 1), part(1, 1)].into_iter();
+    assert_eq!(
+        inherit_partition(&nodes, &threads, two, 1),
+        Some((part(0, 16), 8))
+    );
+    // Nothing to inherit.
+    assert_eq!(
+        inherit_partition(&nodes, &threads, std::iter::empty(), 0),
+        None
+    );
+    assert_eq!(
+        inherit_partition(&nodes, &threads, std::iter::once(part(1, 5)), 0),
+        None
+    );
 }

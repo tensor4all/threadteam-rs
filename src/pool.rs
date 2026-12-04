@@ -5,7 +5,7 @@ use crate::cost::DispatchCosts;
 use crate::domain_map::DomainMap;
 use crate::error::Error;
 use crate::pin::PinStrategy;
-use crate::places::{DomainLevel, Places, ProcBind};
+use crate::places::{DomainLevel, Partition, PlaceList, Places, ProcBind};
 use crate::policy::{Qos, WaitPolicy};
 use crate::topology::Topology;
 use core::fmt;
@@ -347,20 +347,59 @@ impl Pool {
         if proc_bind == ProcBind::Unpinned {
             return Some(DomainMap::unknown(width));
         }
+        let list = self.level_list(0)?;
+        let parent = (0..list.len()).find(|&i| list.place(i).contains(&0))?;
+        self.placed_map(width, proc_bind, 0, &list, list.full(), parent)
+    }
+
+    /// The places of nesting level `depth`: entry `depth` of
+    /// [`Pool::places`], the last entry serving every deeper level.
+    pub(crate) fn level_list(&self, depth: usize) -> Option<Arc<PlaceList>> {
+        let places = &self.levels.places;
+        let kind = places.get(depth).or_else(|| places.last())?;
+        let topology = self.topology();
+        kind.resolve(topology, topology.cpus()).ok().map(Arc::new)
+    }
+
+    /// The `proc_bind` clause of nesting level `depth`, with the same
+    /// last-entry rule.
+    pub(crate) fn level_bind(&self, depth: usize) -> Option<ProcBind> {
+        let binds = &self.levels.proc_bind;
+        binds.get(depth).or_else(|| binds.last()).copied()
+    }
+
+    /// The map of `width` participants placed by `proc_bind` inside
+    /// `partition` of `list` (the places of level `depth`), the parent on
+    /// place `parent`.
+    pub(crate) fn placed_map(
+        &self,
+        width: usize,
+        proc_bind: ProcBind,
+        depth: usize,
+        list: &Arc<PlaceList>,
+        partition: Partition,
+        parent: usize,
+    ) -> Option<DomainMap> {
+        if width == 0 {
+            return None;
+        }
+        if proc_bind == ProcBind::Unpinned {
+            return Some(DomainMap::unknown(width));
+        }
         let topology = self.topology();
         let mask = topology.cpus();
-        let list = self.levels.places.first()?.resolve(topology, mask).ok()?;
-        let parent = (0..list.len()).find(|&i| list.place(i).contains(&0))?;
         let policy = proc_bind.resolve(
             self.levels.auto_domain,
             topology,
             mask,
-            &list,
-            list.full(),
+            list,
+            partition,
             parent,
             width,
         )?;
-        DomainMap::build(topology, mask, &list, policy, parent, width)
+        DomainMap::build_in(
+            topology, mask, list, depth, policy, partition, parent, width,
+        )
     }
 
     /// The level [`ProcBind::Auto`] tests against

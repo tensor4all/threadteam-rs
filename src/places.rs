@@ -109,9 +109,11 @@ pub enum ProcBind {
     ///
     /// Why: the test needs only the topology, the partition and the width, so
     /// the map is the same however the region is reached and `assign`'s rule
-    /// is unchanged. Partition inheritance through `fork`, `fork_sized` and
-    /// `split` is not yet wired; until then only the outermost rule is
-    /// observable.
+    /// is unchanged. The children of a placed region
+    /// ([`Exec::fork`](crate::Exec::fork), [`Exec::fork_sized`](crate::Exec::fork_sized))
+    /// inherit as described: the partition is the hull of what their
+    /// participants were left, expressed in the places of the next level, and
+    /// the parent place is their leader's own place.
     Auto,
     /// Do not pin: participants keep the mask they already have.
     Unpinned,
@@ -448,6 +450,47 @@ pub(crate) fn assign(
             }
         }
     })
+}
+
+/// The partition a child region inherits, expressed in the places of the next
+/// nesting level.
+///
+/// `parts` are the partitions (of `from`) its participants inherited from the
+/// parent assignment and `place` the place (of `from`) of the child's leader.
+/// The child's partition is the smallest run of `to` places meeting the
+/// positions of the hull of `parts`; its parent place is the `to` place that
+/// holds the leader's lowest position. `None` when `parts` is empty or a
+/// partition is empty or out of range.
+pub(crate) fn inherit_partition(
+    from: &PlaceList,
+    to: &PlaceList,
+    parts: impl Iterator<Item = Partition>,
+    place: usize,
+) -> Option<(Partition, usize)> {
+    let (mut lo, mut hi) = (usize::MAX, 0usize);
+    for part in parts {
+        if part.len == 0 || part.start + part.len > from.len() {
+            return None;
+        }
+        lo = lo.min(part.start);
+        hi = hi.max(part.start + part.len);
+    }
+    if lo >= hi || place >= from.len() {
+        return None;
+    }
+    let in_hull = |pos: usize| (lo..hi).any(|i| from.place(i).contains(&pos));
+    let mut meets = (0..to.len()).filter(|&j| to.place(j).iter().any(|&p| in_hull(p)));
+    let first = meets.next()?;
+    let last = meets.last().unwrap_or(first);
+    let leader = *from.place(place).first()?;
+    let parent = (first..=last).find(|&j| to.place(j).contains(&leader))?;
+    Some((
+        Partition {
+            start: first,
+            len: last - first + 1,
+        },
+        parent,
+    ))
 }
 
 /// [`assign`] for every participant `0..out.len()`, into `out`. Returns

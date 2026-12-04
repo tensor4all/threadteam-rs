@@ -6,7 +6,9 @@
 //! it afterwards is an index into a boxed slice and allocates nothing. No OS
 //! CPU id appears in it: a node or a domain is an opaque key.
 
-use crate::places::{assign, Assignment, PlaceList, Policy};
+use std::sync::Arc;
+
+use crate::places::{assign, Assignment, Partition, PlaceList, Policy};
 use crate::topology::Topology;
 
 macro_rules! opaque_key {
@@ -66,6 +68,18 @@ pub struct DomainMap {
     domains: Box<[DomainKey]>,
     /// Per participant, its index into `domains`.
     index: Box<[usize]>,
+    /// What the participants' children inherit; `None` for an unpinned map.
+    region: Option<Region>,
+}
+
+/// The assignment behind a [`DomainMap`]: the places of nesting level `depth`
+/// and, per participant, its place and the partition its children inherit
+/// (`assign`'s result), read when a region forks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Region {
+    pub(crate) depth: usize,
+    pub(crate) list: Arc<PlaceList>,
+    pub(crate) assigns: Box<[Assignment]>,
 }
 
 impl DomainMap {
@@ -99,9 +113,9 @@ impl DomainMap {
     }
 
     /// The map of `width` participants assigned by `policy` over `list` (places
-    /// of the CPU positions `mask`, ascending OS CPU ids), the parent on place
-    /// `parent`, the whole list as the partition. `None` when the assignment
-    /// is undefined (no participant, `parent` out of range).
+    /// of the CPU positions `mask`, ascending OS CPU ids), the whole list as
+    /// the partition, the parent on place `parent`, at depth 0.
+    #[cfg(test)]
     pub(crate) fn build(
         topology: &Topology,
         mask: &[usize],
@@ -110,16 +124,56 @@ impl DomainMap {
         parent: usize,
         width: usize,
     ) -> Option<Self> {
+        let part = list.full();
+        Self::build_in(
+            topology,
+            mask,
+            &Arc::new(list.clone()),
+            0,
+            policy,
+            part,
+            parent,
+            width,
+        )
+    }
+
+    /// The map of `width` participants assigned by `policy` inside `partition`
+    /// of `list` (the places of nesting level `depth`), the parent on place
+    /// `parent`. `None` when the assignment is undefined (no participant,
+    /// `parent` outside the partition).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_in(
+        topology: &Topology,
+        mask: &[usize],
+        list: &Arc<PlaceList>,
+        depth: usize,
+        policy: Policy,
+        partition: Partition,
+        parent: usize,
+        width: usize,
+    ) -> Option<Self> {
         if width == 0 {
             return None;
         }
-        let keys = (0..width)
-            .map(|i| {
-                let Assignment { place, .. } = assign(policy, list.full(), parent, width, i)?;
-                Some(keys_of(topology, mask, list.place(place)))
-            })
+        let assigns = (0..width)
+            .map(|i| assign(policy, partition, parent, width, i))
             .collect::<Option<Vec<_>>>()?;
-        Some(Self::from_keys(keys))
+        let keys = assigns
+            .iter()
+            .map(|a| keys_of(topology, mask, list.place(a.place)))
+            .collect();
+        let mut map = Self::from_keys(keys);
+        map.region = Some(Region {
+            depth,
+            list: Arc::clone(list),
+            assigns: assigns.into(),
+        });
+        Some(map)
+    }
+
+    /// The assignment behind this map, for the children of a fork.
+    pub(crate) fn region(&self) -> Option<&Region> {
+        self.region.as_ref()
     }
 
     fn from_keys(keys: Vec<(NodeKey, DomainKey)>) -> Self {
@@ -153,6 +207,7 @@ impl DomainMap {
             places,
             domains: domains.into(),
             index: index.into(),
+            region: None,
         }
     }
 }

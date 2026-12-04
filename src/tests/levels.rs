@@ -137,3 +137,200 @@ fn a_concrete_clause_also_yields_a_map() {
         .placed();
     assert_eq!(spread.domains().len(), 2);
 }
+
+// Partition inheritance through `fork` and `fork_sized`, on injected
+// topologies (threadteam-rs#88).
+#[cfg(feature = "parallel")]
+mod inheritance {
+    use crate::domain_map::DomainKey;
+    use crate::places::tests::{epyc_nps1, xeon_llc_is_node, xeon_snc2};
+    use crate::places::Partition;
+    use crate::{Exec, Places, Pool, ProcBind, Topology};
+    use std::sync::Mutex;
+
+    type Seen = (usize, Option<(usize, Partition, usize)>, Vec<DomainKey>);
+
+    fn pool(topology: Topology, places: &[Places], binds: &[ProcBind]) -> Pool {
+        Pool::builder()
+            .threads(4)
+            .topology(topology)
+            .places(places)
+            .proc_bind(binds)
+            .build()
+            .unwrap()
+    }
+
+    fn part(start: usize, len: usize) -> Partition {
+        Partition { start, len }
+    }
+
+    /// What each child saw: its index, what it inherited and the domain of each
+    /// of its participants. Sorted by child index.
+    fn seen(exec: Exec<'_>, shares: Option<&[usize]>) -> Vec<Seen> {
+        let out = Mutex::new(Vec::new());
+        let note = |i: usize, child: Exec<'_>| {
+            let doms = (0..child.budget().get())
+                .map(|p| {
+                    child
+                        .participant(p)
+                        .map_or(DomainKey::UNKNOWN, |x| x.domain)
+                })
+                .collect();
+            out.lock().unwrap().push((i, child.inherited(), doms));
+        };
+        match shares {
+            Some(s) => exec.fork_sized(s, note).unwrap(),
+            None => exec.fork(2, note),
+        }
+        let mut v = out.into_inner().unwrap();
+        v.sort_by_key(|x| x.0);
+        v
+    }
+
+    #[test]
+    fn children_of_a_spread_parent_stay_close_inside_their_domain() {
+        // 2 nodes x 8 CPUs; level 0 = nodes, level 1 = threads, Auto below.
+        let pool = pool(
+            xeon_llc_is_node(),
+            &[Places::NumaDomains, Places::Threads],
+            &[ProcBind::Auto, ProcBind::Auto],
+        );
+        for shares in [None, Some(&[2usize, 2][..])] {
+            let exec = Exec::new(&pool, 4)
+                .unwrap()
+                .proc_bind(ProcBind::Spread)
+                .placed();
+            // Spread, 4 participants on 2 places: two per node.
+            assert_eq!(exec.domains().len(), 2);
+            let kids = seen(exec, shares);
+            assert_eq!(kids.len(), 2);
+            // Each child inherited one node's eight threads (level 1), led from
+            // that node's first thread, and tiles the parent's 16.
+            assert_eq!(kids[0].1, Some((1, part(0, 8), 0)));
+            assert_eq!(kids[1].1, Some((1, part(8, 8), 8)));
+            for (_, _, doms) in &kids {
+                // `Auto` in a one-domain partition: `Close`, one domain.
+                assert_eq!(doms.len(), 2);
+                assert_eq!(doms[0], doms[1]);
+            }
+            assert_ne!(kids[0].2[0], kids[1].2[0]);
+        }
+    }
+
+    #[test]
+    fn children_of_a_close_parent_resolve_as_at_the_outermost_level() {
+        let pool = pool(
+            xeon_llc_is_node(),
+            &[Places::NumaDomains, Places::Threads],
+            &[ProcBind::Auto, ProcBind::Auto],
+        );
+        let exec = Exec::new(&pool, 4)
+            .unwrap()
+            .proc_bind(ProcBind::Close)
+            .placed();
+        let kids = seen(exec, None);
+        // Close inherits the whole partition: both children see all 16 threads;
+        // child `k` is led by participant `2k`, on node `k`.
+        assert_eq!(kids[0].1, Some((1, part(0, 16), 0)));
+        assert_eq!(kids[1].1, Some((1, part(0, 16), 8)));
+        // The first child sits where the outermost region does, so its map is
+        // the outermost map of the same width.
+        let outer = pool.domain_map(2, ProcBind::Auto).unwrap();
+        assert_eq!(kids[0].2, vec![outer.participant(0).unwrap().domain; 2]);
+        assert_eq!(kids[0].2.len(), 2);
+        assert_ne!(kids[0].2[0], kids[1].2[0]);
+    }
+
+    #[test]
+    fn a_primary_parent_hands_down_its_whole_partition() {
+        let pool = pool(
+            xeon_llc_is_node(),
+            &[Places::NumaDomains, Places::Threads],
+            &[ProcBind::Auto, ProcBind::Auto],
+        );
+        let exec = Exec::new(&pool, 4)
+            .unwrap()
+            .proc_bind(ProcBind::Primary)
+            .placed();
+        for k in seen(exec, None) {
+            assert_eq!(k.1.unwrap().1, part(0, 16));
+            assert_eq!(k.1.unwrap().2, 0);
+        }
+    }
+
+    #[test]
+    fn fork_sized_children_get_contiguous_subpartitions_that_tile_the_parents() {
+        // SNC2: four nodes of 4 CPUs; Spread puts one participant per node.
+        let pool = pool(
+            xeon_snc2(),
+            &[Places::NumaDomains, Places::Threads],
+            &[ProcBind::Auto, ProcBind::Auto],
+        );
+        let exec = Exec::new(&pool, 4)
+            .unwrap()
+            .proc_bind(ProcBind::Spread)
+            .placed();
+        let kids = seen(exec, Some(&[3, 1]));
+        let parts: Vec<_> = kids.iter().map(|k| k.1.unwrap().1).collect();
+        assert_eq!(parts, vec![part(0, 12), part(12, 4)]);
+        // The three-participant child spans nodes 0..=2 but its three
+        // threads fit the four CPUs of its leader's node, so `Auto` closes
+        // them there; the one-participant child fits too.
+        assert_eq!(kids[0].2.len(), 3);
+        assert_eq!(kids[1].2.len(), 1);
+        assert!(kids[0].2.iter().all(|d| *d == kids[0].2[0]));
+        assert_ne!(kids[0].2[0], kids[1].2[0]);
+    }
+
+    #[test]
+    fn epyc_children_inherit_their_ccx_as_cores() {
+        let pool = pool(
+            epyc_nps1(),
+            &[Places::LlCaches, Places::Cores],
+            &[ProcBind::Spread, ProcBind::Close],
+        );
+        let exec = Exec::new(&pool, 4).unwrap().placed();
+        // One participant per CCX; each is a child of its own on 8 cores.
+        let kids = seen(exec, Some(&[1, 1, 1, 1]));
+        for (i, k) in kids.iter().enumerate() {
+            assert_eq!(k.1, Some((1, part(8 * i, 8), 8 * i)));
+        }
+    }
+
+    #[test]
+    fn a_child_keeps_its_partition_when_it_is_placed_again() {
+        let pool = pool(
+            xeon_llc_is_node(),
+            &[Places::NumaDomains, Places::Threads],
+            &[ProcBind::Auto, ProcBind::Auto],
+        );
+        let exec = Exec::new(&pool, 4)
+            .unwrap()
+            .proc_bind(ProcBind::Spread)
+            .placed();
+        exec.fork(2, |i, child| {
+            // Spread over two participants, inside one node: still one node.
+            let again = child.proc_bind(ProcBind::Spread).placed();
+            assert_eq!(again.domains().len(), 1, "child {i}");
+            assert_eq!(again.inherited().unwrap().1.len, 8);
+        });
+    }
+
+    #[test]
+    fn an_unplaced_or_unpinned_parent_gives_its_children_no_map() {
+        let pool = pool(
+            xeon_llc_is_node(),
+            &[Places::NumaDomains, Places::Threads],
+            &[ProcBind::Auto, ProcBind::Auto],
+        );
+        Exec::new(&pool, 4).unwrap().fork(2, |_, child| {
+            assert!(child.domain_map().is_none());
+            assert!(child.inherited().is_none());
+        });
+        Exec::new(&pool, 4)
+            .unwrap()
+            .proc_bind(ProcBind::Unpinned)
+            .placed()
+            .fork(2, |_, child| assert!(child.domain_map().is_none()));
+    }
+}

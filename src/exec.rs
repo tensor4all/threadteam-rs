@@ -9,7 +9,7 @@ use crate::cost::{
 };
 use crate::domain_map::{DomainKey, DomainMap, ParticipantPlace};
 use crate::error::{Error, Refused};
-use crate::places::ProcBind;
+use crate::places::{inherit_partition, Partition, PlaceList, ProcBind};
 use crate::policy::{WaitOverride, WaitPolicy};
 use crate::pool::Pool;
 use crate::reserve::LeaderGuard;
@@ -132,6 +132,21 @@ pub struct Exec<'p> {
     /// until then. Shared by `reborrow`; dropped by `fork`, `limit` (when it
     /// narrows) and `proc_bind`, which would make it disagree with the region.
     map: Option<Arc<DomainMap>>,
+    /// Where this region sits in its parent's placement: set on the children
+    /// of a placed region (`fork`, `fork_sized`), `None` at the outermost
+    /// level. [`Exec::placed`] reads it, so a child places inside what its
+    /// parent's assignment left it.
+    inherit: Option<Inherit>,
+}
+
+/// The partition and parent place a child region inherits, in the places of
+/// its own nesting level (`depth`).
+#[derive(Clone)]
+struct Inherit {
+    depth: usize,
+    list: Arc<PlaceList>,
+    partition: Partition,
+    parent: usize,
 }
 
 /// The reserved members a token may dispatch to; `ids.len() + 1 == budget`.
@@ -213,6 +228,7 @@ impl Exec<'static> {
             _leader: None,
             proc_bind: None,
             map: None,
+            inherit: None,
         }
     }
 }
@@ -248,6 +264,7 @@ impl<'p> Exec<'p> {
             _leader: None,
             proc_bind: None,
             map: None,
+            inherit: None,
         })
     }
 
@@ -267,6 +284,7 @@ impl<'p> Exec<'p> {
             _leader: Some(guard),
             proc_bind: None,
             map: None,
+            inherit: None,
         }
     }
 
@@ -549,8 +567,19 @@ impl<'p> Exec<'p> {
     /// The token carries no map (and [`Exec::participant`] returns `None`)
     /// when there is no pool or the places do not resolve. A region with no
     /// clause under the default `[Auto, Close]` gets a map: [`ProcBind::Auto`]
-    /// is resolved to `Close` or `Spread` by the pool's `auto_domain`. [`fork`](Exec::fork) children do not inherit
-    /// the map yet.
+    /// is resolved to `Close` or `Spread` by the pool's `auto_domain`.
+    ///
+    /// The children of a placed region ([`fork`](Exec::fork),
+    /// [`fork_sized`](Exec::fork_sized)) carry a map of their own, built when
+    /// they are created (it allocates, once per child; a region never placed
+    /// pays nothing): the child is led by the parent's participant at its first
+    /// slot, sits on that participant's place, and places its participants
+    /// inside the partition the parent's assignment left those participants
+    /// (under `Spread` their domains, under `Close` and `Primary` the whole
+    /// partition), with the pool's entry for the next nesting level as its
+    /// clause. Calling `placed` on a child again, after
+    /// [`proc_bind`](Exec::proc_bind) or a narrowing [`limit`](Exec::limit),
+    /// rebuilds the map inside the same inherited partition.
     ///
     /// # Examples
     ///
@@ -567,12 +596,31 @@ impl<'p> Exec<'p> {
     /// ```
     pub fn placed(self) -> Exec<'p> {
         let map = self.pool.and_then(|pool| {
-            let bind = self
-                .proc_bind
-                .or_else(|| pool.proc_bind().first().copied())?;
-            pool.domain_map(self.budget.get(), bind).map(Arc::new)
+            let depth = self.inherit.as_ref().map_or(0, |i| i.depth);
+            let bind = self.proc_bind.or_else(|| pool.level_bind(depth))?;
+            match &self.inherit {
+                Some(i) => pool.placed_map(
+                    self.budget.get(),
+                    bind,
+                    i.depth,
+                    &i.list,
+                    i.partition,
+                    i.parent,
+                ),
+                None => pool.domain_map(self.budget.get(), bind),
+            }
+            .map(Arc::new)
         });
         Exec { map, ..self }
+    }
+
+    /// The nesting level, partition (places of that level) and parent place
+    /// this region inherited from its parent; `None` at the outermost level.
+    #[cfg(test)]
+    pub(crate) fn inherited(&self) -> Option<(usize, Partition, usize)> {
+        self.inherit
+            .as_ref()
+            .map(|i| (i.depth, i.partition, i.parent))
     }
 
     /// The place map attached by [`Exec::placed`].
@@ -625,6 +673,7 @@ impl<'p> Exec<'p> {
             _leader: None,
             proc_bind: self.proc_bind,
             map: self.map.clone(),
+            inherit: self.inherit.clone(),
         }
     }
 
@@ -835,6 +884,52 @@ impl<'p> Exec<'p> {
         })
     }
 
+    /// The place map and inheritance of the child region that takes slots
+    /// `start..start + share` of this region, `None`s when this region has no
+    /// map. The child's participants are the parent's participants
+    /// `start..start + share`: it is led by participant `start`, so it sits on
+    /// that participant's place, and inherits the hull of the partitions those
+    /// participants inherited (the whole partition under `Close` and `Primary`,
+    /// the participants' domains under `Spread`), cut in the places of the next
+    /// level `next`. Its clause is the pool's entry for that level.
+    fn child_placement(
+        &self,
+        next: Option<&Arc<PlaceList>>,
+        start: usize,
+        share: usize,
+    ) -> (Option<Arc<DomainMap>>, Option<Inherit>) {
+        let (Some(pool), Some(region), Some(next)) = (
+            self.pool,
+            self.map.as_deref().and_then(|m| m.region()),
+            next,
+        ) else {
+            return (None, None);
+        };
+        let Some(members) = region.assigns.get(start..start + share) else {
+            return (None, None);
+        };
+        let Some((partition, parent)) = inherit_partition(
+            &region.list,
+            next,
+            members.iter().map(|a| a.partition),
+            members[0].place,
+        ) else {
+            return (None, None);
+        };
+        let depth = region.depth + 1;
+        let map = pool
+            .level_bind(depth)
+            .and_then(|bind| pool.placed_map(share, bind, depth, next, partition, parent))
+            .map(Arc::new);
+        let inherit = Inherit {
+            depth,
+            list: Arc::clone(next),
+            partition,
+            parent,
+        };
+        (map, Some(inherit))
+    }
+
     /// The one splitter of `fork` and `fork_sized`: task `k` of `plan` gets a
     /// child token of `plan.child(k).1` slots. More `jobs` than tasks pull job
     /// indices from a shared counter; otherwise job `k` runs on task `k`,
@@ -847,36 +942,45 @@ impl<'p> Exec<'p> {
         let _released = self.track.release();
         let next = AtomicUsize::new(0);
         let this = &self;
+        // The level below the parent's, resolved once for every child.
+        let next_list = match (self.pool, self.map.as_deref().and_then(|m| m.region())) {
+            (Some(pool), Some(region)) => pool.level_list(region.depth + 1),
+            _ => None,
+        };
         let body = |k: usize, team_ids: Option<&[usize]>| {
             let _live = this.track.task();
             let (start, share) = plan.child(k);
-            let child = || Exec {
-                pool: this.pool,
-                // Every share of a validated plan is at least one.
-                budget: NonZeroUsize::new(share).unwrap_or(NonZeroUsize::MIN),
-                child: true,
-                track: this.track.child(),
-                team: this.team.zip(team_ids).map(|(t, ids)| TeamAuth {
-                    ids,
-                    // Share 0 runs on the calling thread, the team's leader; the
-                    // others are led by members, which must not move onto the
-                    // team leader's CPU because their share was not given it.
-                    placement: if k > 0 { None } else { t.placement },
-                    // Child `k > 0` is led by the member `split_raw` hands it,
-                    // slot `ids[start - 1]`; its node is read only with a
-                    // multi-node term (unknown otherwise, and never priced).
-                    lead_node: match start.checked_sub(1) {
-                        Some(lead) if k > 0 && t.awake.multi_node() => t
-                            .ids
-                            .get(lead)
-                            .map_or(crate::pin::NO_NODE, |&id| t.awake.node(id)),
-                        _ => t.lead_node,
-                    },
-                    ..t
-                }),
-                _leader: None,
-                proc_bind: None,
-                map: None,
+            let child = || {
+                let (map, inherit) = this.child_placement(next_list.as_ref(), start, share);
+                Exec {
+                    pool: this.pool,
+                    // Every share of a validated plan is at least one.
+                    budget: NonZeroUsize::new(share).unwrap_or(NonZeroUsize::MIN),
+                    child: true,
+                    track: this.track.child(),
+                    team: this.team.zip(team_ids).map(|(t, ids)| TeamAuth {
+                        ids,
+                        // Share 0 runs on the calling thread, the team's leader; the
+                        // others are led by members, which must not move onto the
+                        // team leader's CPU because their share was not given it.
+                        placement: if k > 0 { None } else { t.placement },
+                        // Child `k > 0` is led by the member `split_raw` hands it,
+                        // slot `ids[start - 1]`; its node is read only with a
+                        // multi-node term (unknown otherwise, and never priced).
+                        lead_node: match start.checked_sub(1) {
+                            Some(lead) if k > 0 && t.awake.multi_node() => t
+                                .ids
+                                .get(lead)
+                                .map_or(crate::pin::NO_NODE, |&id| t.awake.node(id)),
+                            _ => t.lead_node,
+                        },
+                        ..t
+                    }),
+                    _leader: None,
+                    proc_bind: None,
+                    map,
+                    inherit,
+                }
             };
             if jobs <= tasks {
                 f(k, child());

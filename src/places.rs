@@ -481,7 +481,7 @@ pub(crate) fn inherit_partition(
     let in_hull = |pos: usize| (lo..hi).any(|i| from.place(i).contains(&pos));
     let mut meets = (0..to.len()).filter(|&j| to.place(j).iter().any(|&p| in_hull(p)));
     let first = meets.next()?;
-    let last = meets.last().unwrap_or(first);
+    let last = meets.next_back().unwrap_or(first);
     let leader = *from.place(place).first()?;
     let parent = (first..=last).find(|&j| to.place(j).contains(&leader))?;
     Some((

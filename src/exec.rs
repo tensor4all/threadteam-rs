@@ -616,7 +616,7 @@ impl<'p> Exec<'p> {
 
     /// The nesting level, partition (places of that level) and parent place
     /// this region inherited from its parent; `None` at the outermost level.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "parallel"))]
     pub(crate) fn inherited(&self) -> Option<(usize, Partition, usize)> {
         self.inherit
             .as_ref()

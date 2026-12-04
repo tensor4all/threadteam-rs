@@ -5,6 +5,7 @@ use crate::error::Refused;
 use crate::exec::{Exec, TeamAuth};
 use crate::policy::{WaitOverride, WaitPolicy};
 use crate::pool::Pool;
+use crate::workspace::{default_limit, WorkspaceStats, WorkspaceStore};
 use core::fmt;
 use core::num::NonZeroUsize;
 use core::time::Duration;
@@ -132,6 +133,9 @@ pub struct Team {
     reservation: Reservation,
     policy: WaitPolicy,
     gate: Gate,
+    /// The workspace entries: per-member slots and per-domain panels that
+    /// follow placement ([`TeamExec::reserve`](crate::TeamExec::reserve)).
+    pub(crate) workspace: WorkspaceStore,
     pool: Pool,
 }
 
@@ -235,6 +239,8 @@ impl Pool {
                 Ok(r) => r,
                 Err(reason) => return Err(IntoTeamError { pool: self, reason }),
             };
+        let workspace =
+            WorkspaceStore::new(self.width().get(), self.topology(), self.workspace_limit());
         // Nothing is pinned here. The acknowledgement scope below places the
         // members on `S` minus `S[0]` (`domain_map::Placer`) and records `S[0]` in
         // `placement`, so the first outermost entry of a token afterwards puts
@@ -249,6 +255,7 @@ impl Pool {
                 owner: Mutex::new(None),
                 free: Condvar::new(),
             },
+            workspace,
             pool: self,
         };
         if width > 1 {
@@ -256,6 +263,12 @@ impl Pool {
             let mut token = team.exec(width);
             let _ = token.team(|mut t| t.acknowledge());
         }
+        // The default cap follows the topology of the team's placement (D9).
+        team.workspace.set_default_limit(default_limit(
+            team.pool.topology(),
+            team.exec(width).domains(),
+            width,
+        ));
         Ok(team)
     }
 }
@@ -267,11 +280,41 @@ impl Team {
         &self.pool
     }
 
+    /// What the team's workspace retains: entries, bytes and the effective cap.
+    ///
+    /// The cap is `PoolBuilder::workspace_limit` or
+    /// [`set_workspace_limit`](Self::set_workspace_limit) when given, else
+    /// `max(100 MiB, 2 × Σ L3 of the team's domains + 2 × width × L2)`
+    /// from the pool's [`Topology`](crate::Topology) (an unknown cache size
+    /// counts as zero).
+    pub fn workspace_stats(&self) -> WorkspaceStats {
+        self.workspace.stats()
+    }
+
+    /// Sets the workspace cap. A cap below the retained bytes first frees the
+    /// idle entries (all of them: `&mut self` means no reservation is live).
+    pub fn set_workspace_limit(&mut self, bytes: usize) {
+        self.workspace.set_limit(bytes);
+    }
+
+    /// Frees every workspace entry and keeps the configured cap.
+    pub fn clear_workspace(&mut self) {
+        self.workspace.clear();
+    }
+
+    /// Test support: the OS allocation after `n` more successful ones fails
+    /// (`None`: no injection).
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn fail_workspace_alloc_after(&self, n: Option<usize>) {
+        self.workspace.fail_after(n);
+    }
+
     /// Releases the members and gives the pool back.
     pub fn into_pool(self) -> Pool {
         let Team {
             reservation, pool, ..
-        } = self;
+        } = self; // the workspace pages go with the rest
         drop(reservation);
         pool
     }
@@ -399,6 +442,11 @@ impl Team {
             // Read from `placement` while it is set.
             lead_node: crate::pin::NO_NODE,
             owner,
+            ws: Some(crate::workspace::WsCtx {
+                store: &self.workspace,
+                lead_uid: 0,
+                depth: 0,
+            }),
         };
         Exec::from_team(
             &self.pool,

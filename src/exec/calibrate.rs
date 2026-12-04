@@ -296,6 +296,7 @@ impl Exec<'_> {
                         reserved: team.ids.len(),
                         placement: Some(&home),
                         lead_node: crate::pin::NO_NODE,
+                        ws: None,
                         owner: crate::pin::NO_OWNER,
                     }),
                     _leader: None,

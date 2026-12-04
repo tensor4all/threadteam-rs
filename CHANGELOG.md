@@ -9,6 +9,22 @@ All notable changes to `threadteam` are recorded here. The format follows
 
 ### Added
 
+- Team workspace (#103, v1 specification §4 of tensor4all-meta `numa-workspace-v1.md`): `TeamExec::reserve(&WorkspaceReq)`
+  -> `WorkspaceReservation` (`run_with(|participant, workspace| ..)`, `split`, `fork`), `Workspace::{member_scratch, place,
+  domain_panel}`, `DomainPanel`, `WorkspaceError::{NoWorkspace, ExceedsCap, Alloc, InvalidRequest}`, `Team::{workspace_stats,
+  set_workspace_limit, clear_workspace}`, `WorkspaceStats` and `PoolBuilder::workspace_limit`. A `Team` retains per-member
+  slots and per-domain panels of fresh OS pages (`mmap` on Linux and macOS; page-aligned `std::alloc` elsewhere, where
+  `VirtualAlloc` is not used yet), grown by the participant that uses them on its own thread after its pin, uninitialised and
+  grow-only. `reserve` is a leader-only check that allocates and dispatches nothing; the first section of a reservation
+  whose entries are too small starts with a grow phase closed by one barrier, and an OS refusal returns
+  `WorkspaceError::Alloc` before any consumer code. Entries are keyed by node, participant and nesting depth, so a
+  participant re-pinned to another node takes entries on that node and nested or concurrent children never share one.
+  The default cap is `max(100 MiB, 2 × Σ L3 of the team's domains + 2 × width × L2)` (D9); over it, idle entries are cleared
+  and the reservation is retried once, else `ExceedsCap { configured, retained, required }`. A plain `Pool` token has no
+  workspace (`NoWorkspace`). `Team::set_workspace_limit` returns nothing: a limit below the retained bytes clears the idle
+  entries first (the specification's wording, §4.5).
+- `Topology::l2_bytes`, `Topology::with_l2_bytes`; `Topology::detect` / `from_sysfs` now read the L2 size and the
+  last-level cache size (`cache_bytes`) of each CPU from `cache/index*/size` (D9 needs both).
 - `PoolBuilder::cpus(&[CoreId])`, `CoreId`, `Topology::nodes()` and the errors `EmptyCpuSet`, `DuplicateCpu`,
   `CpuOutsideMask`, `ThreadsExceedCpus` (#76): a pool over an explicit CPU list. Regions place over the leader's mask
   cut to the list, and `Pool::topology()` describes that subset only. `nodes()` lists each node's CPUs in locality

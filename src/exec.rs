@@ -181,6 +181,9 @@ pub(crate) struct TeamAuth<'p> {
     /// sections of all of them hold and keep the one pin of the token
     /// (threadteam-rs#77).
     pub(crate) owner: crate::pin::Owner,
+    /// The team's workspace and this region's leader in it (`None` off a
+    /// [`Team`](crate::Team)).
+    pub(crate) ws: Option<crate::workspace::WsCtx<'p>>,
 }
 
 impl TeamAuth<'_> {
@@ -1008,6 +1011,15 @@ impl<'p> Exec<'p> {
                                 .map_or(crate::pin::NO_NODE, |&id| t.awake.node(id)),
                             _ => t.lead_node,
                         },
+                        ws: t.ws.map(|w| crate::workspace::WsCtx {
+                            lead_uid: match start.checked_sub(1) {
+                                Some(lead) if k > 0 => {
+                                    t.ids.get(lead).map_or(w.lead_uid, |&id| id + 1)
+                                }
+                                _ => w.lead_uid,
+                            },
+                            ..w
+                        }),
                         ..t
                     }),
                     _leader: None,
@@ -1429,6 +1441,7 @@ impl<'p> Exec<'p> {
                 },
                 map: OnceLock::new(),
                 origin: None,
+                ws: t.ws,
             };
             // Only the root token minted by a `Team` opens a root scope; a
             // child, a reborrow or a sub-team re-pins nothing of its own.
@@ -1522,6 +1535,7 @@ impl<'p> Exec<'p> {
                     lead_node: crate::pin::NO_NODE,
                     map: OnceLock::from(map),
                     origin: None,
+                    ws: None,
                 }));
             }
         };
@@ -1546,6 +1560,7 @@ impl<'p> Exec<'p> {
             lead_node: crate::pin::NO_NODE,
             map: OnceLock::new(),
             origin: None,
+            ws: None,
         };
         // The pin (or unpin) section is also the acknowledgement; without
         // pinning the participants acknowledge as before. The guard gives the

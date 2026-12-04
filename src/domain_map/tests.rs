@@ -180,3 +180,50 @@ fn explicit_cpus_cut_the_leaders_mask() {
         &Pin::Unpinned
     );
 }
+
+#[test]
+fn a_region_of_one_is_placed_inside_an_explicit_set() {
+    let t = Topology::from_sets(
+        None,
+        Some(vec![(0, (0..4).collect()), (1, (4..8).collect())]),
+        None,
+        None,
+    )
+    .unwrap();
+    let all: Vec<usize> = (0..8).collect();
+    let placer = placer(&t, Places::Threads, ProcBind::Close).with_cpus(&[5, 6, 7]);
+    let r = placer.root_on(&all, ProcBind::Close, 1);
+    assert_eq!(r.pin(), &Pin::Cpus(Box::new([5])));
+    let (node, domain) = placer.keys_of(5);
+    assert!(!node.is_unknown() && !domain.is_unknown());
+    assert_eq!(r.places().len(), 1);
+    assert_eq!(r.places()[0].node, node);
+    assert_eq!(r.places()[0].domain, domain);
+    assert_eq!(r.domain_index(0), Some(0));
+    // The leader holds only part of the set: the lowest CPU it shares with it.
+    let r = placer.root_on(&[0, 6, 7], ProcBind::Close, 1);
+    assert_eq!(r.pin(), &Pin::Cpus(Box::new([6])));
+    // A leader that holds none of the set is not pinned and has no place.
+    let r = placer.root_on(&[0, 1], ProcBind::Close, 1);
+    assert_eq!(r.pin(), &Pin::Unpinned);
+    assert!(r.places()[0].node.is_unknown());
+    // A clause of `Unpinned` pins nothing.
+    let r = placer.root_on(&all, ProcBind::Unpinned, 1);
+    assert_eq!(r.pin(), &Pin::Unpinned);
+}
+
+#[test]
+fn a_region_of_one_without_a_set_is_not_placed() {
+    let t = Topology::from_sets(
+        None,
+        Some(vec![(0, (0..4).collect()), (1, (4..8).collect())]),
+        None,
+        None,
+    )
+    .unwrap();
+    let all: Vec<usize> = (0..8).collect();
+    let placer = placer(&t, Places::Threads, ProcBind::Close);
+    let r = placer.root_on(&all, ProcBind::Close, 1);
+    assert_eq!(r.pin(), &Pin::Unpinned);
+    assert!(r.places()[0].node.is_unknown());
+}

@@ -779,8 +779,13 @@ impl PoolBuilder {
     /// # Limits
     ///
     /// A region of one participant (width 1) runs inline on its caller and is
-    /// not pinned, as without `cpus`. A leader whose mask holds none of the
-    /// set's CPUs is not pinned either.
+    /// pinned to the set too (spec 3.4, "including at width one"): the caller
+    /// runs on the lowest CPU of the set its mask holds, its participant place
+    /// names that CPU's node and domain, and its own mask is back when the
+    /// region ends, on return and on unwind. This covers the inline entries of
+    /// a plain token (`fork`, `for_ranges`, `broadcast`, `external`, `team`);
+    /// a [`Team`](crate::Team) token of one participant is not pinned. A leader
+    /// whose mask holds none of the set's CPUs is not pinned.
     ///
     /// # Errors
     ///

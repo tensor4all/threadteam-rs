@@ -254,3 +254,58 @@ fn detect_covers_at_least_one_cpu() {
         t.cpus().len()
     );
 }
+
+fn ids(cpus: &[CoreId]) -> Vec<usize> {
+    cpus.iter().map(|c| c.get()).collect()
+}
+
+#[test]
+fn nodes_list_each_node_in_locality_order_and_node_key_order() {
+    let t = xeon_llc_is_node();
+    let nodes: Vec<(NodeKey, Vec<usize>)> = t.nodes().map(|(k, c)| (k, ids(c))).collect();
+    assert_eq!(nodes.len(), t.node_count());
+    assert_eq!(nodes[0].0, NodeKey::from_index(0));
+    assert_eq!(nodes[1].0, NodeKey::from_index(1));
+    // Hardware threads of one core are adjacent.
+    assert_eq!(nodes[0].1, vec![0, 4, 1, 5, 2, 6, 3, 7]);
+    assert_eq!(nodes[1].1, vec![8, 12, 9, 13, 10, 14, 11, 15]);
+}
+
+#[test]
+fn nodes_group_cores_by_cache_domain_under_snc() {
+    // One node holds two L3 domains; cores interleave by CPU number.
+    let t = Topology::from_sets(
+        None,
+        Some(vec![(0, r(0, 7))]),
+        Some(vec![vec![0, 1, 4, 5], vec![2, 3, 6, 7]]),
+        Some(vec![vec![0, 4], vec![1, 5], vec![2, 6], vec![3, 7]]),
+    )
+    .unwrap();
+    let (_, cpus) = t.nodes().next().unwrap();
+    assert_eq!(ids(cpus), vec![0, 4, 1, 5, 2, 6, 3, 7]);
+    assert_eq!(t.domain_count(), 2);
+}
+
+#[test]
+fn restricted_computes_every_level_over_the_subset() {
+    let t = xeon_llc_is_node();
+    // Two cores of socket 1 and one hardware thread of socket 0.
+    let sub = t.restricted(&[1, 8, 12, 9]);
+    assert_eq!(sub.node_count(), 2);
+    assert_eq!(sub.domain_count(), 2);
+    assert_eq!(sub.socket_count(), 2);
+    let nodes: Vec<Vec<usize>> = sub.nodes().map(|(_, c)| ids(c)).collect();
+    assert_eq!(nodes, vec![vec![1], vec![8, 12, 9]]);
+    // A subset inside one node leaves one node.
+    let one = t.restricted(&[9, 10]);
+    assert_eq!(one.node_count(), 1);
+    assert_eq!(one.socket_count(), 1);
+    assert_eq!(one.numa_domains()[0].node(), 1);
+}
+
+#[test]
+fn restricted_to_unlisted_cpus_is_one_node() {
+    let sub = xeon_llc_is_node().restricted(&[100, 101]);
+    assert_eq!(sub.node_count(), 1);
+    assert_eq!(ids(sub.nodes().next().unwrap().1), vec![100, 101]);
+}

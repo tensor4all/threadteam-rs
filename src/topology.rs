@@ -14,6 +14,7 @@
 //! (each hardware thread its own core). Off Linux the whole machine is one
 //! socket, one NUMA domain and one cache domain, as placement treats it today.
 
+use crate::domain_map::NodeKey;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -24,12 +25,43 @@ type CpuSet = Box<[usize]>;
 /// list are ignored, as `pin` does.
 const MAX_CPUS: usize = 1024;
 
+/// One CPU of the machine, named by its OS CPU id.
+///
+/// The only OS CPU id the public API takes or returns: the explicit set of
+/// [`PoolBuilder::cpus`](crate::PoolBuilder::cpus) and the CPUs of
+/// [`Topology::nodes`]. Placement itself works on positions in a CPU set, not
+/// on ids.
+///
+/// # Examples
+///
+/// ```
+/// let cpu = threadteam::CoreId::new(3);
+/// assert_eq!(cpu.get(), 3);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CoreId(usize);
+
+impl CoreId {
+    /// The CPU with OS id `id`.
+    pub const fn new(id: usize) -> CoreId {
+        CoreId(id)
+    }
+
+    /// The OS CPU id.
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
 /// A NUMA domain of a [`Topology`]: the CPUs of one node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NumaDomain {
     node: usize,
     socket: usize,
     cpus: CpuSet,
+    /// The same CPUs in locality order: by cache domain, then by core, then
+    /// ascending.
+    ordered: Box<[CoreId]>,
 }
 
 impl NumaDomain {
@@ -273,6 +305,7 @@ impl Topology {
             numa: Box::new([NumaDomain {
                 node: 0,
                 socket: 0,
+                ordered: cpus.iter().map(|&c| CoreId(c)).collect(),
                 cpus: cpus.clone(),
             }]),
             caches: Box::new([CacheDomain {
@@ -301,7 +334,7 @@ impl Topology {
             Some(sets) => partition("socket", &cpus, sets)?,
             None => vec![cpus.clone()],
         };
-        let numa: Vec<NumaDomain> = match nodes {
+        let mut numa: Vec<NumaDomain> = match nodes {
             Some(nodes) => {
                 let ids: Vec<usize> = nodes.iter().map(|&(id, _)| id).collect();
                 let mut sets: Vec<(usize, CpuSet)> = ids
@@ -317,6 +350,7 @@ impl Topology {
                     .map(|(node, cpus)| NumaDomain {
                         node,
                         socket: index_of(&sockets, cpus[0]),
+                        ordered: Box::default(),
                         cpus,
                     })
                     .collect()
@@ -327,6 +361,7 @@ impl Topology {
                 .map(|(i, set)| NumaDomain {
                     node: i,
                     socket: i,
+                    ordered: Box::default(),
                     cpus: set.clone(),
                 })
                 .collect(),
@@ -347,6 +382,19 @@ impl Topology {
             Some(sets) => refine(&partition("core", &cpus, sets)?, &cache_sets),
             None => cpus.iter().map(|&c| Box::from([c])).collect(),
         };
+        for domain in &mut numa {
+            // Locality order: the node's cores grouped by cache domain, the
+            // hardware threads of one core adjacent.
+            let mut mine: Vec<&CpuSet> = cores
+                .iter()
+                .filter(|core| domain.cpus.binary_search(&core[0]).is_ok())
+                .collect();
+            mine.sort_by_key(|core| index_of(&cache_sets, core[0]));
+            domain.ordered = mine
+                .into_iter()
+                .flat_map(|core| core.iter().map(|&c| CoreId(c)))
+                .collect();
+        }
         Ok(Topology {
             cpus,
             sockets: sockets.into(),
@@ -391,6 +439,69 @@ impl Topology {
     /// ```
     pub fn socket_count(&self) -> usize {
         self.sockets.len()
+    }
+
+    /// The NUMA nodes with the CPUs each may use, in locality order: the
+    /// cores of a last-level-cache domain together, the hardware threads of a
+    /// core adjacent.
+    ///
+    /// Nodes come in the order of their lowest CPU, which is the order of
+    /// [`NodeKey`] indices a region's map uses and the order `domain_count`
+    /// counts in: the `i`-th item is the node that the `i`-th
+    /// [`Topology::node_count`] slot names. On a pool built with
+    /// [`PoolBuilder::cpus`](crate::PoolBuilder::cpus), [`Pool::topology`]
+    /// holds only those CPUs, so a node with none of them is absent and the
+    /// slices hold only the allowed ones.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let t = threadteam::Topology::detect();
+    /// assert_eq!(t.nodes().count(), t.node_count());
+    /// assert!(t.nodes().all(|(_, cpus)| !cpus.is_empty()));
+    /// ```
+    pub fn nodes(&self) -> impl Iterator<Item = (NodeKey, &[CoreId])> + '_ {
+        self.numa
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (NodeKey::from_index(i), &*d.ordered))
+    }
+
+    /// This topology cut to the CPUs `allowed` (OS ids): every level keeps
+    /// only those CPUs and drops the sets that become empty, so node, domain
+    /// and socket counts are those of the subset. A CPU this topology does not
+    /// list is not classified and is left out; when none is listed, the subset
+    /// is one socket, one node and one domain over `allowed`.
+    pub(crate) fn restricted(&self, allowed: &[usize]) -> Topology {
+        let keep = |set: &[usize]| -> Vec<usize> {
+            set.iter()
+                .copied()
+                .filter(|c| allowed.contains(c))
+                .collect()
+        };
+        let cpus = keep(&self.cpus);
+        if cpus.is_empty() {
+            return Topology::single(allowed.to_vec());
+        }
+        let nonempty = |sets: Vec<Vec<usize>>| -> Vec<Vec<usize>> {
+            sets.into_iter().filter(|s| !s.is_empty()).collect()
+        };
+        let nodes: Vec<(usize, Vec<usize>)> = self
+            .numa
+            .iter()
+            .map(|d| (d.node, keep(&d.cpus)))
+            .filter(|(_, c)| !c.is_empty())
+            .collect();
+        Topology::assemble(
+            cpus,
+            Some(nonempty(self.sockets.iter().map(|s| keep(s)).collect())),
+            Some(nodes),
+            Some(nonempty(
+                self.caches.iter().map(|d| keep(&d.cpus)).collect(),
+            )),
+            Some(nonempty(self.cores.iter().map(|s| keep(s)).collect())),
+        )
+        .unwrap_or_else(|_| Topology::single(allowed.to_vec()))
     }
 
     /// Every CPU of the machine, as OS CPU ids, ascending.

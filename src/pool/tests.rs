@@ -37,3 +37,44 @@ fn the_cache_keeps_at_most_its_cap_of_threads() {
     let cap = cap.max(cache::widest());
     assert!(cached <= cap, "{cached} cached threads, cap {cap}");
 }
+
+#[test]
+fn explicit_cpus_are_checked_before_anything_starts() {
+    use crate::{CoreId, Error};
+    let here = Topology::detect().nodes().next().unwrap().1[0];
+    let build = |cpus: &[CoreId], threads: Option<usize>| {
+        let mut b = Pool::builder().cpus(cpus);
+        if let Some(n) = threads {
+            b = b.threads(n);
+        }
+        b.build().map(|_| ())
+    };
+    assert_eq!(build(&[], None), Err(Error::EmptyCpuSet));
+    assert_eq!(
+        build(&[here, here], None),
+        Err(Error::DuplicateCpu(here.get()))
+    );
+    assert_eq!(
+        build(&[CoreId::new(100_000)], None),
+        Err(Error::CpuOutsideMask(100_000))
+    );
+    assert_eq!(
+        build(&[here], Some(2)),
+        Err(Error::ThreadsExceedCpus {
+            threads: 2,
+            cpus: 1
+        })
+    );
+    assert_eq!(build(&[here], Some(1)), Ok(()));
+}
+
+#[test]
+fn explicit_cpus_cut_the_pool_topology() {
+    let host = Topology::detect();
+    let first = host.nodes().next().unwrap().1[0];
+    let pool = Pool::builder().cpus(&[first]).build().unwrap();
+    let nodes: Vec<_> = pool.topology().nodes().collect();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].1, &[first]);
+    assert_eq!(pool.width().get(), 1);
+}

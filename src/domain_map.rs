@@ -41,6 +41,11 @@ macro_rules! opaque_key {
             /// topology does not classify.
             pub const UNKNOWN: $name = $name(u32::MAX);
 
+            /// The key of the `i`-th item of its level, in topology order.
+            pub(crate) fn from_index(i: usize) -> $name {
+                $name(i as u32)
+            }
+
             /// Whether this is [`Self::UNKNOWN`].
             pub fn is_unknown(self) -> bool {
                 self == Self::UNKNOWN
@@ -89,6 +94,15 @@ impl MaskKey {
         let mut bits = [0u64; MAX_CPUS / 64];
         for cpu in cpus.into_iter().filter(|&c| c < MAX_CPUS) {
             bits[cpu / 64] |= 1 << (cpu % 64);
+        }
+        MaskKey(bits)
+    }
+
+    /// The CPUs in both sets.
+    fn intersect(&self, other: &MaskKey) -> MaskKey {
+        let mut bits = self.0;
+        for (b, o) in bits.iter_mut().zip(other.0) {
+            *b &= o;
         }
         MaskKey(bits)
     }
@@ -317,6 +331,9 @@ pub(crate) struct Placer {
     places: Box<[Places]>,
     binds: Box<[ProcBind]>,
     auto_domain: DomainLevel,
+    /// The explicit CPU set of `PoolBuilder::cpus`: every region is placed
+    /// over its leader's mask cut to this set. `None`: the mask itself.
+    explicit: Option<MaskKey>,
     /// Place lists by (entry of `places`, mask); `None` for a list that does
     /// not resolve over the mask.
     lists: RwLock<Vec<ListEntry>>,
@@ -335,9 +352,16 @@ impl Placer {
             places: places.into(),
             binds: binds.into(),
             auto_domain,
+            explicit: None,
             lists: RwLock::new(Vec::new()),
             maps: RwLock::new(Vec::new()),
         }
+    }
+
+    /// Places every region over its leader's mask cut to `cpus` (OS ids).
+    pub(crate) fn with_cpus(mut self, cpus: &[usize]) -> Placer {
+        self.explicit = Some(MaskKey::from_cpus(cpus.iter().copied()));
+        self
     }
 
     /// The `proc_bind` entry of nesting level `depth`; the last entry serves
@@ -360,7 +384,10 @@ impl Placer {
         width: usize,
     ) -> Arc<Resolved> {
         let mask = match (mask, bind) {
-            (Some(mask), _) if width >= 2 => *mask,
+            (Some(mask), _) if width >= 2 => match &self.explicit {
+                Some(allowed) => mask.intersect(allowed),
+                None => *mask,
+            },
             // Nothing to pin: the key does not depend on the mask.
             _ => MaskKey::EMPTY,
         };
@@ -598,12 +625,12 @@ impl Placer {
             .numa_domains()
             .iter()
             .position(|d| d.cpus().binary_search(&cpu).is_ok())
-            .map_or(NodeKey::UNKNOWN, |i| NodeKey(i as u32));
+            .map_or(NodeKey::UNKNOWN, NodeKey::from_index);
         let domain = t
             .cache_domains()
             .iter()
             .position(|d| d.cpus().binary_search(&cpu).is_ok())
-            .map_or(DomainKey::UNKNOWN, |i| DomainKey(i as u32));
+            .map_or(DomainKey::UNKNOWN, DomainKey::from_index);
         (node, domain)
     }
 

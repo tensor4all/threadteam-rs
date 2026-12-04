@@ -64,6 +64,7 @@ mod sync;
 mod team;
 #[cfg(feature = "test-hooks")]
 pub mod test_hooks;
+mod topology;
 #[cfg(feature = "trace")]
 pub mod trace;
 mod track;
@@ -87,6 +88,7 @@ pub use pool::WaitCounters;
 pub use pool::{spawned_workers, Pool, PoolBuilder};
 pub use reserve::{IntoTeamError, Team};
 pub use team::{Cancelled, Participant, TeamExec};
+pub use topology::{CacheDomain, NumaDomain, Topology, TopologyError};
 
 #[cfg(test)]
 mod tests;

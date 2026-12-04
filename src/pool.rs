@@ -5,6 +5,7 @@ use crate::cost::DispatchCosts;
 use crate::error::Error;
 use crate::pin::PinStrategy;
 use crate::policy::{Qos, WaitPolicy};
+use crate::topology::Topology;
 use core::fmt;
 use core::num::NonZeroUsize;
 use core::sync::atomic::Ordering;
@@ -127,6 +128,10 @@ pub struct Pool {
     shared: bool,
     pub(crate) width: NonZeroUsize,
     pub(crate) awake: Arc<Awake>,
+    /// The machine set by [`PoolBuilder::topology`]; `None` reads the host's
+    /// on the first [`Pool::topology`] call. Boxed: a `Pool` travels inside
+    /// error values (`IntoTeamError`) and stays small.
+    topology: Option<Box<Topology>>,
 }
 
 impl Pool {
@@ -235,6 +240,25 @@ impl Pool {
     /// ```
     pub fn pin_participants(&self) -> bool {
         self.awake.pin
+    }
+
+    /// The machine of this pool: the one given to [`PoolBuilder::topology`],
+    /// else the host's ([`Topology::detect`], read once per process on the
+    /// first call).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let pool = threadteam::Pool::builder().threads(1).build()?;
+    /// assert!(!pool.topology().cpus().is_empty());
+    /// # Ok::<(), threadteam::Error>(())
+    /// ```
+    pub fn topology(&self) -> &Topology {
+        static HOST: std::sync::OnceLock<Topology> = std::sync::OnceLock::new();
+        match &self.topology {
+            Some(topology) => topology,
+            None => HOST.get_or_init(Topology::detect),
+        }
     }
 
     /// The placement strategy of this pool's pinned teams
@@ -470,6 +494,7 @@ pub struct PoolBuilder {
     pin_participants: bool,
     pin_strategy: PinStrategy,
     spin_polls: u32,
+    topology: Option<Topology>,
 }
 
 impl PoolBuilder {
@@ -486,6 +511,7 @@ impl PoolBuilder {
             pin_participants: PIN_PARTICIPANTS_DEFAULT,
             pin_strategy: PinStrategy::Spread,
             spin_polls: SPIN_POLLS_DEFAULT,
+            topology: None,
         }
     }
 
@@ -869,6 +895,28 @@ impl PoolBuilder {
         self
     }
 
+    /// The machine this pool places on, instead of the host's
+    /// ([`Topology::detect`], read on the first [`Pool::topology`] call).
+    ///
+    /// Stored and returned by [`Pool::topology`]; placement does not read it
+    /// yet (threadteam-rs#88).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use threadteam::{Pool, Topology};
+    ///
+    /// let topology = Topology::detect();
+    /// let pool = Pool::builder().threads(1).topology(topology.clone()).build()?;
+    /// assert_eq!(pool.topology(), &topology);
+    /// # Ok::<(), threadteam::Error>(())
+    /// ```
+    #[must_use]
+    pub fn topology(mut self, topology: Topology) -> Self {
+        self.topology = Some(topology);
+        self
+    }
+
     /// Starts the workers.
     ///
     /// Without the `parallel` feature no thread is started and the pool has
@@ -944,6 +992,7 @@ impl PoolBuilder {
                 self.pin_strategy,
                 self.spin_polls,
             )),
+            topology: self.topology.map(Box::new),
         })
     }
 
@@ -1012,6 +1061,7 @@ impl PoolBuilder {
                 self.pin_strategy,
                 self.spin_polls,
             )),
+            topology: self.topology.map(Box::new),
         })
     }
 }

@@ -1,0 +1,256 @@
+use super::*;
+
+fn r(lo: usize, hi: usize) -> Vec<usize> {
+    (lo..=hi).collect()
+}
+
+fn sets(list: &[Box<[usize]>]) -> Vec<Vec<usize>> {
+    list.iter().map(|s| s.to_vec()).collect()
+}
+
+fn numa(t: &Topology) -> Vec<(usize, usize, Vec<usize>)> {
+    t.numa_domains()
+        .iter()
+        .map(|d| (d.node(), d.socket(), d.cpus().to_vec()))
+        .collect()
+}
+
+fn caches(t: &Topology) -> Vec<(usize, Vec<usize>)> {
+    t.cache_domains()
+        .iter()
+        .map(|d| (d.node(), d.cpus().to_vec()))
+        .collect()
+}
+
+/// Two sockets of 4 cores x 2 hardware threads, one node and one L3 per socket
+/// (core `k` of socket `s` is `{8s + k, 8s + k + 4}`).
+fn xeon_llc_is_node() -> Topology {
+    let cores = (0..2)
+        .flat_map(|s| (0..4).map(move |k| vec![8 * s + k, 8 * s + k + 4]))
+        .collect();
+    Topology::from_sets(
+        Some(vec![r(0, 7), r(8, 15)]),
+        Some(vec![(0, r(0, 7)), (1, r(8, 15))]),
+        Some(vec![r(0, 7), r(8, 15)]),
+        Some(cores),
+    )
+    .unwrap()
+}
+
+#[test]
+fn xeon_with_llc_equal_to_node() {
+    let t = xeon_llc_is_node();
+    assert_eq!(t.cpus(), r(0, 15).as_slice());
+    assert_eq!(sets(t.sockets()), vec![r(0, 7), r(8, 15)]);
+    assert_eq!(numa(&t), vec![(0, 0, r(0, 7)), (1, 1, r(8, 15))]);
+    assert_eq!(caches(&t), vec![(0, r(0, 7)), (1, r(8, 15))]);
+    assert_eq!(t.cores().len(), 8);
+    assert_eq!(t.cores()[0].as_ref(), &[0, 4]);
+    assert_eq!(t.cores()[4].as_ref(), &[8, 12]);
+}
+
+/// Two sockets of 8 cores, sub-NUMA clustering 2 (two nodes per socket), the
+/// L3 reported per socket: the cache domains are cut by the nodes.
+#[test]
+fn xeon_snc2_cuts_the_socket_l3_by_node() {
+    let t = Topology::from_sets(
+        Some(vec![r(0, 7), r(8, 15)]),
+        Some(vec![
+            (0, r(0, 3)),
+            (1, r(4, 7)),
+            (2, r(8, 11)),
+            (3, r(12, 15)),
+        ]),
+        Some(vec![r(0, 7), r(8, 15)]),
+        Some((0..16).map(|c| vec![c]).collect()),
+    )
+    .unwrap();
+    assert_eq!(sets(t.sockets()), vec![r(0, 7), r(8, 15)]);
+    assert_eq!(
+        numa(&t),
+        vec![
+            (0, 0, r(0, 3)),
+            (1, 0, r(4, 7)),
+            (2, 1, r(8, 11)),
+            (3, 1, r(12, 15))
+        ]
+    );
+    assert_eq!(
+        caches(&t),
+        vec![(0, r(0, 3)), (1, r(4, 7)), (2, r(8, 11)), (3, r(12, 15))]
+    );
+    assert_eq!(t.cores().len(), 16);
+}
+
+/// One socket, NPS1 (one node), 32 cores in four 8-core CCXs, SMT2 with the
+/// siblings numbered `c` and `c + 32`.
+#[test]
+fn epyc_nps1_has_one_cache_domain_per_ccx() {
+    let ccx = |i: usize| {
+        let mut s = r(8 * i, 8 * i + 7);
+        s.extend(r(32 + 8 * i, 32 + 8 * i + 7));
+        s
+    };
+    // sysfs lists each shared set once per CPU: repeated sets count once.
+    let llc = (0..64).map(|c| ccx((c % 32) / 8)).collect();
+    let t = Topology::from_sets(
+        Some(vec![r(0, 63)]),
+        Some(vec![(0, r(0, 63))]),
+        Some(llc),
+        Some((0..32).map(|c| vec![c, c + 32]).collect()),
+    )
+    .unwrap();
+    assert_eq!(sets(t.sockets()), vec![r(0, 63)]);
+    assert_eq!(numa(&t), vec![(0, 0, r(0, 63))]);
+    assert_eq!(caches(&t), (0..4).map(|i| (0, ccx(i))).collect::<Vec<_>>());
+    assert_eq!(t.cores().len(), 32);
+    assert_eq!(t.cores()[31].as_ref(), &[31, 63]);
+}
+
+#[test]
+fn missing_levels_collapse_into_the_next_coarser_one() {
+    let t = Topology::from_sets(Some(vec![r(0, 3), r(4, 7)]), None, None, None).unwrap();
+    assert_eq!(numa(&t), vec![(0, 0, r(0, 3)), (1, 1, r(4, 7))]);
+    assert_eq!(caches(&t), vec![(0, r(0, 3)), (1, r(4, 7))]);
+    assert_eq!(t.cores().len(), 8);
+
+    let t = Topology::from_sets(None, Some(vec![(5, r(0, 3)), (7, r(4, 7))]), None, None).unwrap();
+    assert_eq!(sets(t.sockets()), vec![r(0, 7)]);
+    assert_eq!(numa(&t), vec![(5, 0, r(0, 3)), (7, 0, r(4, 7))]);
+    assert_eq!(caches(&t), vec![(5, r(0, 3)), (7, r(4, 7))]);
+}
+
+#[test]
+fn overlapping_or_partial_levels_are_errors() {
+    assert!(Topology::from_sets(
+        Some(vec![r(0, 7)]),
+        Some(vec![(0, r(0, 4)), (1, r(4, 7))]),
+        None,
+        None
+    )
+    .is_err());
+    assert!(
+        Topology::from_sets(Some(vec![r(0, 7)]), Some(vec![(0, r(0, 3))]), None, None).is_err()
+    );
+    assert!(Topology::from_sets(None, None, None, None).is_err());
+}
+
+#[test]
+fn single_is_one_place() {
+    let t = Topology::single(r(0, 3));
+    assert_eq!(sets(t.sockets()), vec![r(0, 3)]);
+    assert_eq!(numa(&t), vec![(0, 0, r(0, 3))]);
+    assert_eq!(caches(&t), vec![(0, r(0, 3))]);
+    assert_eq!(t.cores().len(), 4);
+}
+
+#[test]
+fn parse_cpulist_reads_ranges_and_skips_junk() {
+    assert_eq!(parse_cpulist("0-3,8,10-11\n"), vec![0, 1, 2, 3, 8, 10, 11]);
+    assert_eq!(parse_cpulist("x,5,3-1"), vec![5]);
+    assert_eq!(parse_cpulist(""), Vec::<usize>::new());
+}
+
+/// A fresh, empty directory under the system temp dir, removed on drop.
+struct TempTree(PathBuf);
+
+impl TempTree {
+    fn new(name: &str) -> TempTree {
+        let dir =
+            std::env::temp_dir().join(format!("threadteam-topology-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        TempTree(dir)
+    }
+
+    fn write(&self, rel: &str, text: &str) {
+        let path = self.0.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+}
+
+impl Drop for TempTree {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Eight CPUs: one package, two nodes `{0-3}` `{4-7}`, cores `{c, c + 2}`
+/// inside each node, an L1d and L2 per core and an L3 per node.
+fn fake_sysfs(name: &str, with_core_cpus_list: bool, with_cache: bool) -> TempTree {
+    let tree = TempTree::new(name);
+    tree.write("node/node0/cpulist", "0-3\n");
+    tree.write("node/node1/cpulist", "4-7\n");
+    tree.write("node/possible", "0-1\n");
+    for cpu in 0..8 {
+        let base = cpu / 4 * 4;
+        let sibling = base + (cpu - base + 2) % 4;
+        let core = format!("{},{}", cpu.min(sibling), cpu.max(sibling));
+        let dir = format!("cpu/cpu{cpu}");
+        tree.write(&format!("{dir}/topology/physical_package_id"), "0\n");
+        tree.write(&format!("{dir}/topology/thread_siblings_list"), &core);
+        if with_core_cpus_list {
+            tree.write(&format!("{dir}/topology/core_cpus_list"), &core);
+        }
+        if with_cache {
+            for (index, level, ty, shared) in [
+                (0, 1, "Data", core.clone()),
+                (1, 1, "Instruction", core.clone()),
+                (2, 2, "Unified", core.clone()),
+                (3, 3, "Unified", format!("{}-{}", base, base + 3)),
+            ] {
+                let idx = format!("{dir}/cache/index{index}");
+                tree.write(&format!("{idx}/level"), &format!("{level}\n"));
+                tree.write(&format!("{idx}/type"), &format!("{ty}\n"));
+                tree.write(&format!("{idx}/shared_cpu_list"), &format!("{shared}\n"));
+            }
+        }
+    }
+    tree.write("cpu/online", "0-7\n");
+    tree
+}
+
+#[test]
+fn from_sysfs_reads_a_fake_tree() {
+    let tree = fake_sysfs("full", true, true);
+    let t = Topology::from_sysfs(&tree.0).unwrap();
+    assert_eq!(t.cpus(), r(0, 7).as_slice());
+    assert_eq!(sets(t.sockets()), vec![r(0, 7)]);
+    assert_eq!(numa(&t), vec![(0, 0, r(0, 3)), (1, 0, r(4, 7))]);
+    assert_eq!(caches(&t), vec![(0, r(0, 3)), (1, r(4, 7))]);
+    assert_eq!(
+        sets(t.cores()),
+        vec![vec![0, 2], vec![1, 3], vec![4, 6], vec![5, 7]]
+    );
+}
+
+#[test]
+fn from_sysfs_falls_back_to_thread_siblings_and_collapses_a_missing_cache() {
+    let tree = fake_sysfs("fallback", false, false);
+    let t = Topology::from_sysfs(&tree.0).unwrap();
+    assert_eq!(caches(&t), vec![(0, r(0, 3)), (1, r(4, 7))]);
+    assert_eq!(
+        sets(t.cores()),
+        vec![vec![0, 2], vec![1, 3], vec![4, 6], vec![5, 7]]
+    );
+}
+
+#[test]
+fn from_sysfs_of_an_empty_tree_is_an_error() {
+    let tree = TempTree::new("empty");
+    assert!(Topology::from_sysfs(&tree.0).is_err());
+}
+
+#[test]
+fn detect_covers_at_least_one_cpu() {
+    let t = Topology::detect();
+    assert!(!t.cpus().is_empty());
+    assert_eq!(
+        t.numa_domains()
+            .iter()
+            .map(|d| d.cpus().len())
+            .sum::<usize>(),
+        t.cpus().len()
+    );
+}

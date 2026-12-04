@@ -321,6 +321,14 @@ impl<'p> Exec<'p> {
     /// no nodes) and a plain token are priced at one node. With no term
     /// installed, the default, nothing is read.
     ///
+    /// **Deferred (threadteam-rs#88 §6):** the approved API prices width `k` at
+    /// the node span of the first `k` participants the region's placement
+    /// selects ([`places`](Exec::places)), `Auto` through the value it resolves
+    /// to. That is not implemented yet: a team token is still priced at the
+    /// span of the whole team's last placement, at every width, and a plain
+    /// token at one node, as before #88. The signatures do not change when it
+    /// lands; the numbers will.
+    ///
     /// The numbers come from the pool's [`DispatchCosts`](crate::DispatchCosts) (see
     /// [`PoolBuilder::dispatch_costs`](crate::PoolBuilder::dispatch_costs)), with
     /// the team row a [`calibrate_dispatch_costs`](Self::calibrate_dispatch_costs)
@@ -388,7 +396,9 @@ impl<'p> Exec<'p> {
 
     /// The width in `1..=budget` that minimises `sections * D(k) + estimate / k`
     /// for this token, counting only widths at which the region
-    /// [`pays`](Self::pays); 1 when none does (see [`width_for_by`]).
+    /// [`pays`](Self::pays); 1 when none does (see [`width_for_by`]). `D(k)` is
+    /// [`dispatch_cost`](Self::dispatch_cost), whose pricing by the placement's
+    /// first `k` participants (#88 §6) is deferred.
     ///
     /// # Examples
     ///

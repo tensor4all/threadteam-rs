@@ -70,6 +70,7 @@ fn two_node_pool(auto: DomainLevel) -> Pool {
 }
 
 #[test]
+#[cfg(feature = "parallel")]
 fn auto_default_yields_a_map_that_stays_in_the_domain_when_it_fits() {
     let pool = two_node_pool(DomainLevel::NumaDomain);
     // No clause: the pool's first level, Auto, resolves to Close (4 <= 8).
@@ -120,6 +121,7 @@ fn auto_follows_the_pools_auto_domain() {
 }
 
 #[test]
+#[cfg(feature = "parallel")]
 fn a_concrete_clause_also_yields_a_map() {
     let pool = two_node_pool(DomainLevel::NumaDomain);
     let exec = Exec::new(&pool, 4)

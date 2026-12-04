@@ -559,7 +559,9 @@ impl<'p> Exec<'p> {
     ///
     /// let pool = Pool::builder().threads(2).build()?;
     /// let exec = Exec::new(&pool, 2)?.proc_bind(ProcBind::Unpinned).placed();
-    /// assert_eq!(exec.participant(1).unwrap().domain_rank, 1);
+    /// // Without the `parallel` feature the pool has width 1.
+    /// let last = pool.width().get().min(2) - 1;
+    /// assert_eq!(exec.participant(last).unwrap().domain_rank, last);
     /// assert_eq!(exec.domains().len(), 1);
     /// # Ok::<(), threadteam::Error>(())
     /// ```

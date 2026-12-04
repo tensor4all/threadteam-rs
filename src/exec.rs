@@ -384,7 +384,7 @@ impl<'p> Exec<'p> {
     /// ([`WidthCosts::with_multi_node`](crate::WidthCosts::with_multi_node)) is
     /// priced at the NUMA nodes its leader and members were pinned onto by the
     /// last root scope that placed the team (under the pool's
-    /// [`PinStrategy`](crate::PinStrategy), inside the caller's mask): two or
+    /// [`ProcBind`](crate::ProcBind), inside the caller's mask): two or
     /// more nodes add the term at every width. A team this crate did not place
     /// (pinning off or skipped, a platform without CPU sets, a host that reports
     /// no nodes) and a plain token are priced at one node. With no term
@@ -596,9 +596,10 @@ impl<'p> Exec<'p> {
     /// scope the token opens. A [`reborrow`](Exec::reborrow) keeps the clause;
     /// the children of [`fork`](Exec::fork) do not.
     ///
-    /// Stored only in this release: placement still follows
-    /// [`PoolBuilder::pin_strategy`](crate::PoolBuilder::pin_strategy) until
-    /// threadteam-rs#88 lands its placement.
+    /// The clause drives the place map ([`Exec::placed`]); the CPUs a root team
+    /// scope pins its members to still follow the pool's level-0 entry of
+    /// [`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind), not this clause
+    /// (threadteam-rs#88, open).
     ///
     /// # Examples
     ///
@@ -1320,8 +1321,8 @@ impl<'p> Exec<'p> {
     ///
     /// This call opens a **root team scope**: it reads the calling thread's
     /// affinity mask, which decides two things. With
-    /// [`PoolBuilder::pin_participants`](crate::PoolBuilder::pin_participants) on
-    /// (the default) it places every member on its own CPU of that mask and pins
+    /// [`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind) pinning
+    /// (anything but [`ProcBind::Unpinned`](crate::ProcBind::Unpinned); the default) it places every member on its own CPU of that mask and pins
     /// the leader to the first CPU of the mask, for the scope of a plain token
     /// and for the whole life of a [`Team`](crate::Team) token, whose first
     /// entry takes that pin and whose drop gives the set back (a vendor call

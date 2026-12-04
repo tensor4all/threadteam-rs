@@ -194,7 +194,7 @@ fn team_dispatch_does_not_allocate_after_warm_up() {
     // slot, and both use `cpu_set_t` values, never a `Vec`.
     let pool = Pool::builder()
         .threads(4)
-        .pin_participants(true)
+        .proc_bind(&[threadteam::ProcBind::Auto])
         .idle_spin(Duration::from_millis(1))
         .acquire_timeout(Duration::from_secs(5))
         .build()

@@ -3,7 +3,7 @@
 //! every section of the root.
 
 use crate::awake::{Geometry, Section};
-use crate::{Exec, PinStrategy, Pool};
+use crate::{Exec, Pool, ProcBind};
 use core::num::NonZeroUsize;
 use std::time::Duration;
 
@@ -419,7 +419,7 @@ fn participant_masks(pool: &Pool) -> Vec<Vec<usize>> {
 /// one of the two members onto the other's CPU and fails here. That the builder's
 /// default is `Spread` is asserted in `tests/pinning.rs`.
 #[test]
-fn a_root_scope_places_under_the_pools_pin_strategy() {
+fn a_root_scope_places_under_the_pools_proc_bind() {
     let set = own_cpus();
     if set.len() < 4 {
         eprintln!(
@@ -434,15 +434,15 @@ fn a_root_scope_places_under_the_pools_pin_strategy() {
     crate::pin::set_test_topology(Some(topology));
     let _host = HostTopology;
 
-    let member_cpu = |strategy: PinStrategy| {
+    let member_cpu = |strategy: ProcBind| {
         let pool = Pool::builder()
             .threads(2)
-            .pin_strategy(strategy)
+            .proc_bind(&[strategy])
             .idle_spin(Duration::ZERO)
             .acquire_timeout(Duration::from_secs(10))
             .build()
             .unwrap();
-        assert_eq!(pool.pin_strategy(), strategy);
+        assert_eq!(pool.proc_bind(), &[strategy]);
         let masks = participant_masks(&pool);
         // Participant 0, the leader, is on `S[0]` under either strategy, so the
         // member's CPU is the one the strategy decides.
@@ -452,12 +452,12 @@ fn a_root_scope_places_under_the_pools_pin_strategy() {
     };
 
     assert_eq!(
-        member_cpu(PinStrategy::Spread),
+        member_cpu(ProcBind::Spread),
         vec![set[2]],
         "Spread puts the second participant on node 2's first CPU"
     );
     assert_eq!(
-        member_cpu(PinStrategy::Pack),
+        member_cpu(ProcBind::Close),
         vec![set[1]],
         "Pack puts it on node 1's second CPU"
     );
@@ -502,11 +502,10 @@ fn a_placed_team_is_priced_at_the_nodes_its_placement_spans() {
     let without = DispatchCosts::host_default().with(DispatchKind::Team, WidthCosts::flat(one));
 
     // (in a whole-team scope, a token after it, the two `fork(2)` children)
-    let priced = |costs: DispatchCosts, strategy: PinStrategy, pin: bool, n: usize| {
+    let priced = |costs: DispatchCosts, strategy: ProcBind, pin: bool, n: usize| {
         let pool = Pool::builder()
             .threads(n)
-            .pin_participants(pin)
-            .pin_strategy(strategy)
+            .proc_bind(&[if pin { strategy } else { ProcBind::Unpinned }])
             .dispatch_costs(costs)
             .idle_spin(Duration::ZERO)
             .acquire_timeout(Duration::from_secs(10))
@@ -540,25 +539,25 @@ fn a_placed_team_is_priced_at_the_nodes_its_placement_spans() {
 
     // Spread over four: P = S0, S2, S1, S3 spans both nodes, and so does each
     // `fork(2)` child (leader P[0] with member P[1]; leader P[2] with P[3]).
-    let (inside, after, children) = priced(with_term, PinStrategy::Spread, true, 4);
+    let (inside, after, children) = priced(with_term, ProcBind::Spread, true, 4);
     assert_eq!((inside, after), (spanning(4), spanning(4)));
     assert_eq!(children, [spanning(2), spanning(2)]);
     // Pack over four: P = S0..S3 spans both nodes, but each child is inside one:
     // child 1 is led by the member on S2, not by the team's leader on S0.
-    let (inside, after, children) = priced(with_term, PinStrategy::Pack, true, 4);
+    let (inside, after, children) = priced(with_term, ProcBind::Close, true, 4);
     assert_eq!((inside, after), (spanning(4), spanning(4)));
     assert_eq!(children, [one, one]);
     // Two participants: Spread crosses to S2, Pack stays on S0 and S1.
-    let (inside, after, _) = priced(with_term, PinStrategy::Spread, true, 2);
+    let (inside, after, _) = priced(with_term, ProcBind::Spread, true, 2);
     assert_eq!((inside, after), (spanning(2), spanning(2)));
-    let (inside, after, _) = priced(with_term, PinStrategy::Pack, true, 2);
+    let (inside, after, _) = priced(with_term, ProcBind::Close, true, 2);
     assert_eq!((inside, after), (one, one));
     // Not placed by this crate: one node, whatever the scheduler does.
-    let (inside, after, children) = priced(with_term, PinStrategy::Spread, false, 4);
+    let (inside, after, children) = priced(with_term, ProcBind::Spread, false, 4);
     assert_eq!((inside, after), (one, one));
     assert_eq!(children, [one, one]);
     // No term installed: the row, whatever the placement.
-    let (inside, after, children) = priced(without, PinStrategy::Spread, true, 4);
+    let (inside, after, children) = priced(without, ProcBind::Spread, true, 4);
     assert_eq!((inside, after), (one, one));
     assert_eq!(children, [one, one]);
 }
@@ -667,7 +666,7 @@ fn a_pool_with_pinning_off_never_refreshes_the_count() {
     let budget = 50_000;
     let pool = Pool::builder()
         .threads(4)
-        .pin_participants(false)
+        .proc_bind(&[ProcBind::Unpinned])
         .spin_polls(budget)
         .acquire_timeout(Duration::from_secs(10))
         .build()

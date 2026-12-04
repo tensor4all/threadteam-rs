@@ -1,7 +1,7 @@
 //! Participant placement on the calling thread's CPU set (on by default).
 //!
-//! With [`PoolBuilder::pin_participants`](crate::PoolBuilder::pin_participants)
-//! on (the default), the leader of a root team scope reads its own affinity mask
+//! With a pinning level-0 [`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind)
+//! entry (the default), the leader of a root team scope reads its own affinity mask
 //! `S` and places the team inside it, never outside it:
 //!
 //! * **The leader is pinned to `S[0]` for the life of a team token.** The first
@@ -67,7 +67,7 @@
 //! is. Both knobs have to be right; see tenferro-rs `PERFORMANCE_TIPS.md`.
 //!
 //! **Which CPUs, and when they are decided.** The [`PinStrategy`] is fixed for
-//! a pool's life ([`PoolBuilder::pin_strategy`](crate::PoolBuilder::pin_strategy))
+//! a pool's life ([`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind))
 //! and the host's node topology for the process's ([`host_topology`]). The
 //! order `P` ([`order`]) is computed by the leader once per placing root scope
 //! ([`Placement::of`]); the sections inside a scope, and the sections a `Team`
@@ -228,8 +228,8 @@ pub(crate) fn oversubscribed(participants: usize) -> bool {
 }
 
 /// How the participants of a root team scope are laid out on the calling
-/// thread's CPU set `S` when [`PoolBuilder::pin_participants`] is on
-/// ([`PoolBuilder::pin_strategy`]).
+/// thread's CPU set `S` when [`PoolBuilder::proc_bind`] is on
+/// ([`PoolBuilder::proc_bind`]).
 ///
 /// Both strategies place participant 0, the leader, on `S[0]`, give every
 /// participant its own CPU of `S`, never use a CPU outside `S`, and never wrap.
@@ -241,21 +241,14 @@ pub(crate) fn oversubscribed(participants: usize) -> bool {
 /// set is the same; the mapping is not. On a host (or a mask) with one node, or
 /// where the kernel does not report nodes, they place identically.
 ///
-/// [`PoolBuilder::pin_participants`]: crate::PoolBuilder::pin_participants
-/// [`PoolBuilder::pin_strategy`]: crate::PoolBuilder::pin_strategy
+/// [`PoolBuilder::proc_bind`]: crate::PoolBuilder::proc_bind
+/// [`PoolBuilder::proc_bind`]: crate::PoolBuilder::proc_bind
 ///
-/// # Examples
-///
-/// ```
-/// use threadteam::{PinStrategy, Pool};
-/// let pool = Pool::builder().threads(2).build()?;
-/// assert_eq!(pool.pin_strategy(), PinStrategy::Spread); // the default
-/// let pool = Pool::builder().threads(2).pin_strategy(PinStrategy::Pack).build()?;
-/// assert_eq!(pool.pin_strategy(), PinStrategy::Pack);
-/// # Ok::<(), threadteam::Error>(())
-/// ```
+/// Crate-private: the pool derives it from the level-0 entry of
+/// [`PoolBuilder::proc_bind`] (`Spread`/`Auto` -> `Spread`, `Close`/`Primary`
+/// -> `Pack`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum PinStrategy {
+pub(crate) enum PinStrategy {
     /// **The default.** Participant `k` goes round-robin over the NUMA nodes
     /// `S` spans, then in ascending CPU order within a node: the first
     /// participant on each node (nodes in the order of their lowest CPU in

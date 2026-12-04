@@ -23,9 +23,6 @@ fn pool_defaults_match_the_approved_api() {
     assert_eq!(pool.places(), &[Places::Threads]);
     assert_eq!(pool.proc_bind(), &[ProcBind::Auto, ProcBind::Close]);
     assert_eq!(pool.auto_domain(), DomainLevel::NumaDomain);
-    // The old placement settings are untouched.
-    assert!(pool.pin_participants());
-    assert_eq!(pool.pin_strategy(), crate::PinStrategy::Spread);
 }
 
 #[test]

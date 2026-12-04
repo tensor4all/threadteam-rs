@@ -167,7 +167,11 @@ fn entries_allocate_nothing_but_the_job_a_foreign_worker_submits() {
     let team_scope_window = |pin: bool| {
         let pool = Pool::builder()
             .threads(3)
-            .pin_participants(pin)
+            .proc_bind(&[if pin {
+                threadteam::ProcBind::Auto
+            } else {
+                threadteam::ProcBind::Unpinned
+            }])
             .idle_spin(std::time::Duration::from_millis(1))
             .acquire_timeout(std::time::Duration::from_secs(5))
             .build()

@@ -93,7 +93,7 @@ impl Participant<'_> {
 ///   with more participants than CPUs in the caller's affinity mask the spin is
 ///   throttled to 100 polls, so waiters free their CPUs quickly.
 /// * If the pool pins members
-///   ([`PoolBuilder::pin_participants`](crate::PoolBuilder::pin_participants)),
+///   ([`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind)),
 ///   member `k` of a root scope (participant `k >= 1`) runs on the `k`-th CPU of
 ///   the calling thread's set, and restores its own mask afterwards. The leader
 ///   is pinned to the first CPU of that set: for the scope of a plain token, and
@@ -394,7 +394,7 @@ impl<'team> TeamExec<'team> {
     /// This is the leader's half of the rule whose member half is
     /// [`Exec::external`](crate::Exec::external). A placed root scope pins the
     /// leader to `S[0]` for its whole life (see
-    /// [`PoolBuilder::pin_participants`](crate::PoolBuilder::pin_participants)),
+    /// [`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind)),
     /// and a vendor library (OpenMP, OpenBLAS, a LAPACK provider) creates its
     /// team from the calling thread, so a one-CPU caller would confine the whole
     /// library team to that CPU. Here the leader's mask is set to `S` before
@@ -525,7 +525,7 @@ impl<'team> TeamExec<'team> {
     /// wraps. The leader, participant 0, is not pinned here: `pin_scope` has
     /// already pinned it to `placement.get(0)` (`S[0]`), the CPU no member takes,
     /// for the scope of a plain token or, for a [`Team`](crate::Team) token, for
-    /// the token's life (see [`PoolBuilder::pin_participants`]).
+    /// the token's life (see [`PoolBuilder::proc_bind`]).
     ///
     /// One section of the existing machinery, so all participants are on their
     /// own threads; it also serves as the rendezvous that precedes any user

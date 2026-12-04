@@ -54,7 +54,7 @@ impl Drop for LeaderGuard<'_> {
 ///   wake-up, no allocation. Children of `fork` carry the sub-team of their
 ///   share, so nested forks stay on reserved members.
 /// * The thread that creates the team leads it: with
-///   [`PoolBuilder::pin_participants`](crate::PoolBuilder::pin_participants)
+///   [`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind)
 ///   on (Linux), and when its CPU set `S` has a CPU for every participant,
 ///   the leader of a token is pinned onto `S[0]`, the CPU no member takes, from
 ///   the first outermost section it dispatches without opening a scope (`fork`,

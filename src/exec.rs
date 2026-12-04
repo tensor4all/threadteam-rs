@@ -1451,7 +1451,7 @@ impl<'p> Exec<'p> {
                 // scope that ran no section (pinning off, no CPU set) leaves the
                 // placement as it was.
                 let _pin = if t.ids.len() == t.reserved && team.size().get() > 1 {
-                    pin_scope(&mut team, t.placement, t.owner)
+                    pin_scope(&mut team, t.placement, t.owner, self.proc_bind)
                 } else {
                     None
                 };
@@ -1517,7 +1517,7 @@ impl<'p> Exec<'p> {
         // pinning the participants acknowledge as before. The guard gives the
         // leader its mask back when the scope ends or unwinds.
         let pin = if team.size().get() > 1 {
-            pin_scope(&mut team, placement, crate::pin::NO_OWNER)
+            pin_scope(&mut team, placement, crate::pin::NO_OWNER, self.proc_bind)
         } else {
             None
         };
@@ -1575,9 +1575,10 @@ struct ScopePin(#[allow(dead_code)] Option<crate::pin::LeaderPin>);
 /// Places a root team scope on the calling thread's CPU set `S`: the leader is
 /// pinned to `S[0]` for the life of the scope (`pin::LeaderPin`, one
 /// `sched_setaffinity` now and one when the returned guard drops), member `k`
-/// pins itself onto `P[k]`, the `k`-th CPU of the placement order of `S` under
-/// the pool's `PinStrategy` (`pin::order`: round-robin over NUMA nodes by
-/// default, `S[k]` under `Pack`).
+/// pins itself onto `P[k]`: the first CPU of the place that `places::assign`
+/// gives participant `k` over `S` (`pin::PinPlan`), under the region's
+/// `proc_bind` clause, else the pool's first entry, and the pool's first
+/// `places` entry. A region clause of `Unpinned` unpins the members instead.
 ///
 /// When `S` has fewer CPUs than the team has participants nothing is pinned:
 /// the skip is counted (`Pool::pin_skips`) and the members restore their own
@@ -1602,8 +1603,14 @@ fn pin_scope(
     team: &mut TeamExec<'_>,
     placement: Option<&AtomicUsize>,
     owner: crate::pin::Owner,
+    clause: Option<ProcBind>,
 ) -> Option<ScopePin> {
-    let awake = team.awake.filter(|awake| awake.pin)?;
+    // The region's own `proc_bind` clause, else the pool's first entry. A
+    // clause that pins pins even on a pool whose first entry is `Unpinned`.
+    let awake = team
+        .awake
+        .filter(|awake| awake.pin || clause.is_some_and(|c| c != ProcBind::Unpinned))?;
+    let bind = clause.unwrap_or(awake.pin_plan.bind);
     // The leader reads its own mask: that set is where the team is placed, and
     // the leader's mask is that set again once the scope has closed. A leader a
     // token has already pinned runs on `{S[0]}` and would place nobody from it;
@@ -1640,12 +1647,24 @@ fn pin_scope(
         team.unpin_section();
         return Some(ScopePin(None));
     }
-    // Participant `k`'s CPU under the pool's strategy (`pin::order`). The
+    // Participant `k`'s CPU under the place assignment (`pin::PinPlan`). The
     // leader's home is participant 0's, which is `S[0]` under every strategy and
     // which no member takes. It is pinned there before the pin section, so the
     // scope opens with the leader home too, and recorded for the sections and
     // reborrowed scopes that follow.
-    let order = crate::pin::Placement::of(&set, awake.pin_strategy, team.size().get());
+    let Some(order) = awake.pin_plan.placement(&set, bind, team.size().get()) else {
+        // `Unpinned` for this region (or places that do not resolve over `S`):
+        // the members run on the masks they own.
+        if nodes {
+            awake.record_nodes(team.ids, None);
+            team.lead_node = crate::pin::NO_NODE;
+        }
+        if let Some(placement) = placement {
+            placement.store(0, Ordering::Relaxed);
+        }
+        team.unpin_section();
+        return Some(ScopePin(None));
+    };
     // The leader's pin belongs to the token, not to the scope: it is either
     // already home (`held`) or placed now, under the token's owner, which gives
     // `S` back when the token drops. A scope of a plain pool token has no owner

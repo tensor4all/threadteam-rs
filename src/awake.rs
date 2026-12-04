@@ -187,9 +187,9 @@ pub(crate) struct Awake {
     groups: Box<[crate::park::Group]>,
     /// Participant pinning (`PoolBuilder::pin_participants`, on by default).
     pub(crate) pin: bool,
-    /// Which CPUs of the caller's set the participants take
-    /// (`PoolBuilder::pin_strategy`, `Spread` by default).
-    pub(crate) pin_strategy: crate::pin::PinStrategy,
+    /// How a root scope turns the leader's mask into a CPU order: the pool's
+    /// topology, first-level places and `proc_bind` (`pin::PinPlan`).
+    pub(crate) pin_plan: crate::pin::PinPlan,
     /// Root scopes of a pinning pool that placed nobody because the caller's
     /// set had fewer CPUs than the team had participants (`Pool::pin_skips`).
     pub(crate) pin_skips: AtomicU64,
@@ -218,7 +218,7 @@ impl Awake {
         acquire_timeout: Duration,
         costs: Option<DispatchCosts>,
         pin: bool,
-        pin_strategy: crate::pin::PinStrategy,
+        pin_plan: crate::pin::PinPlan,
         spin_polls: u32,
     ) -> Self {
         let explicit_costs = costs.is_some();
@@ -245,7 +245,7 @@ impl Awake {
             costs,
             calibrated_team: OnceLock::new(),
             pin,
-            pin_strategy,
+            pin_plan,
             pin_skips: AtomicU64::new(0),
             nodes: (0..width)
                 .map(|_| AtomicU16::new(crate::pin::NO_NODE))

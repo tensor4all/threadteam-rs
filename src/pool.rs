@@ -4,7 +4,6 @@ use crate::awake::Awake;
 use crate::cost::DispatchCosts;
 use crate::domain_map::DomainMap;
 use crate::error::Error;
-use crate::pin::PinStrategy;
 use crate::places::{DomainLevel, Partition, PlaceList, Places, ProcBind};
 use crate::policy::{Qos, WaitPolicy};
 use crate::topology::Topology;
@@ -841,9 +840,10 @@ impl PoolBuilder {
     /// region at depth `d`, and the last entry serves every deeper level, as
     /// with `OMP_PLACES`. Default `[Places::Threads]`: one CPU per place.
     ///
-    /// Stored and returned by [`Pool::places`]; placement does not read it
-    /// yet and still follows [`pin_strategy`](Self::pin_strategy)
-    /// (threadteam-rs#88).
+    /// Read back by [`Pool::places`]. The first entry also cuts the places a
+    /// root scope pins by: the CPU order is the place assignment of
+    /// [`proc_bind`](Self::proc_bind) over the leader's actual mask, an
+    /// explicit [`Places::List`] included (threadteam-rs#88).
     ///
     /// # Errors
     ///
@@ -953,17 +953,15 @@ impl PoolBuilder {
             return Err(Error::EmptyLevelList);
         }
         if self.pin_participants()
-            && (self.pin_strategy() == PinStrategy::Spread
-                || self
-                    .costs
-                    .unwrap_or_else(DispatchCosts::host_default)
-                    .team_row()
-                    .has_multi_node())
+            && self
+                .costs
+                .unwrap_or_else(DispatchCosts::host_default)
+                .team_row()
+                .has_multi_node()
         {
-            // Read the NUMA topology now (once per process), so a root scope
-            // never touches sysfs or allocates for it: a spreading pool places
-            // by it, and a pool whose team row has a multi-node term records
-            // the members' nodes by it.
+            // Read the host's NUMA node map now (once per process), so a root
+            // scope never touches sysfs or allocates for it: a pool whose team
+            // row has a multi-node term records the members' nodes by it.
             let _ = crate::pin::host_topology();
         }
         self.build_checked()
@@ -1003,7 +1001,7 @@ impl PoolBuilder {
                 self.acquire_timeout,
                 self.costs,
                 self.pin_participants(),
-                self.pin_strategy(),
+                self.pin_plan(),
                 self.spin_polls,
             )),
             topology: self.topology.map(Box::new),
@@ -1073,7 +1071,7 @@ impl PoolBuilder {
                 self.acquire_timeout,
                 self.costs,
                 self.pin_participants(),
-                self.pin_strategy(),
+                self.pin_plan(),
                 self.spin_polls,
             )),
             topology: self.topology.map(Box::new),
@@ -1088,12 +1086,28 @@ impl PoolBuilder {
         self.levels.proc_bind.first() != Some(&ProcBind::Unpinned)
     }
 
-    /// The CPU order level 0 of `proc_bind` asks of a root scope.
-    fn pin_strategy(&self) -> PinStrategy {
-        match self.levels.proc_bind.first() {
-            Some(ProcBind::Close | ProcBind::Primary) => PinStrategy::Pack,
-            _ => PinStrategy::Spread,
-        }
+    /// What a root scope places by: the pool's topology, the first entry of
+    /// `places` and of `proc_bind`, and `auto_domain`.
+    fn pin_plan(&self) -> crate::pin::PinPlan {
+        static HOST: std::sync::OnceLock<Topology> = std::sync::OnceLock::new();
+        let topology = self
+            .topology
+            .clone()
+            .unwrap_or_else(|| HOST.get_or_init(Topology::detect).clone());
+        crate::pin::PinPlan::new(
+            topology,
+            self.levels
+                .places
+                .first()
+                .cloned()
+                .unwrap_or(Places::Threads),
+            self.levels
+                .proc_bind
+                .first()
+                .copied()
+                .unwrap_or(ProcBind::Auto),
+            self.levels.auto_domain,
+        )
     }
 }
 

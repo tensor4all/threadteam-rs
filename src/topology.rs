@@ -133,9 +133,13 @@ pub struct Topology {
     numa: Box<[NumaDomain]>,
     caches: Box<[CacheDomain]>,
     cores: Box<[CpuSet]>,
+    /// `(cpu, bytes)` of the last-level cache each CPU reaches, ascending by
+    /// CPU. Empty unless the caller gave sizes.
+    cache_bytes: Box<[(usize, usize)]>,
 }
 
-/// Why [`Topology::from_sysfs`] could not read a topology.
+/// Why a [`Topology`] could not be built ([`Topology::from_sysfs`],
+/// [`Topology::from_cpu_sets`]) could not read a topology.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TopologyError {
     message: String,
@@ -277,7 +281,7 @@ impl Topology {
     /// `caches` as the CPUs that share a last-level cache (cut by the nodes
     /// here). `None` is a level the host does not report.
     ///
-    /// Crate-private: the public programmatic constructor is threadteam-rs#76's.
+    /// Crate-private; [`Topology::from_cpu_sets`] is the public one.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn from_sets(
         sockets: Option<Vec<Vec<usize>>>,
@@ -294,6 +298,138 @@ impl Topology {
             .chain(nodes.iter().flatten().flat_map(|(_, c)| c.iter().copied()))
             .collect();
         Topology::assemble(cpus, sockets, nodes, caches, cores)
+    }
+
+    /// A topology built from `CoreId` sets, for a host whose sysfs is wrong or
+    /// missing (a VM, a container): hand the result to
+    /// [`PoolBuilder::topology`](crate::PoolBuilder::topology).
+    ///
+    /// Each level is given as a list of sets of CPUs, every level over the
+    /// same CPUs:
+    ///
+    /// * `sockets`: the CPUs of each socket;
+    /// * `nodes`: the CPUs of each NUMA node. The `i`-th listed node is the
+    ///   node numbered `i`; [`nodes`](Self::nodes) then lists them in the
+    ///   order of their lowest CPU, whatever the order given here;
+    /// * `caches`: the CPUs that share one last-level (L3) cache. A set that
+    ///   spans two nodes is cut by the nodes, so a [domain](Self::domain_count)
+    ///   never spans nodes;
+    /// * `cores`: the hardware threads of each core (a core spanning two
+    ///   cache domains is cut by them);
+    /// * `cache_bytes`: optionally, `(cpu, bytes)` of the last-level cache
+    ///   that CPU reaches, at most one entry per CPU, read back with
+    ///   [`cache_bytes`](Self::cache_bytes).
+    ///
+    /// Every level must be given and must partition the same CPUs.
+    ///
+    /// # Errors
+    ///
+    /// A [`TopologyError`], never a panic, when a level is empty or holds an
+    /// empty set, a CPU id is `1024` or more, a CPU is in two sets of one
+    /// level or in no set of a level while another level lists it, a
+    /// `cache_bytes` entry names an unlisted CPU, is repeated or is zero.
+    ///
+    /// # Examples
+    ///
+    /// Two sockets, one node each, two L3 domains per socket, SMT cores of two
+    /// threads (CPUs `0..16`), the second node listed first:
+    ///
+    /// ```
+    /// use threadteam::{CoreId, Topology};
+    ///
+    /// fn cpus(a: usize, b: usize) -> Vec<CoreId> {
+    ///     (a..b).map(CoreId::new).collect()
+    /// }
+    /// let sockets = [cpus(0, 8), cpus(8, 16)];
+    /// let nodes = [cpus(8, 16), cpus(0, 8)];
+    /// let caches = [cpus(0, 4), cpus(4, 8), cpus(8, 12), cpus(12, 16)];
+    /// let cores: Vec<Vec<CoreId>> = (0..8).map(|i| cpus(2 * i, 2 * i + 2)).collect();
+    /// let t = Topology::from_cpu_sets(
+    ///     &sockets.each_ref().map(Vec::as_slice),
+    ///     &nodes.each_ref().map(Vec::as_slice),
+    ///     &caches.each_ref().map(Vec::as_slice),
+    ///     &cores.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+    ///     &[(CoreId::new(0), 32 << 20)],
+    /// )?;
+    /// assert_eq!((t.socket_count(), t.node_count(), t.domain_count()), (2, 2, 4));
+    /// let firsts: Vec<usize> = t.nodes().map(|(_, cpus)| cpus[0].get()).collect();
+    /// assert_eq!(firsts, [0, 8]);
+    /// assert_eq!(t.cache_bytes(CoreId::new(0)), Some(32 << 20));
+    /// assert_eq!(t.cache_bytes(CoreId::new(1)), None);
+    /// assert!(Topology::from_cpu_sets(&[], &[], &[], &[], &[]).is_err());
+    /// # Ok::<(), threadteam::TopologyError>(())
+    /// ```
+    pub fn from_cpu_sets(
+        sockets: &[&[CoreId]],
+        nodes: &[&[CoreId]],
+        caches: &[&[CoreId]],
+        cores: &[&[CoreId]],
+        cache_bytes: &[(CoreId, usize)],
+    ) -> Result<Topology, TopologyError> {
+        let level = |what: &str, sets: &[&[CoreId]]| -> Result<Vec<Vec<usize>>, TopologyError> {
+            if sets.is_empty() {
+                return Err(TopologyError::new(format!("no {what} set given")));
+            }
+            sets.iter()
+                .map(|set| {
+                    if set.is_empty() {
+                        return Err(TopologyError::new(format!("an empty {what} set")));
+                    }
+                    if let Some(bad) = set.iter().find(|c| c.get() >= MAX_CPUS) {
+                        return Err(TopologyError::new(format!(
+                            "CPU {} in a {what} set is beyond the {MAX_CPUS} CPUs supported",
+                            bad.get()
+                        )));
+                    }
+                    Ok(set.iter().map(|c| c.get()).collect())
+                })
+                .collect()
+        };
+        let sockets = level("socket", sockets)?;
+        let nodes: Vec<(usize, Vec<usize>)> =
+            level("node", nodes)?.into_iter().enumerate().collect();
+        let caches = level("cache", caches)?;
+        let cores = level("core", cores)?;
+        let mut bytes: Vec<(usize, usize)> = Vec::with_capacity(cache_bytes.len());
+        for &(cpu, size) in cache_bytes {
+            if size == 0 {
+                return Err(TopologyError::new(format!(
+                    "CPU {} has a zero cache size",
+                    cpu.get()
+                )));
+            }
+            bytes.push((cpu.get(), size));
+        }
+        bytes.sort_unstable();
+        if let Some(w) = bytes.windows(2).find(|w| w[0].0 == w[1].0) {
+            return Err(TopologyError::new(format!(
+                "CPU {} has two cache sizes",
+                w[0].0
+            )));
+        }
+        let mut topology =
+            Topology::from_sets(Some(sockets), Some(nodes), Some(caches), Some(cores))?;
+        if let Some(&(cpu, _)) = bytes
+            .iter()
+            .find(|(cpu, _)| topology.cpus.binary_search(cpu).is_err())
+        {
+            return Err(TopologyError::new(format!(
+                "a cache size names CPU {cpu}, which is in no set"
+            )));
+        }
+        topology.cache_bytes = bytes.into();
+        Ok(topology)
+    }
+
+    /// The size in bytes of the last-level cache `cpu` reaches, when this
+    /// topology was built with sizes ([`from_cpu_sets`](Self::from_cpu_sets));
+    /// `None` for a CPU without one, always for a topology read from sysfs or
+    /// detected.
+    pub fn cache_bytes(&self, cpu: CoreId) -> Option<usize> {
+        self.cache_bytes
+            .binary_search_by_key(&cpu.get(), |&(c, _)| c)
+            .ok()
+            .map(|i| self.cache_bytes[i].1)
     }
 
     /// One socket, one NUMA domain (node 0) and one cache domain over `cpus`,
@@ -313,6 +449,7 @@ impl Topology {
                 cpus: cpus.clone(),
             }]),
             cores: cpus.iter().map(|&c| Box::from([c])).collect(),
+            cache_bytes: Box::default(),
             cpus,
         }
     }
@@ -401,6 +538,7 @@ impl Topology {
             numa: numa.into(),
             caches: caches.into(),
             cores: cores.into(),
+            cache_bytes: Box::default(),
         })
     }
 
@@ -451,7 +589,9 @@ impl Topology {
     /// [`Topology::node_count`] slot names. On a pool built with
     /// [`PoolBuilder::cpus`](crate::PoolBuilder::cpus), [`Pool::topology`](crate::Pool::topology)
     /// holds only those CPUs, so a node with none of them is absent and the
-    /// slices hold only the allowed ones.
+    /// slices hold only the allowed ones. A CPU this topology does not
+    /// classify (one the sets of the topology never listed) is left out of
+    /// every slice.
     ///
     /// # Examples
     ///
@@ -492,6 +632,12 @@ impl Topology {
             .map(|d| (d.node, keep(&d.cpus)))
             .filter(|(_, c)| !c.is_empty())
             .collect();
+        let cache_bytes: Box<[(usize, usize)]> = self
+            .cache_bytes
+            .iter()
+            .copied()
+            .filter(|(c, _)| cpus.binary_search(c).is_ok())
+            .collect();
         Topology::assemble(
             cpus,
             Some(nonempty(self.sockets.iter().map(|s| keep(s)).collect())),
@@ -501,6 +647,10 @@ impl Topology {
             )),
             Some(nonempty(self.cores.iter().map(|s| keep(s)).collect())),
         )
+        .map(|mut t| {
+            t.cache_bytes = cache_bytes;
+            t
+        })
         .unwrap_or_else(|_| Topology::single(allowed.to_vec()))
     }
 

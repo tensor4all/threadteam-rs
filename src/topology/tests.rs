@@ -309,3 +309,105 @@ fn restricted_to_unlisted_cpus_is_one_node() {
     assert_eq!(sub.node_count(), 1);
     assert_eq!(ids(sub.nodes().next().unwrap().1), vec![100, 101]);
 }
+
+fn cids(v: &[usize]) -> Vec<CoreId> {
+    v.iter().map(|&c| CoreId::new(c)).collect()
+}
+
+fn refs(v: &[Vec<CoreId>]) -> Vec<&[CoreId]> {
+    v.iter().map(Vec::as_slice).collect()
+}
+
+/// Two sockets, one node each, two L3 domains per socket, SMT cores
+/// `{2k, 2k+1}`, CPUs `0..16`; the nodes are given highest first.
+fn synthetic(bytes: &[(CoreId, usize)]) -> Result<Topology, TopologyError> {
+    let sockets = [cids(&r(0, 7)), cids(&r(8, 15))];
+    let nodes = [cids(&r(8, 15)), cids(&r(0, 7))];
+    let caches = [
+        cids(&r(0, 3)),
+        cids(&r(4, 7)),
+        cids(&r(8, 11)),
+        cids(&r(12, 15)),
+    ];
+    let cores: Vec<Vec<CoreId>> = (0..8).map(|k| cids(&[2 * k, 2 * k + 1])).collect();
+    Topology::from_cpu_sets(
+        &refs(&sockets),
+        &refs(&nodes),
+        &refs(&caches),
+        &refs(&cores),
+        bytes,
+    )
+}
+
+#[test]
+fn from_cpu_sets_builds_a_two_node_smt_machine() {
+    let t = synthetic(&[(CoreId::new(0), 1 << 25), (CoreId::new(9), 1 << 24)]).unwrap();
+    assert_eq!(
+        (t.node_count(), t.domain_count(), t.socket_count()),
+        (2, 4, 2)
+    );
+    let nodes: Vec<(NodeKey, Vec<usize>)> = t
+        .nodes()
+        .map(|(k, cpus)| (k, cpus.iter().map(|c| c.get()).collect()))
+        .collect();
+    // Ordered by lowest CPU, locality order inside: cache domain, core, thread.
+    assert_eq!(
+        nodes,
+        vec![
+            (NodeKey::from_index(0), r(0, 7)),
+            (NodeKey::from_index(1), r(8, 15))
+        ]
+    );
+    assert_eq!(t.cache_bytes(CoreId::new(0)), Some(1 << 25));
+    assert_eq!(t.cache_bytes(CoreId::new(9)), Some(1 << 24));
+    assert_eq!(t.cache_bytes(CoreId::new(1)), None);
+
+    // A pool restricted to one node's CPUs sees one node, two domains, one
+    // socket, and keeps that node's cache sizes.
+    let sub = t.restricted(&r(8, 15));
+    assert_eq!(
+        (sub.node_count(), sub.domain_count(), sub.socket_count()),
+        (1, 2, 1)
+    );
+    assert_eq!(sub.cache_bytes(CoreId::new(9)), Some(1 << 24));
+    assert_eq!(sub.cache_bytes(CoreId::new(0)), None);
+    let sub = t.restricted(&[0, 1, 8, 9]);
+    assert_eq!(
+        (sub.node_count(), sub.domain_count(), sub.socket_count()),
+        (2, 2, 2)
+    );
+}
+
+#[test]
+fn from_cpu_sets_rejects_malformed_input_without_panicking() {
+    let a = [cids(&r(0, 3))];
+    let b = [cids(&r(0, 1)), cids(&r(1, 3))]; // CPU 1 twice
+    let empty_set: [Vec<CoreId>; 1] = [vec![]];
+    let big = [cids(&[0, 1, 5000])];
+    let one = |sockets: &[Vec<CoreId>], nodes: &[Vec<CoreId>], bytes: &[(CoreId, usize)]| {
+        let cores: Vec<Vec<CoreId>> = (0..4).map(|k| cids(&[k])).collect();
+        Topology::from_cpu_sets(
+            &refs(sockets),
+            &refs(nodes),
+            &refs(&a),
+            &refs(&cores),
+            bytes,
+        )
+    };
+    assert!(one(&a, &a, &[]).is_ok());
+    assert!(one(&[], &a, &[]).is_err(), "no socket sets");
+    assert!(one(&a, &b, &[]).is_err(), "overlap");
+    assert!(one(&a, &empty_set, &[]).is_err(), "empty set");
+    assert!(one(&a, &big, &[]).is_err(), "id beyond the supported range");
+    assert!(
+        one(&[cids(&r(0, 2))], &a, &[]).is_err(),
+        "socket misses CPU 3"
+    );
+    assert!(one(&a, &a, &[(CoreId::new(9), 1)]).is_err(), "unlisted CPU");
+    assert!(one(&a, &a, &[(CoreId::new(1), 0)]).is_err(), "zero size");
+    assert!(
+        one(&a, &a, &[(CoreId::new(1), 1), (CoreId::new(1), 2)]).is_err(),
+        "repeated size"
+    );
+    assert!(Topology::from_cpu_sets(&[], &[], &[], &[], &[]).is_err());
+}

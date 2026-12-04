@@ -755,24 +755,31 @@ impl PoolBuilder {
     }
 
     /// Builds the pool over exactly these CPUs instead of the building thread's
-    /// whole affinity mask: a hard constraint on where its regions place their
-    /// participants (threadteam-rs#76).
+    /// whole affinity mask (threadteam-rs#76): a hard constraint on where
+    /// pinned regions place their participants, with the exceptions listed
+    /// under *Limits*: a region of one participant runs inline and unpinned,
+    /// and a leader whose mask holds none of the CPUs is not pinned.
     ///
     /// Every root region is placed over its leader's mask cut to this set, so
-    /// leader and members stay inside it, and [`Pool::topology`] describes
-    /// this subset only (the [`Topology`] given to
+    /// pinned leader and members stay inside it, and [`Pool::topology`]
+    /// describes this subset only (the [`Topology`] given to
     /// [`topology`](Self::topology), else the host's, cut to the CPUs): node,
     /// domain and socket counts and [`Topology::nodes`] are those of the
-    /// subset. A caller that splits a machine hands each pool its own list. No
-    /// environment variable is read and no other OS CPU id is exposed.
+    /// subset. A CPU in the list that the topology does not classify is left
+    /// out of [`Topology::nodes`]. A caller that splits a machine hands each
+    /// pool its own list. No environment variable is read and no other OS CPU
+    /// id is exposed.
+    ///
+    /// Oversubscription pacing (how members park and a leader waits) still
+    /// counts the leader's full mask, not this list.
     ///
     /// Without [`threads`](Self::threads) the pool is as wide as the set (and
     /// no wider than the host's parallelism).
     ///
     /// # Limits
     ///
-    /// A region of one participant runs inline on its caller and is not
-    /// pinned, as without `cpus`. A leader whose mask holds none of the
+    /// A region of one participant (width 1) runs inline on its caller and is
+    /// not pinned, as without `cpus`. A leader whose mask holds none of the
     /// set's CPUs is not pinned either.
     ///
     /// # Errors

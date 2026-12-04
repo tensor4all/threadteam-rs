@@ -449,7 +449,7 @@ impl Topology {
     /// [`NodeKey`] indices a region's map uses and the order `domain_count`
     /// counts in: the `i`-th item is the node that the `i`-th
     /// [`Topology::node_count`] slot names. On a pool built with
-    /// [`PoolBuilder::cpus`](crate::PoolBuilder::cpus), [`Pool::topology`]
+    /// [`PoolBuilder::cpus`](crate::PoolBuilder::cpus), [`Pool::topology`](crate::Pool::topology)
     /// holds only those CPUs, so a node with none of them is absent and the
     /// slices hold only the allowed ones.
     ///

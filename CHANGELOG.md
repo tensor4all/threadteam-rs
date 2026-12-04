@@ -9,6 +9,10 @@ All notable changes to `threadteam` are recorded here. The format follows
 
 ### Added
 
+- `PoolBuilder::cpus(&[CoreId])`, `CoreId`, `Topology::nodes()` and the errors `EmptyCpuSet`, `DuplicateCpu`,
+  `CpuOutsideMask`, `ThreadsExceedCpus` (#76): a pool over an explicit CPU list. Regions place over the leader's mask
+  cut to the list, and `Pool::topology()` describes that subset only. `nodes()` lists each node's CPUs in locality
+  order, nodes in `NodeKey` order.
 - `Exec::calibrate_dispatch_costs(budget)` and `CalibrationError`: a library that holds only a token measures the
   team row of a running pool and installs it for every team-priced read of that pool: `Pool::dispatch_costs`, and
   `dispatch_cost`, `pays` and `width_for*` of team tokens (tokens minted before the call included) and of `TeamExec`

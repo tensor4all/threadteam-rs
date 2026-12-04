@@ -250,7 +250,7 @@ impl Pool {
     ///
     /// ```
     /// let pool = threadteam::Pool::builder().threads(1).build()?;
-    /// assert!(!pool.topology().cpus().is_empty());
+    /// assert!(!pool.topology().numa_domains().is_empty());
     /// # Ok::<(), threadteam::Error>(())
     /// ```
     pub fn topology(&self) -> &Topology {

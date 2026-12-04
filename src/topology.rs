@@ -34,20 +34,20 @@ pub struct NumaDomain {
 
 impl NumaDomain {
     /// The OS node id (`N` of `/sys/devices/system/node/nodeN`). When the host
-    /// reports no nodes, the domain is a socket and this is its index in
-    /// [`Topology::sockets`].
+    /// reports no nodes, the domain is a socket and this is the index of its
+    /// socket.
     pub fn node(&self) -> usize {
         self.node
     }
 
-    /// The index in [`Topology::sockets`] of the socket that holds the lowest
-    /// CPU of this domain.
+    /// The index of the socket that holds the lowest CPU of this domain, in
+    /// the order of the sockets' lowest CPUs.
     pub fn socket(&self) -> usize {
         self.socket
     }
 
     /// The OS CPU ids of this domain, ascending.
-    pub fn cpus(&self) -> &[usize] {
+    pub(crate) fn cpus(&self) -> &[usize] {
         &self.cpus
     }
 }
@@ -69,7 +69,7 @@ impl CacheDomain {
     }
 
     /// The OS CPU ids of this domain, ascending.
-    pub fn cpus(&self) -> &[usize] {
+    pub(crate) fn cpus(&self) -> &[usize] {
         &self.cpus
     }
 }
@@ -77,7 +77,7 @@ impl CacheDomain {
 /// The detected machine as CPU sets: sockets, NUMA domains, last-level-cache
 /// domains and cores.
 ///
-/// Every level partitions the same set of CPUs ([`cpus`](Self::cpus)), each
+/// Every level partitions the same set of CPUs, each
 /// cache domain lies in one NUMA domain and each core in one cache domain. Sets
 /// are listed in the order of their lowest CPU.
 ///
@@ -87,7 +87,6 @@ impl CacheDomain {
 ///
 /// ```
 /// let topology = threadteam::Topology::detect();
-/// assert!(!topology.cpus().is_empty());
 /// assert!(topology.numa_domains().len() >= 1);
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,8 +149,9 @@ impl Topology {
     ///   cache, the `Unified` cache of the highest `level`.
     ///
     /// The CPUs are those with a `cpu/cpu*/topology` directory, else those the
-    /// nodes list. A level whose files are missing collapses as the
-    /// [module documentation](self) says.
+    /// nodes list. A level whose files are missing collapses into the next
+    /// coarser one: no NUMA nodes gives one domain per socket, no last-level
+    /// cache one cache domain per NUMA domain, no package id one socket.
     ///
     /// # Errors
     ///
@@ -351,12 +351,14 @@ impl Topology {
     }
 
     /// Every CPU of the machine, as OS CPU ids, ascending.
-    pub fn cpus(&self) -> &[usize] {
+    // Read by the tests only until the pool places through `Places` (#88).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn cpus(&self) -> &[usize] {
         &self.cpus
     }
 
     /// The sockets, each as its OS CPU ids, in the order of their lowest CPU.
-    pub fn sockets(&self) -> &[Box<[usize]>] {
+    pub(crate) fn sockets(&self) -> &[Box<[usize]>] {
         &self.sockets
     }
 
@@ -373,7 +375,7 @@ impl Topology {
 
     /// The cores, each as the OS CPU ids of its hardware threads, in the order
     /// of their lowest CPU.
-    pub fn cores(&self) -> &[Box<[usize]>] {
+    pub(crate) fn cores(&self) -> &[Box<[usize]>] {
         &self.cores
     }
 }

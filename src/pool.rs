@@ -783,9 +783,14 @@ impl PoolBuilder {
     /// runs on the lowest CPU of the set its mask holds, its participant place
     /// names that CPU's node and domain, and its own mask is back when the
     /// region ends, on return and on unwind. This covers the inline entries of
-    /// a plain token (`fork`, `for_ranges`, `broadcast`, `external`, `team`);
-    /// a [`Team`](crate::Team) token of one participant is not pinned. A leader
-    /// whose mask holds none of the set's CPUs is not pinned.
+    /// a plain token (`fork`, `for_ranges`, `broadcast`, `external`, `team`).
+    /// A [`Team`](crate::Team) token of one participant resolves the same way:
+    /// when the team's last whole-team scope placed its members, the token
+    /// reports that placement's first participant (a CPU of the set, which the
+    /// leader already holds); a team that placed nobody (a team of one) is
+    /// placed like a plain token, and its inline entries and scopes pin and
+    /// restore the caller identically. A leader whose mask holds none of the
+    /// set's CPUs, or is already one CPU, is not pinned.
     ///
     /// # Errors
     ///

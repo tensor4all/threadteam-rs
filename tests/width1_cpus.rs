@@ -209,7 +209,16 @@ mod alloc_free {
         let run = |pool: &Pool| {
             let exec = Exec::new(pool, 1).unwrap();
             let sink = exec.place(0).unwrap().domain_width + exec.domains().len();
-            exec.fork(1, |_, _| {});
+            exec.fork(1, |_, _| {
+                // Not `own_cpus`: reading the mask must not allocate.
+                // SAFETY: reads this thread's mask into a zeroed `cpu_set_t`.
+                let pinned = unsafe {
+                    let mut m: libc::cpu_set_t = std::mem::zeroed();
+                    libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut m);
+                    libc::CPU_COUNT(&m) == 1 && libc::CPU_ISSET(set[0], &m)
+                };
+                assert!(pinned, "the warm region runs on the set's CPU");
+            });
             sink
         };
         run(&pool);

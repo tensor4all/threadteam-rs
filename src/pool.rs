@@ -3,8 +3,9 @@
 use crate::awake::Awake;
 use crate::cost::DispatchCosts;
 use crate::error::Error;
-use crate::pin::PinStrategy;
+use crate::places::{DomainLevel, Places, ProcBind};
 use crate::policy::{Qos, WaitPolicy};
+use crate::topology::Topology;
 use core::fmt;
 use core::num::NonZeroUsize;
 use core::sync::atomic::Ordering;
@@ -19,40 +20,6 @@ const DEFAULT_STACK_BYTES: usize = 16 << 20;
 
 /// Default time an acquisition waits for idle workers to wake: 2 ms.
 const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(2);
-
-/// Whether a pool pins the members of a root team scope by default.
-///
-/// The one switch for the default of [`PoolBuilder::pin_participants`]: **on**.
-///
-/// An unpinned team is not a configuration the tensor4all stack ships: left to
-/// the scheduler, members of a team stack on one CPU and the call runs at the
-/// one-thread time or worse. Measured twice: broccoli (EPYC 7702P, `qr_factor`
-/// 512 at 16 threads, tensor4all/faer#107) had 11 of 20 processes slow unpinned
-/// and 0 of 20 with the participants placed; evo2 (Ryzen AI MAX+ 395, two L3
-/// domains, LU f64 at 11 and 14 threads) stalled by 3 ms scheduler slices in a
-/// fraction of the processes unpinned and in none with placement. A default of
-/// off only guaranteed that every caller who did not know about the switch got
-/// the stalling configuration. The reasons it used to be off, and why they no
-/// longer hold:
-///
-/// * *It fights the caller's `taskset`.* It does not: the team is placed inside
-///   the calling thread's own mask `S` and never outside it, and the leader's
-///   mask is `S` again when the scope has closed (it is `{S[0]}` while it is open).
-/// * *It confines a vendor thread team a member creates.* That is the
-///   [`Exec::external`](crate::Exec::external) path, which restores the
-///   member's own mask before the vendor call, and the leader (the thread
-///   engines call vendor libraries from) widens itself to `S` for the call with
-///   [`TeamExec::external`](crate::TeamExec::external).
-/// * *It takes CPUs away from other users of the process.* It still can: a
-///   placed member owns its CPU of `S` while the scope runs. That is bounded by
-///   `S` (nothing outside the caller's mask is ever used) and by the rule that a
-///   set too small for the team places nobody (counted by
-///   [`Pool::pin_skips`]); a pool that shares its CPUs with other work on
-///   purpose turns it off with `pin_participants(false)`.
-///
-/// libgomp, libomp, OpenBLAS and faer leave threads unpinned unless asked; this
-/// crate differs on purpose, for the measurements above.
-const PIN_PARTICIPANTS_DEFAULT: bool = true;
 
 /// Default spin budget of a wait, in polls (one PAUSE, or YIELD on aarch64,
 /// per poll); see `docs/design/waiting.md`. 300000 on x86-64, libgomp's default
@@ -127,6 +94,32 @@ pub struct Pool {
     shared: bool,
     pub(crate) width: NonZeroUsize,
     pub(crate) awake: Arc<Awake>,
+    /// The machine set by [`PoolBuilder::topology`]; `None` reads the host's
+    /// on the first [`Pool::topology`] call. Boxed: a `Pool` travels inside
+    /// error values (`IntoTeamError`) and stays small.
+    topology: Option<Box<Topology>>,
+    /// The per-level placement settings (`places`, `proc_bind`,
+    /// `auto_domain`). Boxed for the same reason as `topology`.
+    levels: Box<Levels>,
+}
+
+/// The per-level placement settings of a pool (threadteam-rs#88 §2, §3, §7).
+/// Read back, and read by a root scope's pin (`domain_map::Placer`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Levels {
+    places: Box<[Places]>,
+    proc_bind: Box<[ProcBind]>,
+    auto_domain: DomainLevel,
+}
+
+impl Levels {
+    fn new() -> Self {
+        Levels {
+            places: Box::new([Places::Threads]),
+            proc_bind: Box::new([ProcBind::Auto, ProcBind::Close]),
+            auto_domain: DomainLevel::NumaDomain,
+        }
+    }
 }
 
 impl Pool {
@@ -220,43 +213,80 @@ impl Pool {
         self.awake.dispatch_costs()
     }
 
-    /// Whether the pool places the participants of a root team scope (see
-    /// [`PoolBuilder::pin_participants`]); the leader is pinned to `S[0]`, for the
-    /// scope of a plain token and for the life of a [`Team`](crate::Team) token.
+    /// The machine of this pool: the one given to [`PoolBuilder::topology`],
+    /// else the host's ([`Topology::detect`], read once per process on the
+    /// first call).
     ///
     /// # Examples
     ///
     /// ```
     /// let pool = threadteam::Pool::builder().threads(1).build()?;
-    /// assert!(pool.pin_participants()); // on by default
-    /// let pool = threadteam::Pool::builder().threads(1).pin_participants(false).build()?;
-    /// assert!(!pool.pin_participants());
+    /// assert!(pool.topology().node_count() >= 1);
     /// # Ok::<(), threadteam::Error>(())
     /// ```
-    pub fn pin_participants(&self) -> bool {
-        self.awake.pin
+    pub fn topology(&self) -> &Topology {
+        match &self.topology {
+            Some(topology) => topology,
+            None => detected(),
+        }
     }
 
-    /// The placement strategy of this pool's pinned teams
-    /// ([`PoolBuilder::pin_strategy`]; [`PinStrategy::Spread`] by default).
-    /// Reported whether or not pinning is on.
+    /// The place kind of each nesting level ([`PoolBuilder::places`];
+    /// `[Places::Threads]` by default).
     ///
     /// # Examples
     ///
     /// ```
-    /// let pool = threadteam::Pool::builder().threads(1).build()?;
-    /// assert_eq!(pool.pin_strategy(), threadteam::PinStrategy::Spread);
+    /// use threadteam::{Places, Pool};
+    ///
+    /// let pool = Pool::builder().threads(1).build()?;
+    /// assert_eq!(pool.places(), &[Places::Threads]);
     /// # Ok::<(), threadteam::Error>(())
     /// ```
-    pub fn pin_strategy(&self) -> PinStrategy {
-        self.awake.pin_strategy
+    pub fn places(&self) -> &[Places] {
+        &self.levels.places
     }
 
-    /// Root team scopes of this pool that placed nobody because the calling
-    /// thread's CPU set had fewer CPUs than the team had participants.
+    /// The `proc_bind` policy of each nesting level
+    /// ([`PoolBuilder::proc_bind`]; `[ProcBind::Auto, ProcBind::Close]` by
+    /// default).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use threadteam::{Pool, ProcBind};
+    ///
+    /// let pool = Pool::builder().threads(1).build()?;
+    /// assert_eq!(pool.proc_bind(), &[ProcBind::Auto, ProcBind::Close]);
+    /// # Ok::<(), threadteam::Error>(())
+    /// ```
+    pub fn proc_bind(&self) -> &[ProcBind] {
+        &self.levels.proc_bind
+    }
+
+    /// The level [`ProcBind::Auto`] tests against
+    /// ([`PoolBuilder::auto_domain`]; [`DomainLevel::NumaDomain`] by default).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use threadteam::{DomainLevel, Pool};
+    ///
+    /// let pool = Pool::builder().threads(1).build()?;
+    /// assert_eq!(pool.auto_domain(), DomainLevel::NumaDomain);
+    /// # Ok::<(), threadteam::Error>(())
+    /// ```
+    pub fn auto_domain(&self) -> DomainLevel {
+        self.levels.auto_domain
+    }
+
+    /// Root team scopes of this pool that placed nobody because a participant
+    /// would have shared a CPU: the calling thread's CPU set had fewer CPUs
+    /// than the team had participants, or a place (of a coarse
+    /// [`Places`] kind) had fewer CPUs than the participants assigned to it.
     ///
     /// Such a scope runs with the scheduler's placement, as with
-    /// [`PoolBuilder::pin_participants`] off; members never wrap around the set
+    /// a level-0 `ProcBind::Unpinned`; members never wrap around the set
     /// (participants stacked on one CPU measured slower than one thread). A
     /// non-zero count means the caller asked for a wider team than its mask
     /// allows, which is the case to fix on the caller's side (a wider
@@ -467,9 +497,9 @@ pub struct PoolBuilder {
     /// `Some` once the owner installed costs (`dispatch_costs`); `None` takes
     /// the host default and leaves the pool open to calibration.
     costs: Option<DispatchCosts>,
-    pin_participants: bool,
-    pin_strategy: PinStrategy,
     spin_polls: u32,
+    topology: Option<Topology>,
+    levels: Levels,
 }
 
 impl PoolBuilder {
@@ -483,9 +513,9 @@ impl PoolBuilder {
             acquire_timeout: DEFAULT_ACQUIRE_TIMEOUT,
             qos: None,
             costs: None,
-            pin_participants: PIN_PARTICIPANTS_DEFAULT,
-            pin_strategy: PinStrategy::Spread,
             spin_polls: SPIN_POLLS_DEFAULT,
+            levels: Levels::new(),
+            topology: None,
         }
     }
 
@@ -677,175 +707,6 @@ impl PoolBuilder {
         self
     }
 
-    /// Places the participants of a root team scope on the calling thread's CPU
-    /// set. **On by default** (see the reasons below); `false` turns it off for
-    /// this pool. Linux only, where it does something.
-    ///
-    /// With it on, the leader of a root team scope
-    /// ([`Exec::team`](crate::Exec::team), or the root token of a
-    /// [`Team`](crate::Team)) reads **its own** affinity mask `S` with
-    /// `sched_getaffinity`, then:
-    ///
-    /// * the leader pins itself onto `S[0]`: one `sched_setaffinity` at scope
-    ///   entry and one at scope exit (which also runs on unwind) giving it `S`
-    ///   back for a plain pool token, and for the whole life of a
-    ///   [`Team`](crate::Team) token, whose first entry takes that pin and whose
-    ///   drop gives `S` back. Inside the scope nothing checks and nothing moves
-    ///   the leader before a section — and neither does a section of a token
-    ///   that already holds the pin, which reads the mask, finds `{S[0]}` and
-    ///   skips both writes (threadteam-rs#77);
-    /// * every member pins itself with `sched_setaffinity` onto one CPU of `S`
-    ///   other than `S[0]`, no two on one CPU. Which CPUs is the
-    ///   [`pin_strategy`](Self::pin_strategy): by default round-robin over the
-    ///   NUMA nodes `S` spans ([`PinStrategy::Spread`]); with
-    ///   [`PinStrategy::Pack`], member `k` (participant `k`, counting the
-    ///   leader as 0) onto the `k`-th set CPU of `S`.
-    ///
-    /// **Nothing wraps.** When `S` has fewer CPUs than the team has
-    /// participants, nobody is placed: the scope runs with the scheduler's
-    /// placement, members that an earlier scope of a persistent team pinned
-    /// restore their own masks, and [`Pool::pin_skips`] counts the scope.
-    /// Participants stacked on one CPU measured slower than the scheduler's
-    /// placement and slower than one thread (evo2, LU f64 512 with 8
-    /// participants wrapped onto one CPU: 3.1 ms against 0.89 ms unpinned and
-    /// 1.7 ms on one thread), so a team that cannot be placed is not placed
-    /// badly.
-    ///
-    /// **The leader is pinned for a scope, or for the life of a team token, and
-    /// widened for vendor calls.** A vendor library
-    /// (OpenMP, OpenBLAS, a LAPACK provider) creates its thread team from the
-    /// thread that calls it, and a team created from a one-CPU thread silently
-    /// confines the whole provider team to that CPU — measured at 3-20x slower
-    /// dgemm and LU at 4 threads. So a leader that calls such a library does it
-    /// through [`TeamExec::external`](crate::TeamExec::external), which sets its
-    /// mask to `S` for that call and back to `{S[0]}` when it returns (two
-    /// `sched_setaffinity` calls per call, paid every time, inside the timed
-    /// region; a refused syscall leaves the thread as it was). A member that
-    /// makes such a call uses [`Exec::external`](crate::Exec::external), which
-    /// restores the member's own mask. A scope with no vendor call pays nothing.
-    /// A plain pool token's leader has its whole mask outside a scope, so a
-    /// vendor call there needs no widening; the leader of a live
-    /// [`Team`](crate::Team) token is on `{S[0]}` between its sections as well and
-    /// does need it (or the token dropped first, threadteam-rs#77).
-    ///
-    /// A member saves its previous mask in its own slot and restores it
-    /// *itself* before it stops being reserved: before it returns to Rayon, and
-    /// before its thread serves work that is not its team's — while it is lent
-    /// by [`Exec::external`](crate::Exec::external), and when it runs such work
-    /// itself (a member that leads a `fork` child and calls `external`). No
-    /// thread ever changes another thread's affinity.
-    ///
-    /// # What it is for
-    ///
-    /// It keeps the participants of a team apart. Measured on broccoli (16 threads on
-    /// 16 allowed CPUs, 20 processes, tensor4all/faer#107): with the scheduler
-    /// free to place the threads, 11 of 20 processes ran a `qr_factor` 512 at
-    /// the one-thread time, with 92 % of the samples showing two runnable team
-    /// threads on one CPU; with the participants pinned, 0 of 20 did, and no
-    /// sample was stacked. Giving the team one spare CPU did not help (7 of 20
-    /// slow). On evo2 (two L3 domains, LU f64 at 11 and 14 threads) unpinned
-    /// teams stalled by 3 ms scheduler slices; pinning only the members and
-    /// leaving the leader wherever it was put the leader on a member's CPU in
-    /// 74-94 % of the samples at 8 threads. Placing the leader on `S[0]` only
-    /// when the scope opened, and leaving its mask whole, was not enough: in a
-    /// long scope with serial leader work between sections (LU f64 4096) the
-    /// leader drifted back onto a member's CPU in 90 % of the samples and the
-    /// call ran 38x slower. Pinning it to `S[0]` for the scope is the same as
-    /// pinning every participant, which measured equal to placing it before
-    /// every section; the simpler rule was chosen.
-    ///
-    /// # Assumptions and limits
-    ///
-    /// * **Linux only.** The CPU set is a stack `cpu_set_t` and the placement is
-    ///   `sched_setaffinity(0, ...)`. On every other target the option is
-    ///   accepted and does nothing.
-    /// * **The caller's CPU set is the source of placement**, so the caller's
-    ///   mask should belong to this team alone. Two teams whose leaders see the
-    ///   same mask place their members on the same CPUs; give each team (in
-    ///   practice: each process) its own CPU set (`taskset -c`).
-    /// * **Best effort.** A refused syscall (a mask larger than `cpu_set_t`, a
-    ///   cpuset that changed under us, a CPU offlined) leaves that thread where
-    ///   it was; an empty mask pins nobody; a failed pin or restore never fails
-    ///   the scope.
-    /// * **A pinned member must not create a foreign thread team.** A member
-    ///   that calls OpenMP, OpenBLAS or any library that builds its team from
-    ///   the calling thread *directly inside a share* confines that library's
-    ///   team to one CPU. Call it through
-    ///   [`Exec::external`](crate::Exec::external), which restores the member's
-    ///   mask first, or turn this option off.
-    /// * The members' placement is the team's and outlives a scope; the
-    ///   leader's pin is the scope's. A token of a [`Team`](crate::Team) that
-    ///   never opens a team scope (`exec.for_ranges(...)` directly) does not
-    ///   re-pin the members: they keep the placement of the last whole-team
-    ///   root scope (or of `Pool::into_team`), and its leader is placed on the
-    ///   CPU that placement left free for each section it dispatches, and for
-    ///   nothing else. The placement is changed only by a root scope of a
-    ///   token with the whole team's budget: it lasts until such a scope
-    ///   re-places the members, or cannot place them and unpins them, or the
-    ///   `Team` ends. A root scope of a narrower token runs under the team's
-    ///   current placement and changes nothing about it, and its leader goes
-    ///   to that placement's home like any other when its own mask holds it. One exception: members lent
-    ///   by [`Exec::external`](crate::Exec::external) restore their own masks
-    ///   and are not re-pinned until the next whole-team root scope.
-    ///
-    /// # Why it is on by default
-    ///
-    /// An unpinned team is the configuration that stalls, so a default of off
-    /// gave it to every caller who did not know about this switch. The reasons
-    /// it used to be off: it does not fight the caller's `taskset`, because it
-    /// never leaves the caller's own mask; it does not confine a vendor team,
-    /// because the leader widens itself with
-    /// [`TeamExec::external`](crate::TeamExec::external) and a member reaches
-    /// vendor code
-    /// through [`Exec::external`](crate::Exec::external), which restores the
-    /// member's mask first; it does take CPUs of `S` from other users of the
-    /// process while a scope runs, bounded by `S` and by the no-wrap rule, so a
-    /// pool that shares its CPUs with other work on purpose passes `false`.
-    /// libgomp, libomp, OpenBLAS and faer leave threads unpinned unless asked;
-    /// this crate differs on purpose.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let pool = threadteam::Pool::builder().threads(2).build()?;
-    /// assert!(pool.pin_participants()); // the default
-    /// let pool = threadteam::Pool::builder().threads(2).pin_participants(false).build()?;
-    /// assert!(!pool.pin_participants());
-    /// # Ok::<(), threadteam::Error>(())
-    /// ```
-    #[must_use]
-    pub fn pin_participants(mut self, on: bool) -> Self {
-        self.pin_participants = on;
-        self
-    }
-
-    /// Which CPUs of the caller's set `S` the participants of a root team scope
-    /// take when [`pin_participants`](Self::pin_participants) is on.
-    /// [`PinStrategy::Spread`] by default: participants go round-robin over the
-    /// NUMA nodes `S` spans, so a team narrower than `S` is not concentrated on
-    /// the lowest nodes. [`PinStrategy::Pack`] is the placement of 0.4 to 0.5,
-    /// member `k` on `S[k]`. Under both the leader is on `S[0]`, every
-    /// participant has its own CPU of `S`, and nothing wraps; on a one-node mask
-    /// they place identically. See [`PinStrategy`] for the trade-off —
-    /// fresh destinations are *expected* to favour `Spread` and warm ones
-    /// `Pack`, but the table in `docs/design/placement.md` measures only `Pack`
-    /// against unpinned placement, so the `Spread` side is a prediction, not a
-    /// result.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use threadteam::{PinStrategy, Pool};
-    /// let pool = Pool::builder().threads(2).pin_strategy(PinStrategy::Pack).build()?;
-    /// assert_eq!(pool.pin_strategy(), PinStrategy::Pack);
-    /// # Ok::<(), threadteam::Error>(())
-    /// ```
-    #[must_use]
-    pub fn pin_strategy(mut self, strategy: PinStrategy) -> Self {
-        self.pin_strategy = strategy;
-        self
-    }
-
     /// Spin budget of a team wait, in polls of one PAUSE (YIELD on aarch64):
     /// how long a reserved member waiting for work, a leader in a section's
     /// join, or a participant in a barrier spins before it yields a few times
@@ -869,6 +730,124 @@ impl PoolBuilder {
         self
     }
 
+    /// The machine this pool places on, instead of the host's
+    /// ([`Topology::detect`], read on the first [`Pool::topology`] call).
+    ///
+    /// Returned by [`Pool::topology`]. Places, `Auto` and the domain map are
+    /// classified by it, and a root scope pins by the places it cuts.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use threadteam::{Pool, Topology};
+    ///
+    /// let topology = Topology::detect();
+    /// let pool = Pool::builder().threads(1).topology(topology.clone()).build()?;
+    /// assert_eq!(pool.topology(), &topology);
+    /// # Ok::<(), threadteam::Error>(())
+    /// ```
+    #[must_use]
+    pub fn topology(mut self, topology: Topology) -> Self {
+        self.topology = Some(topology);
+        self
+    }
+
+    /// The place kind of each nesting level: entry `d` gives the places of a
+    /// region at depth `d`, and the last entry serves every deeper level, as
+    /// with `OMP_PLACES`. Default `[Places::Threads]`: one CPU per place.
+    ///
+    /// Read back by [`Pool::places`]. The first entry also cuts the places a
+    /// root scope pins by: the CPU order is the place assignment of
+    /// [`proc_bind`](Self::proc_bind) over the leader's actual mask, an
+    /// explicit [`Places::List`] included (threadteam-rs#88).
+    ///
+    /// # Errors
+    ///
+    /// [`build`](Self::build) returns [`Error::EmptyLevelList`] when `places`
+    /// is empty.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use threadteam::{Places, Pool};
+    ///
+    /// let pool = Pool::builder().threads(1).places(&[Places::Cores]).build()?;
+    /// assert_eq!(pool.places(), &[Places::Cores]);
+    /// # Ok::<(), threadteam::Error>(())
+    /// ```
+    #[must_use]
+    pub fn places(mut self, places: &[Places]) -> Self {
+        self.levels.places = places.into();
+        self
+    }
+
+    /// The `proc_bind` policy of each nesting level: entry `d` places the
+    /// participants of a region at depth `d`, and the last entry serves every
+    /// deeper level, as with `OMP_PROC_BIND`. Default
+    /// `[ProcBind::Auto, ProcBind::Close]`. [`Exec::proc_bind`](crate::Exec::proc_bind)
+    /// overrides the entry for one region.
+    ///
+    /// Read back by [`Pool::proc_bind`]. [`ProcBind::Unpinned`] at level 0 turns
+    /// participant pinning off (the root scope places nobody and members keep
+    /// the mask they have); every other entry places the participants of a root
+    /// team scope inside the calling thread's own mask `S`, never outside it:
+    /// the leader on `S[0]`, one CPU of `S` per participant, nothing wraps (a
+    /// set smaller than the team places nobody and counts in
+    /// [`Pool::pin_skips`]). The CPU order is the place assignment of the
+    /// clause over `S` and the first entry of [`PoolBuilder::places`]: a
+    /// place is filled in ascending CPU order, one participant per CPU, and a
+    /// place with fewer CPUs than its participants places nobody (counted in
+    /// [`Pool::pin_skips`] too).
+    /// [`ProcBind::Primary`] pins like [`ProcBind::Close`] from the leader's
+    /// place (members keep one CPU each; see `docs/design/placement.md`,
+    /// "Divergences"). An [`Exec::proc_bind`](crate::Exec::proc_bind) clause
+    /// replaces this entry for its own root scope.
+    ///
+    /// # Errors
+    ///
+    /// [`build`](Self::build) returns [`Error::EmptyLevelList`] when
+    /// `proc_bind` is empty.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use threadteam::{Error, Pool, ProcBind};
+    ///
+    /// let pool = Pool::builder().threads(1).proc_bind(&[ProcBind::Spread, ProcBind::Close]).build()?;
+    /// assert_eq!(pool.proc_bind(), &[ProcBind::Spread, ProcBind::Close]);
+    /// assert_eq!(Pool::builder().proc_bind(&[]).build().unwrap_err(), Error::EmptyLevelList);
+    /// # Ok::<(), threadteam::Error>(())
+    /// ```
+    #[must_use]
+    pub fn proc_bind(mut self, proc_bind: &[ProcBind]) -> Self {
+        self.levels.proc_bind = proc_bind.into();
+        self
+    }
+
+    /// The level [`ProcBind::Auto`] tests a region's width against. Default
+    /// [`DomainLevel::NumaDomain`]. It changes only what `Auto` tests; the
+    /// definition of a domain used for placement reports and working memory
+    /// (one last-level-cache sharing set inside one NUMA node) does not change
+    /// with it.
+    ///
+    /// Returned by [`Pool::auto_domain`]. `Auto` is resolved against it, both
+    /// in the place map and in the CPU order of a root scope.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use threadteam::{DomainLevel, Pool};
+    ///
+    /// let pool = Pool::builder().threads(1).auto_domain(DomainLevel::LlCache).build()?;
+    /// assert_eq!(pool.auto_domain(), DomainLevel::LlCache);
+    /// # Ok::<(), threadteam::Error>(())
+    /// ```
+    #[must_use]
+    pub fn auto_domain(mut self, level: DomainLevel) -> Self {
+        self.levels.auto_domain = level;
+        self
+    }
+
     /// Starts the workers.
     ///
     /// Without the `parallel` feature no thread is started and the pool has
@@ -876,7 +855,9 @@ impl PoolBuilder {
     ///
     /// # Errors
     ///
-    /// [`Error::ZeroThreads`] when `threads(0)` was requested, and
+    /// [`Error::ZeroThreads`] when `threads(0)` was requested,
+    /// [`Error::EmptyLevelList`] when [`places`](Self::places) or
+    /// [`proc_bind`](Self::proc_bind) was given an empty list, and
     /// [`Error::PoolBuild`] when the workers cannot be started.
     ///
     /// # Examples
@@ -890,18 +871,19 @@ impl PoolBuilder {
         if self.threads == Some(0) {
             return Err(Error::ZeroThreads);
         }
-        if self.pin_participants
-            && (self.pin_strategy == PinStrategy::Spread
-                || self
-                    .costs
-                    .unwrap_or_else(DispatchCosts::host_default)
-                    .team_row()
-                    .has_multi_node())
+        if self.levels.places.is_empty() || self.levels.proc_bind.is_empty() {
+            return Err(Error::EmptyLevelList);
+        }
+        if self.pins_by_default()
+            && self
+                .costs
+                .unwrap_or_else(DispatchCosts::host_default)
+                .team_row()
+                .has_multi_node()
         {
-            // Read the NUMA topology now (once per process), so a root scope
-            // never touches sysfs or allocates for it: a spreading pool places
-            // by it, and a pool whose team row has a multi-node term records
-            // the members' nodes by it.
+            // Read the host's NUMA node map now (once per process), so a root
+            // scope never touches sysfs or allocates for it: a pool whose team
+            // row has a multi-node term records the members' nodes by it.
             let _ = crate::pin::host_topology();
         }
         self.build_checked()
@@ -940,10 +922,12 @@ impl PoolBuilder {
                 self.wait,
                 self.acquire_timeout,
                 self.costs,
-                self.pin_participants,
-                self.pin_strategy,
+                self.pins_by_default(),
+                self.placer(),
                 self.spin_polls,
             )),
+            topology: self.topology.map(Box::new),
+            levels: Box::new(self.levels),
         })
     }
 
@@ -1008,12 +992,39 @@ impl PoolBuilder {
                 self.wait,
                 self.acquire_timeout,
                 self.costs,
-                self.pin_participants,
-                self.pin_strategy,
+                self.pins_by_default(),
+                self.placer(),
                 self.spin_polls,
             )),
+            topology: self.topology.map(Box::new),
+            levels: Box::new(self.levels),
         })
     }
+}
+
+impl PoolBuilder {
+    /// Whether level 0 of `proc_bind` pins the participants of a root scope.
+    fn pins_by_default(&self) -> bool {
+        self.levels.proc_bind.first() != Some(&ProcBind::Unpinned)
+    }
+
+    /// How the pool's regions are placed: its topology, the per-level
+    /// `places` and `proc_bind` entries, and `auto_domain`.
+    fn placer(&self) -> crate::domain_map::Placer {
+        let topology = self.topology.clone().unwrap_or_else(|| detected().clone());
+        crate::domain_map::Placer::new(
+            topology,
+            &self.levels.places,
+            &self.levels.proc_bind,
+            self.levels.auto_domain,
+        )
+    }
+}
+
+/// The host's topology, detected once per process.
+fn detected() -> &'static Topology {
+    static HOST: std::sync::OnceLock<Topology> = std::sync::OnceLock::new();
+    HOST.get_or_init(Topology::detect)
 }
 
 impl fmt::Debug for PoolBuilder {
@@ -1023,8 +1034,7 @@ impl fmt::Debug for PoolBuilder {
             .field("stack_size", &self.stack_size)
             .field("wait", &self.wait)
             .field("acquire_timeout", &self.acquire_timeout)
-            .field("pin_participants", &self.pin_participants)
-            .field("pin_strategy", &self.pin_strategy)
+            .field("proc_bind", &self.levels.proc_bind)
             .finish_non_exhaustive()
     }
 }

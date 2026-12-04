@@ -7,7 +7,6 @@ use crate::policy::{WaitOverride, WaitPolicy};
 use crate::pool::Pool;
 use core::fmt;
 use core::num::NonZeroUsize;
-use core::sync::atomic::AtomicUsize;
 use core::time::Duration;
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread::ThreadId;
@@ -54,7 +53,7 @@ impl Drop for LeaderGuard<'_> {
 ///   wake-up, no allocation. Children of `fork` carry the sub-team of their
 ///   share, so nested forks stay on reserved members.
 /// * The thread that creates the team leads it: with
-///   [`PoolBuilder::pin_participants`](crate::PoolBuilder::pin_participants)
+///   [`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind)
 ///   on (Linux), and when its CPU set `S` has a CPU for every participant,
 ///   the leader of a token is pinned onto `S[0]`, the CPU no member takes, from
 ///   the first outermost section it dispatches without opening a scope (`fork`,
@@ -125,10 +124,11 @@ impl Drop for LeaderGuard<'_> {
 pub struct Team {
     // Field order matters: the members are released before the pool is dropped.
     /// The CPU no member takes (`pin::Home`), or `0` when the members are not
-    /// placed. Written by every root scope over the whole budget, read by the
-    /// sections and reborrowed scopes of the team's tokens. Holding it pins
-    /// nothing.
-    placement: AtomicUsize,
+    /// placed, and the placement they are pinned by (the map the team's tokens
+    /// and scopes report). Written by every root scope over the whole budget,
+    /// read by the sections and reborrowed scopes of the team's tokens.
+    /// Holding it pins nothing.
+    placement: crate::pin::TeamHome,
     reservation: Reservation,
     policy: WaitPolicy,
     gate: Gate,
@@ -236,13 +236,13 @@ impl Pool {
                 Err(reason) => return Err(IntoTeamError { pool: self, reason }),
             };
         // Nothing is pinned here. The acknowledgement scope below places the
-        // members on `S` minus `S[0]` (`pin::order`) and records `S[0]` in
+        // members on `S` minus `S[0]` (`domain_map::Placer`) and records `S[0]` in
         // `placement`, so the first outermost entry of a token afterwards puts
         // the leader on that one CPU and holds it there until the token drops
         // (`pin::home_pin`, `pin::release`), while the calling thread keeps its
         // own mask between tokens.
         let team = Team {
-            placement: AtomicUsize::new(0),
+            placement: crate::pin::TeamHome::new(),
             reservation,
             policy,
             gate: Gate {

@@ -71,7 +71,7 @@ impl PoolBuilder {
     pub fn thread_name(self, f: impl Fn(usize) -> String + 'static) -> Self;
     pub fn stack_size(self, bytes: usize) -> Self;   // default sized for LU recursion
     pub fn on_start(self, f: impl Fn(usize) + Send + Sync + 'static) -> Self; // e.g. pinning
-    pub fn pin_participants(self, on: bool) -> Self;  // Linux; on by default
+    pub fn proc_bind(self, proc_bind: &[ProcBind]) -> Self; // Linux; pins by default
     pub fn build(self) -> Result<Pool>;
 }
 
@@ -607,9 +607,10 @@ sleep at all in joins and barriers) is in the history of this file.
 
 ### Participant placement (on by default)
 
-`PoolBuilder::pin_participants(bool)` (default **on**; `Pool::pin_participants()`
-reads it back, `Pool::pin_skips()` counts the scopes it could not place) makes a
-root team scope place its participants. It exists because of the measurement in
+The first entry of `PoolBuilder::proc_bind` (default `[Auto, Close]`, which
+pins; `ProcBind::Unpinned` turns placement off; `Pool::proc_bind()` reads it
+back, `Pool::pin_skips()` counts the scopes it could not place) makes a root
+team scope place its participants. It exists because of the measurement in
 tensor4all/faer#107: `qr_factor` f64 512 at 16 threads on
 16 allowed CPUs, 20 processes on broccoli (EPYC 7702P, boost 0, governor
 `performance`), 20 repetitions each.
@@ -661,7 +662,7 @@ exception the next subsection describes: it calls `home_pin`, which reads the
 mask, finds `{S[0]}` and declines, so it pays one `sched_getaffinity` and no
 write.
 Members keep one CPU of `S` each, `P[k]` for `k >= 1` (which CPUs is the
-`PinStrategy` below; `P[0]` is always `S[0]`). Arm B above is this rule for a
+place assignment below; `P[0]` is always `S[0]`). Arm B above is this rule for a
 scope.
 
 The crate used to do something cleverer: it placed the leader on `S[0]`
@@ -679,77 +680,92 @@ campaign is running there). The vendor-call half of the reason the nudge existed
 is answered by the widening call below; the drift half by the pin itself, held
 by the scope or, for a `Team`, by the section (see "A `Team`'s leader" below).
 
-#### Which CPUs the members take: `PinStrategy` (threadteam-rs#57)
+#### Which CPUs the members take: the place assignment (threadteam-rs#57, #88)
 
-Until 0.5.1 member `k` took `S[k]`, the `k`-th CPU of the caller's mask in
-ascending order, so a team narrower than `S` always sat on the lowest CPUs of
-`S` and, on a multi-socket host, on its first NUMA nodes. Work that writes a
-freshly allocated destination places its pages by first touch on the nodes of
-the threads that write it, so that write used only part of the machine's memory
-controllers.
+`PinStrategy` (0.6, `Spread` / `Pack`) is gone. The CPU order `P` of a root
+team scope is now the place assignment of v1 specification §3.2, over the
+leader's **actual** mask `S` (the mask the leader has when the scope opens):
 
-**The rule now: participant `k` takes `P[k]`, where `P` deals the CPUs of `S`
-round-robin over the NUMA nodes `S` spans** (`PinStrategy::Spread`, the
-default): the first CPU of each node (nodes in the order of their lowest CPU in
-`S`), then the second CPU of each node that has one, and so on, ascending within
-a node. Two nodes `{0, 1}` and `{2, 3}` give `P = 0, 2, 1, 3`. The old order is
-kept, named and reachable: `PoolBuilder::pin_strategy(PinStrategy::Pack)` gives
-`P[k] = S[k]`.
+1. `Places::resolve` cuts `S` into the places of the first entry of
+   `PoolBuilder::places`, classified by the pool's `Topology`; an explicit
+   `Places::List` is honoured as given (positions in `S`), not replaced by the
+   host topology.
+2. The clause is the region's own `Exec::proc_bind` if set, else the first
+   entry of `PoolBuilder::proc_bind`; `Auto` is resolved by `auto_domain`
+   against the partition (all of `S`'s places) and the width.
+3. `places::assign(policy, partition, parent, T, k)` gives participant `k` its
+   place, `parent` being the place holding `S[0]`. A place is filled **in
+   ascending CPU order, one participant per CPU** (#88 §4): the `j`-th
+   participant assigned to a place takes its `j`-th CPU. So `P[0] = S[0]`
+   always. A place with fewer CPUs than the participants assigned to it places
+   nobody and counts in `Pool::pin_skips`, as a too-small `S` does; nothing
+   stacks and nothing wraps. Example: `Places::NumaDomains` on two nodes of 48
+   CPUs with `T = 96` gives every CPU one participant, participants `0..48` on
+   the leader's node (`pin::tests::coarse_places_give_one_cpu_per_participant`).
 
-Invariants, under both strategies:
+`Unpinned` (pool level 0, or the region's clause) pins nobody; a region clause
+that pins pins even on a pool whose first entry is `Unpinned`. The default
+`[Auto, Close]` over `Places::Threads` keeps a team that fits one NUMA node on
+that node and spreads a wider one, in place of the old always-spread default.
 
-* `P` is a permutation of `S`: a team never takes a CPU outside the caller's
-  mask, no two participants share a CPU, and nothing wraps (a set too small for
-  the team still places nobody, as before).
-* `P[0] = S[0]` (its node is first, and it is that node's first CPU), so the
-  leader's home, the `Team`'s recorded `pin::Home`, `home_pin` and the nested
-  placement of threadteam-rs#54/#55 are unchanged.
-* Under `Spread`, a team of `n` participants on a mask that spans `m` nodes
-  covers `min(n, m)` of them: it is never concentrated on fewer nodes than `S`
-  spans unless it is smaller than the node count allows.
+**Divergences from OpenMP.**
 
-How it is computed: `pin::order(mask, topology, strategy, out)` is a pure
-function of the mask (ascending CPU list), a node topology and the strategy,
-tested without the hardware on synthetic two- and four-node topologies (every
-mask of an 8-CPU machine, every team size) in `src/pin.rs`. At run time the
-leader computes the order once per placing root scope into a stack array
-(`pin::Placement`, no allocation, one sort of at most 1024 entries) and member
-`k` reads its entry in the pin section. The host topology is read once per
-process from `/sys/devices/system/node/node*/cpulist` when the first pool that
-spreads is built; when sysfs lists no nodes (or off Linux) every CPU is in one
-group and `Spread` places exactly as `Pack`. CPUs a partial topology does not
-name are one group of their own. SMT siblings are not treated specially: within
-a node the order is ascending CPU number, which on the usual Linux numbering
-fills physical cores before their siblings.
+* `Primary` pins like `Close` starting at the leader's place: members keep one
+  CPU each and re-binding per region is a non-goal, so `primary` (all `T`
+  participants on one place) cannot be expressed. The place map reports what is
+  pinned, i.e. the `Close` placement, not the parent's place for every
+  participant. Pinned by
+  `pin::tests::primary_gives_the_cpu_order_and_the_map_of_close`.
 
-**The trade-off, and why `Spread` is the default.** The decision rests on the
-allocation pattern of the stack, not on a microbenchmark: tensor4all allocates a
-fresh destination for essentially every contraction, so first touch is the
-common case, while a warm destination is the one a caller has to arrange. The
-reporter of #57 priced both directions (their measurement, not repeated here:
-Xeon Platinum 9242, 2 × 48 cores, 4 NUMA nodes, a 96-thread pool, a strided
-permutation into a destination with 48 participants, ABBA ×6, median µs):
+Invariants kept: a team never takes a CPU outside `S`; `P[0] = S[0]` (the
+leader's home, the `Team`'s recorded `pin::Home`, `home_pin` and the nested
+placement of threadteam-rs#54/#55 are unchanged); a set smaller than the team
+places nobody and counts in `Pool::pin_skips`.
 
-| placement | fresh f64 destination | warm destination |
-| --- | --- | --- |
-| 0.4.0 default, members on `S[k]` (packed onto nodes 0-1) | 190 | **39** |
-| 0.4.0, `pin_participants(false)` | **121** | 52 |
+How it is computed: `domain_map::Placer` resolves the above as one pure
+function of `S`, the pool's `Topology`, the level's places, the clause and the
+width, into a `Resolved`: the CPU of every participant (what the pin section
+pins; member `k` reads its entry) and the region's domain map (what
+`Exec::places` and `TeamExec::places` report). The pin and the map are the same
+value, so they cannot disagree. Resolutions are cached in the pool, keyed by
+those inputs (a bounded list, oldest out first), and the children of a placed
+region in the parent's `Resolved`; a lookup is a read lock, a key comparison
+and an `Arc` clone. A root scope of any width or clause, a fresh token's first
+map read, a `fork` of a placed token and a `split` of a placed scope therefore
+allocate nothing once their inputs have been seen (rule 5:
+`tests/alloc_free.rs`, `tests/team_alloc_free.rs`,
+`tests/domain_map_alloc_free.rs`); only the first resolution of given inputs
+allocates.
 
-In the reporter's numbers the packed team was 1.57× slower than unpinned on the
-fresh destination and 1.33× faster on the warm one, which they attribute to the
-compact team sharing caches. Paying 1.57× on the common case to win 1.33× on the
-uncommon one is the wrong default for a library, so the default spreads; a
-caller that has measured warm destinations sets `Pack`. **What `Spread` may give
-up is that warm case**: whoever re-packs the default should see the 39 against
-52 µs first.
+**The domain map (threadteam-rs#88, v1 specification §3.3).** Every token and
+scope reports `places()`, `place(p)`, `domains()` (in order of first
+appearance in participant order) and `domain_index(p)`:
 
-**Not verified here.** The table compares packed against *unpinned*, not
-against `Spread`, and it is the reporter's measurement. No host in this fleet
-has more than one NUMA node (broccoli and primerose report one), so this change
-makes no performance claim: whether `Spread` recovers the fresh-destination time
-is unmeasured, and the node-coverage property is checked by the unit tests
-only. The re-measurement on a multi-node host is left to the reporter of #57 as
-the acceptance step.
+* a root scope reports what it pinned; a scope that pinned nobody (pinning
+  off, a mask or place with fewer CPUs than participants, off Linux) reports
+  one `DomainKey::UNKNOWN` domain, as does a serial token and a one-participant
+  region;
+* a plain token reports what a root scope it opens on the calling thread pins
+  (the same lookup, over the calling thread's mask, read once per token);
+* a `Team` token, and a scope that runs on a team's existing placement,
+  reports where the team's last whole-team scope pinned the members (its
+  first `budget` participants);
+* the children of `fork`, `fork_sized` and `split` report the place their
+  parent's assignment gives them at the next level (they select members, they
+  re-bind none).
+
+`dispatch_cost` is **not yet** priced from this map (#88 §6, deferred): a team
+token is priced at its team's last placement, a plain token at one node.
+
+**History and the trade-off of #57.** Until 0.5.1 member `k` took `S[k]`; 0.6
+dealt `S` round-robin over the NUMA nodes (`Spread`) because first touch of a
+freshly allocated destination places pages on the writers' nodes. The
+reporter of #57 priced packed against unpinned (their measurement, not
+repeated here: Xeon Platinum 9242, 2 × 48 cores, 4 NUMA nodes, 48
+participants: fresh f64 destination 190 µs packed against 121 µs unpinned, warm
+39 against 52 µs). **Not verified here:** no host in this fleet has more than
+one NUMA node, so this change makes no performance claim; the placement rules
+are checked on synthetic topologies only.
 
 #### Widening the leader for a vendor call: `TeamExec::external`
 
@@ -810,7 +826,7 @@ and one holds with a bound:
 * *It takes CPUs away from other users of the process.* It can: a placed member
   owns its CPU of `S` while the scope runs. It never takes a CPU outside `S`,
   and a set too small for the team places nobody (below). A pool that shares
-  its CPUs with other work on purpose passes `pin_participants(false)`.
+  its CPUs with other work on purpose passes `proc_bind(&[ProcBind::Unpinned])`.
 
 An unpinned team is not a configuration the tensor4all stack ships, so a default
 of off only gave the stalling configuration to every caller who did not know

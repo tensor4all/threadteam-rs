@@ -12,7 +12,7 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use threadteam::{Exec, PinStrategy, Pool};
+use threadteam::{Exec, Pool, ProcBind};
 
 /// A hang is a failure: abort the whole process if the test body stalls.
 fn watchdog() -> impl Drop {
@@ -77,15 +77,18 @@ impl Drop for Restrict {
 
 /// A pool for the placement tests. They check the leader's pin, the members'
 /// pins and their restores against the exact CPUs `S[k]`, so they use
-/// `PinStrategy::Pack`, whose order does not depend on the host's NUMA nodes.
-/// The default, `Spread`, places identically on a one-node mask; its order is a
-/// pure function tested in `src/pin.rs`, and
-/// `the_default_spread_strategy_places_inside_the_callers_set` covers it here.
+/// `ProcBind::Close`, whose order does not depend on the host's NUMA nodes.
+/// The default, `[Auto, Close]`, places identically on a one-node mask; its
+/// order is a pure function tested in `src/pin.rs` and `src/domain_map.rs`, and
+/// `the_default_placement_places_inside_the_callers_set` covers it here.
 fn builder(width: usize, pin: bool) -> threadteam::PoolBuilder {
     Pool::builder()
         .threads(width)
-        .pin_participants(pin)
-        .pin_strategy(PinStrategy::Pack)
+        .proc_bind(&[if pin {
+            ProcBind::Close
+        } else {
+            ProcBind::Unpinned
+        }])
         .idle_spin(Duration::from_millis(1))
         .acquire_timeout(Duration::from_secs(10))
 }
@@ -286,7 +289,7 @@ fn a_persistent_team_pins_every_root_scope_and_restores_the_leader_after_each() 
 #[test]
 fn pinning_is_on_by_default() {
     let pool = Pool::builder().threads(1).build().unwrap();
-    assert!(pool.pin_participants(), "on by default");
+    assert_ne!(pool.proc_bind()[0], ProcBind::Unpinned, "on by default");
     assert_eq!(pool.pin_skips(), 0);
 }
 
@@ -1187,7 +1190,11 @@ fn pinning_off_leaves_every_mask_alone() {
     let set = own_cpus();
     let width = set.len().min(3);
     let (pool, origin) = origin_pool(width, false);
-    assert!(!pool.pin_participants(), "turned off for this pool");
+    assert_eq!(
+        pool.proc_bind()[0],
+        ProcBind::Unpinned,
+        "turned off for this pool"
+    );
     let before = own_cpus();
     let seen = Seen::default();
     let mut exec = Exec::new(&pool, width).unwrap();
@@ -1797,13 +1804,13 @@ fn a_mask_that_left_the_placement_is_not_narrowed() {
         .expect("a team token opens its scope");
 }
 
-/// The default strategy (`Spread`) on whatever host runs the tests: every
+/// The default placement (`[Auto, Close]`) on whatever host runs the tests: every
 /// participant on its own CPU of the caller's set, the leader on `S[0]`, no
 /// member on `S[0]`, and the members' masks back when the pool is released. On
-/// a host whose mask spans one NUMA node this is also `S[k]`; the round-robin
-/// order on several nodes is checked without the hardware in `src/pin.rs`.
+/// a host whose mask spans one NUMA node this is also `S[k]`; the order on
+/// several nodes is checked without the hardware in `src/pin.rs`.
 #[test]
-fn the_default_spread_strategy_places_inside_the_callers_set() {
+fn the_default_placement_places_inside_the_callers_set() {
     let _w = watchdog();
     let set = own_cpus();
     if set.len() < 2 {
@@ -1817,8 +1824,11 @@ fn the_default_spread_strategy_places_inside_the_callers_set() {
         .acquire_timeout(Duration::from_secs(10))
         .build()
         .unwrap();
-    assert_eq!(pool.pin_strategy(), PinStrategy::Spread, "the default");
-    assert!(pool.pin_participants());
+    assert_eq!(
+        pool.proc_bind(),
+        &[ProcBind::Auto, ProcBind::Close],
+        "the default"
+    );
     let seen = Seen::default();
     let mut exec = Exec::new(&pool, width).unwrap();
     exec.team(|mut team| team.reborrow().run_with(|p| seen.record(p.index())))
@@ -1840,12 +1850,12 @@ fn the_default_spread_strategy_places_inside_the_callers_set() {
 }
 
 /// The leader and member invariants of the placement under the default
-/// strategy (`Spread`), which the tests above check under `Pack`: the leader
+/// (`[Auto, Close]`), which the tests above check under an explicit `Close`: the leader
 /// keeps `S` between sections and after `into_team`, `TeamExec::external`
 /// widens it to `S` for the call and puts `{S[0]}` back, and every member
 /// restores the mask it saved before it returns its thread to Rayon.
 #[test]
-fn the_default_spread_strategy_keeps_the_leader_and_member_invariants() {
+fn the_default_placement_keeps_the_leader_and_member_invariants() {
     let _w = watchdog();
     let set = own_cpus();
     if set.len() < 3 {
@@ -1862,7 +1872,7 @@ fn the_default_spread_strategy_keeps_the_leader_and_member_invariants() {
         .on_start(move |worker| store.record(worker, own_cpus()))
         .build()
         .unwrap();
-    assert_eq!(pool.pin_strategy(), PinStrategy::Spread);
+    assert_eq!(pool.proc_bind(), &[ProcBind::Auto, ProcBind::Close]);
     let before = own_cpus();
     let home = vec![set[0]];
     let team = pool.into_team(width).expect("an idle pool");

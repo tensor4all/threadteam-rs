@@ -1,0 +1,574 @@
+//! The machine a pool places on, as CPU sets (threadteam-rs#88 §1).
+//!
+//! [`Topology`] is the only type of this crate shaped by OS CPU ids: it is the
+//! boundary with sysfs. It lists, as sets of OS CPU ids, the sockets, the NUMA
+//! domains (each with its node id and socket), the last-level-cache domains
+//! (each with its node) and the cores of the machine. Nothing placement or team
+//! APIs take is an OS CPU id; they work on positions in the calling thread's
+//! affinity mask and on these sets.
+//!
+//! A level the host does not report collapses into the next coarser one, as
+//! OpenMP implementations do: no NUMA nodes gives one domain per socket, no
+//! last-level cache gives one cache domain per NUMA domain, no package id gives
+//! one socket for the machine. Cores the host does not report are single CPUs
+//! (each hardware thread its own core). Off Linux the whole machine is one
+//! socket, one NUMA domain and one cache domain, as placement treats it today.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+/// A set of OS CPU ids, ascending, without duplicates.
+type CpuSet = Box<[usize]>;
+
+/// The largest OS CPU id this module reads, plus one. Larger ids in a sysfs
+/// list are ignored, as `pin` does.
+const MAX_CPUS: usize = 1024;
+
+/// A NUMA domain of a [`Topology`]: the CPUs of one node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NumaDomain {
+    node: usize,
+    socket: usize,
+    cpus: CpuSet,
+}
+
+impl NumaDomain {
+    /// The OS node id (`N` of `/sys/devices/system/node/nodeN`). When the host
+    /// reports no nodes, the domain is a socket and this is the index of its
+    /// socket.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn node(&self) -> usize {
+        self.node
+    }
+
+    /// The index of the socket that holds the lowest CPU of this domain, in
+    /// the order of the sockets' lowest CPUs.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn socket(&self) -> usize {
+        self.socket
+    }
+
+    /// The OS CPU ids of this domain, ascending.
+    pub(crate) fn cpus(&self) -> &[usize] {
+        &self.cpus
+    }
+}
+
+/// A last-level-cache domain of a [`Topology`]: the CPUs that share one
+/// last-level unified cache **and** one NUMA node (L3 ∩ node), so a cache
+/// domain never spans nodes, also under sub-NUMA clustering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CacheDomain {
+    node: usize,
+    cpus: CpuSet,
+}
+
+impl CacheDomain {
+    /// The node id ([`NumaDomain::node`]) of the NUMA domain this cache domain
+    /// lies in.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn node(&self) -> usize {
+        self.node
+    }
+
+    /// The OS CPU ids of this domain, ascending.
+    pub(crate) fn cpus(&self) -> &[usize] {
+        &self.cpus
+    }
+}
+
+/// The detected machine as CPU sets: sockets, NUMA domains, last-level-cache
+/// domains and cores.
+///
+/// Every level partitions the same set of CPUs, each
+/// cache domain lies in one NUMA domain and each core in one cache domain. Sets
+/// are listed in the order of their lowest CPU.
+///
+/// The CPU numbering is OS CPU ids, here only: this type is the sysfs boundary.
+///
+/// # Examples
+///
+/// ```
+/// let topology = threadteam::Topology::detect();
+/// assert!(topology.node_count() >= 1);
+/// assert!(topology.domain_count() >= topology.node_count());
+/// assert!(topology.socket_count() >= 1);
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Topology {
+    cpus: CpuSet,
+    sockets: Box<[CpuSet]>,
+    numa: Box<[NumaDomain]>,
+    caches: Box<[CacheDomain]>,
+    cores: Box<[CpuSet]>,
+}
+
+/// Why [`Topology::from_sysfs`] could not read a topology.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TopologyError {
+    message: String,
+}
+
+impl TopologyError {
+    fn new(message: impl Into<String>) -> Self {
+        TopologyError {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for TopologyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "cannot read the CPU topology: {}", self.message)
+    }
+}
+
+impl std::error::Error for TopologyError {}
+
+impl Topology {
+    /// The topology of the host.
+    ///
+    /// On Linux it reads `/sys/devices/system` ([`from_sysfs`](Self::from_sysfs));
+    /// when that fails, and off Linux, the machine is one socket, one NUMA
+    /// domain and one cache domain over CPUs `0..n`, `n` the available
+    /// parallelism, each CPU its own core.
+    ///
+    /// Reads files and allocates: call it once, at setup.
+    pub fn detect() -> Topology {
+        #[cfg(target_os = "linux")]
+        if let Ok(topology) = Topology::from_sysfs(Path::new("/sys/devices/system")) {
+            return topology;
+        }
+        let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+        Topology::single((0..n).collect())
+    }
+
+    /// Reads a topology from a sysfs tree rooted at `root` (on Linux,
+    /// `/sys/devices/system`):
+    ///
+    /// * `node/node*/cpulist`: the NUMA domains;
+    /// * `cpu/cpu*/topology/physical_package_id`: the sockets;
+    /// * `cpu/cpu*/topology/core_cpus_list`, else `thread_siblings_list`: the
+    ///   cores;
+    /// * `cpu/cpu*/cache/index*/{level,type,shared_cpu_list}`: the last-level
+    ///   cache, the `Unified` cache of the highest `level`.
+    ///
+    /// The CPUs are those with a `cpu/cpu*/topology` directory, else those the
+    /// nodes list. A level whose files are missing collapses into the next
+    /// coarser one: no NUMA nodes gives one domain per socket, no last-level
+    /// cache one cache domain per NUMA domain, no package id one socket.
+    ///
+    /// # Errors
+    ///
+    /// When no CPU is found, or when the files of a level that is present do
+    /// not partition the CPUs (a CPU in two nodes, a node naming a CPU that
+    /// does not exist).
+    pub fn from_sysfs(root: impl AsRef<Path>) -> Result<Topology, TopologyError> {
+        let root = root.as_ref();
+        let cpu_dirs = numbered(&root.join("cpu"), "cpu");
+        let mut cpus: Vec<usize> = Vec::new();
+        let mut packages: Vec<(usize, usize)> = Vec::new();
+        let mut cores: Vec<Vec<usize>> = Vec::new();
+        let mut caches: Vec<Vec<usize>> = Vec::new();
+        let mut all_packages = true;
+        let mut all_cores = true;
+        let mut all_caches = true;
+        for (cpu, dir) in &cpu_dirs {
+            let topo = dir.join("topology");
+            if !topo.is_dir() {
+                continue;
+            }
+            cpus.push(*cpu);
+            match read_trimmed(&topo.join("physical_package_id")).and_then(|s| s.parse().ok()) {
+                Some(package) => packages.push((package, *cpu)),
+                None => all_packages = false,
+            }
+            match read_trimmed(&topo.join("core_cpus_list"))
+                .or_else(|| read_trimmed(&topo.join("thread_siblings_list")))
+            {
+                Some(list) => cores.push(parse_cpulist(&list)),
+                None => all_cores = false,
+            }
+            match last_level_cache(dir) {
+                Some(set) => caches.push(set),
+                None => all_caches = false,
+            }
+        }
+
+        let nodes: Vec<(usize, Vec<usize>)> = numbered(&root.join("node"), "node")
+            .into_iter()
+            .filter_map(|(id, dir)| {
+                let list = read_trimmed(&dir.join("cpulist"))?;
+                Some((id, parse_cpulist(&list)))
+            })
+            .filter(|(_, cpus)| !cpus.is_empty())
+            .collect();
+
+        if cpus.is_empty() {
+            cpus = nodes.iter().flat_map(|(_, c)| c.iter().copied()).collect();
+            all_packages = false;
+            all_cores = false;
+            all_caches = false;
+        }
+        if cpus.is_empty() {
+            return Err(TopologyError::new(format!(
+                "no CPU under {}",
+                root.display()
+            )));
+        }
+
+        let sockets = all_packages.then(|| {
+            let mut ids: Vec<usize> = packages.iter().map(|&(p, _)| p).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids.iter()
+                .map(|&id| {
+                    packages
+                        .iter()
+                        .filter(|&&(p, _)| p == id)
+                        .map(|&(_, c)| c)
+                        .collect()
+                })
+                .collect()
+        });
+        Topology::assemble(
+            cpus,
+            sockets,
+            (!nodes.is_empty()).then_some(nodes),
+            all_caches.then_some(caches),
+            all_cores.then_some(cores),
+        )
+    }
+
+    /// A topology from its sets directly, for tests that inject a machine:
+    /// `sockets` and `cores` as CPU sets, `nodes` as `(node id, CPUs)`, and
+    /// `caches` as the CPUs that share a last-level cache (cut by the nodes
+    /// here). `None` is a level the host does not report.
+    ///
+    /// Crate-private: the public programmatic constructor is threadteam-rs#76's.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn from_sets(
+        sockets: Option<Vec<Vec<usize>>>,
+        nodes: Option<Vec<(usize, Vec<usize>)>>,
+        caches: Option<Vec<Vec<usize>>>,
+        cores: Option<Vec<Vec<usize>>>,
+    ) -> Result<Topology, TopologyError> {
+        let cpus: Vec<usize> = [&sockets, &caches, &cores]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .flatten()
+            .copied()
+            .chain(nodes.iter().flatten().flat_map(|(_, c)| c.iter().copied()))
+            .collect();
+        Topology::assemble(cpus, sockets, nodes, caches, cores)
+    }
+
+    /// One socket, one NUMA domain (node 0) and one cache domain over `cpus`,
+    /// each CPU its own core.
+    fn single(cpus: Vec<usize>) -> Topology {
+        let cpus = canonical(cpus);
+        Topology {
+            sockets: Box::new([cpus.clone()]),
+            numa: Box::new([NumaDomain {
+                node: 0,
+                socket: 0,
+                cpus: cpus.clone(),
+            }]),
+            caches: Box::new([CacheDomain {
+                node: 0,
+                cpus: cpus.clone(),
+            }]),
+            cores: cpus.iter().map(|&c| Box::from([c])).collect(),
+            cpus,
+        }
+    }
+
+    /// Builds the levels over `cpus`, collapsing each missing one into the next
+    /// coarser one, cutting cache domains by nodes and cores by cache domains.
+    fn assemble(
+        cpus: Vec<usize>,
+        sockets: Option<Vec<Vec<usize>>>,
+        nodes: Option<Vec<(usize, Vec<usize>)>>,
+        caches: Option<Vec<Vec<usize>>>,
+        cores: Option<Vec<Vec<usize>>>,
+    ) -> Result<Topology, TopologyError> {
+        let cpus = canonical(cpus);
+        if cpus.is_empty() {
+            return Err(TopologyError::new("no CPU"));
+        }
+        let sockets = match sockets {
+            Some(sets) => partition("socket", &cpus, sets)?,
+            None => vec![cpus.clone()],
+        };
+        let numa: Vec<NumaDomain> = match nodes {
+            Some(nodes) => {
+                let ids: Vec<usize> = nodes.iter().map(|&(id, _)| id).collect();
+                let mut sets: Vec<(usize, CpuSet)> = ids
+                    .into_iter()
+                    .zip(partition_keep_order(
+                        "node",
+                        &cpus,
+                        nodes.into_iter().map(|(_, c)| c).collect(),
+                    )?)
+                    .collect();
+                sets.sort_by_key(|(_, set)| set[0]);
+                sets.into_iter()
+                    .map(|(node, cpus)| NumaDomain {
+                        node,
+                        socket: index_of(&sockets, cpus[0]),
+                        cpus,
+                    })
+                    .collect()
+            }
+            None => sockets
+                .iter()
+                .enumerate()
+                .map(|(i, set)| NumaDomain {
+                    node: i,
+                    socket: i,
+                    cpus: set.clone(),
+                })
+                .collect(),
+        };
+        let numa_sets: Vec<CpuSet> = numa.iter().map(|d| d.cpus.clone()).collect();
+        let cache_sets = match caches {
+            Some(sets) => refine(&partition("last-level cache", &cpus, sets)?, &numa_sets),
+            None => numa_sets.clone(),
+        };
+        let caches: Vec<CacheDomain> = cache_sets
+            .iter()
+            .map(|set| CacheDomain {
+                node: numa[index_of(&numa_sets, set[0])].node,
+                cpus: set.clone(),
+            })
+            .collect();
+        let cores = match cores {
+            Some(sets) => refine(&partition("core", &cpus, sets)?, &cache_sets),
+            None => cpus.iter().map(|&c| Box::from([c])).collect(),
+        };
+        Ok(Topology {
+            cpus,
+            sockets: sockets.into(),
+            numa: numa.into(),
+            caches: caches.into(),
+            cores: cores.into(),
+        })
+    }
+
+    /// The number of NUMA nodes (one per socket when the host reports no
+    /// nodes).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// assert!(threadteam::Topology::detect().node_count() >= 1);
+    /// ```
+    pub fn node_count(&self) -> usize {
+        self.numa.len()
+    }
+
+    /// The number of domains: last-level-cache sharing sets intersected with
+    /// one NUMA node (the [`DomainKey`](crate::DomainKey)s a region's map can
+    /// name).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let t = threadteam::Topology::detect();
+    /// assert!(t.domain_count() >= t.node_count());
+    /// ```
+    pub fn domain_count(&self) -> usize {
+        self.caches.len()
+    }
+
+    /// The number of sockets.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// assert!(threadteam::Topology::detect().socket_count() >= 1);
+    /// ```
+    pub fn socket_count(&self) -> usize {
+        self.sockets.len()
+    }
+
+    /// Every CPU of the machine, as OS CPU ids, ascending.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn cpus(&self) -> &[usize] {
+        &self.cpus
+    }
+
+    /// The sockets, each as its OS CPU ids, in the order of their lowest CPU.
+    pub(crate) fn sockets(&self) -> &[Box<[usize]>] {
+        &self.sockets
+    }
+
+    /// The NUMA domains, in the order of their lowest CPU.
+    pub(crate) fn numa_domains(&self) -> &[NumaDomain] {
+        &self.numa
+    }
+
+    /// The last-level-cache domains (L3 ∩ node), in the order of their lowest
+    /// CPU.
+    pub(crate) fn cache_domains(&self) -> &[CacheDomain] {
+        &self.caches
+    }
+
+    /// The cores, each as the OS CPU ids of its hardware threads, in the order
+    /// of their lowest CPU.
+    pub(crate) fn cores(&self) -> &[Box<[usize]>] {
+        &self.cores
+    }
+}
+
+/// `cpus` sorted, deduplicated and cut at [`MAX_CPUS`].
+fn canonical(mut cpus: Vec<usize>) -> CpuSet {
+    cpus.retain(|&c| c < MAX_CPUS);
+    cpus.sort_unstable();
+    cpus.dedup();
+    cpus.into()
+}
+
+/// The index of the set of `sets` that holds `cpu` (`sets` partition the CPUs).
+fn index_of(sets: &[CpuSet], cpu: usize) -> usize {
+    sets.iter()
+        .position(|s| s.binary_search(&cpu).is_ok())
+        .unwrap_or(0)
+}
+
+/// `sets` deduplicated and checked to partition `cpus`, in the order of their
+/// lowest CPU. Sets repeated verbatim (sysfs lists a shared set once per CPU)
+/// count once.
+fn partition(
+    what: &str,
+    cpus: &[usize],
+    sets: Vec<Vec<usize>>,
+) -> Result<Vec<CpuSet>, TopologyError> {
+    let mut sets: Vec<CpuSet> = sets
+        .into_iter()
+        .map(canonical)
+        .filter(|s| !s.is_empty())
+        .collect();
+    sets.sort();
+    sets.dedup();
+    let mut sets = partition_keep_order(what, cpus, sets.into_iter().map(Vec::from).collect())?;
+    sets.sort_by_key(|s| s[0]);
+    Ok(sets)
+}
+
+/// `sets` canonicalized and checked to partition `cpus`, in the given order.
+fn partition_keep_order(
+    what: &str,
+    cpus: &[usize],
+    sets: Vec<Vec<usize>>,
+) -> Result<Vec<CpuSet>, TopologyError> {
+    let sets: Vec<CpuSet> = sets.into_iter().map(canonical).collect();
+    let mut seen = vec![false; cpus.last().map_or(0, |&c| c + 1)];
+    for set in &sets {
+        if set.is_empty() {
+            return Err(TopologyError::new(format!("an empty {what} set")));
+        }
+        for &cpu in set.iter() {
+            if cpus.binary_search(&cpu).is_err() {
+                return Err(TopologyError::new(format!(
+                    "{what} names CPU {cpu}, which does not exist"
+                )));
+            }
+            if std::mem::replace(&mut seen[cpu], true) {
+                return Err(TopologyError::new(format!(
+                    "CPU {cpu} is in two {what} sets"
+                )));
+            }
+        }
+    }
+    if let Some(&cpu) = cpus.iter().find(|&&c| !seen[c]) {
+        return Err(TopologyError::new(format!("CPU {cpu} is in no {what} set")));
+    }
+    Ok(sets)
+}
+
+/// The nonempty intersections of `fine` with `coarse`, in the order of their
+/// lowest CPU: each result lies in one set of `coarse`.
+fn refine(fine: &[CpuSet], coarse: &[CpuSet]) -> Vec<CpuSet> {
+    let mut out: Vec<CpuSet> = Vec::new();
+    for f in fine {
+        for c in coarse {
+            let cut: CpuSet = f
+                .iter()
+                .copied()
+                .filter(|cpu| c.binary_search(cpu).is_ok())
+                .collect();
+            if !cut.is_empty() {
+                out.push(cut);
+            }
+        }
+    }
+    out.sort_by_key(|s| s[0]);
+    out
+}
+
+/// The CPUs that share the last-level unified cache of the CPU at `dir`
+/// (`cpu/cpuN`): the `Unified` `cache/index*` of the highest `level`.
+fn last_level_cache(dir: &Path) -> Option<Vec<usize>> {
+    numbered(&dir.join("cache"), "index")
+        .into_iter()
+        .filter_map(|(_, index)| {
+            if read_trimmed(&index.join("type"))? != "Unified" {
+                return None;
+            }
+            let level: u32 = read_trimmed(&index.join("level"))?.parse().ok()?;
+            let shared = parse_cpulist(&read_trimmed(&index.join("shared_cpu_list"))?);
+            Some((level, shared))
+        })
+        .max_by_key(|&(level, _)| level)
+        .map(|(_, shared)| shared)
+}
+
+/// The entries `<prefix><n>` of `dir`, by ascending `n`.
+fn numbered(dir: &Path, prefix: &str) -> Vec<(usize, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(usize, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry
+                .file_name()
+                .to_str()?
+                .strip_prefix(prefix)?
+                .parse::<usize>()
+                .ok()?;
+            Some((id, entry.path()))
+        })
+        .filter(|&(id, _)| id < MAX_CPUS)
+        .collect();
+    out.sort_by_key(|&(id, _)| id);
+    out
+}
+
+fn read_trimmed(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+}
+
+/// Parses a sysfs CPU list (`"0-3,8,10-11"`). Malformed pieces are skipped;
+/// ids at or past [`MAX_CPUS`] are dropped.
+fn parse_cpulist(list: &str) -> Vec<usize> {
+    let mut cpus = Vec::new();
+    for piece in list.trim().split(',').filter(|p| !p.is_empty()) {
+        let mut ends = piece.splitn(2, '-').map(|n| n.trim().parse::<usize>());
+        match (ends.next(), ends.next()) {
+            (Some(Ok(lo)), None) if lo < MAX_CPUS => cpus.push(lo),
+            (Some(Ok(lo)), Some(Ok(hi))) if lo <= hi && lo < MAX_CPUS => {
+                cpus.extend(lo..=hi.min(MAX_CPUS - 1));
+            }
+            _ => {}
+        }
+    }
+    cpus
+}
+
+#[cfg(test)]
+mod tests;

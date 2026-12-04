@@ -5,7 +5,9 @@ use crate::cost::{
     pays_at, section_cost, width_for_by, width_for_split_by, DispatchCosts, SplitCost,
     TransferRate, WidthCosts,
 };
+use crate::domain_map::{serial_map, DomainKey, ParticipantPlace, Resolved};
 use crate::error::Error;
+use crate::exec::Origin;
 use crate::policy::{WaitOverride, WaitPolicy};
 use crate::split;
 use crate::track::Track;
@@ -13,6 +15,7 @@ use core::fmt;
 use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::sync::{Arc, OnceLock};
 
 /// A peer of a team section panicked: barriers return this so that the other
 /// participants can leave the section instead of waiting forever.
@@ -92,7 +95,7 @@ impl Participant<'_> {
 ///   with more participants than CPUs in the caller's affinity mask the spin is
 ///   throttled to 100 polls, so waiters free their CPUs quickly.
 /// * If the pool pins members
-///   ([`PoolBuilder::pin_participants`](crate::PoolBuilder::pin_participants)),
+///   ([`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind)),
 ///   member `k` of a root scope (participant `k >= 1`) runs on the `k`-th CPU of
 ///   the calling thread's set, and restores its own mask afterwards. The leader
 ///   is pinned to the first CPU of that set: for the scope of a plain token, and
@@ -208,6 +211,13 @@ pub struct TeamExec<'team> {
     /// for a split child. Fixed for the authority's life, during which no
     /// whole-team scope of the same team can run.
     pub(crate) lead_node: u16,
+    /// The resolved placement of this scope ([`TeamExec::places`]): set when
+    /// the scope opens (what its root scope pinned, or the token's), looked
+    /// up on the first read for a child of `split` or `fork`.
+    pub(crate) map: OnceLock<Arc<Resolved>>,
+    /// The parent placement of a child of `split` or `fork`, and the
+    /// participants it took; `None` for a scope.
+    pub(crate) origin: Option<Origin>,
 }
 
 /// How the members of a split are divided.
@@ -378,6 +388,8 @@ impl<'team> TeamExec<'team> {
             track: self.track.alias(),
             over: self.over,
             lead_node: self.lead_node,
+            map: self.map.clone(),
+            origin: self.origin.clone(),
         }
     }
 
@@ -388,7 +400,7 @@ impl<'team> TeamExec<'team> {
     /// This is the leader's half of the rule whose member half is
     /// [`Exec::external`](crate::Exec::external). A placed root scope pins the
     /// leader to `S[0]` for its whole life (see
-    /// [`PoolBuilder::pin_participants`](crate::PoolBuilder::pin_participants)),
+    /// [`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind)),
     /// and a vendor library (OpenMP, OpenBLAS, a LAPACK provider) creates its
     /// team from the calling thread, so a one-CPU caller would confine the whole
     /// library team to that CPU. Here the leader's mask is set to `S` before
@@ -519,7 +531,7 @@ impl<'team> TeamExec<'team> {
     /// wraps. The leader, participant 0, is not pinned here: `pin_scope` has
     /// already pinned it to `placement.get(0)` (`S[0]`), the CPU no member takes,
     /// for the scope of a plain token or, for a [`Team`](crate::Team) token, for
-    /// the token's life (see [`PoolBuilder::pin_participants`]).
+    /// the token's life (see [`PoolBuilder::proc_bind`]).
     ///
     /// One section of the existing machinery, so all participants are on their
     /// own threads; it also serves as the rendezvous that precedes any user
@@ -642,6 +654,89 @@ impl<'team> TeamExec<'team> {
         self.split_plan(&Plan::Even { size, children }, f);
     }
 
+    /// The place of every participant of this scope, in participant order;
+    /// `len() == size()` (v1 specification §3.3).
+    ///
+    /// The scope reports where its participants are pinned. A root scope that
+    /// pinned its members reports that placement (the same function
+    /// [`Exec::places`](crate::Exec::places) reads, over the leader's mask);
+    /// a scope that pinned nobody (pinning off, a mask or a place with fewer
+    /// CPUs than participants, no mask off Linux) reports one
+    /// [`DomainKey::UNKNOWN`] domain. A scope that runs on a
+    /// [`Team`](crate::Team)'s existing placement (a narrower or reborrowed
+    /// scope) reports the team's, as its token does. The children of
+    /// [`split`](Self::split) and [`fork`](Self::fork) report the place the
+    /// parent's placement gives them, as the children of
+    /// [`Exec::fork`](crate::Exec::fork) do.
+    ///
+    /// The map is resolved when the scope opens (a child: on its first read)
+    /// and cached in the pool: reading it allocates nothing on a warm path.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use threadteam::{Exec, Pool};
+    ///
+    /// let pool = Pool::builder().threads(2).acquire_timeout(std::time::Duration::from_secs(10)).build()?;
+    /// Exec::new(&pool, 2)?.team(|team| {
+    ///     assert_eq!(team.places().len(), team.size().get());
+    ///     assert!(!team.domains().is_empty());
+    ///     assert!(team.domain_index(0).unwrap() < team.domains().len());
+    /// }).expect("idle pool");
+    /// # Ok::<(), threadteam::Error>(())
+    /// ```
+    pub fn places(&self) -> &[ParticipantPlace] {
+        self.resolved().places()
+    }
+
+    /// The place of participant `p`; `None` when `p >= size()`. See
+    /// [`places`](Self::places).
+    pub fn place(&self, p: usize) -> Option<ParticipantPlace> {
+        self.places().get(p).copied()
+    }
+
+    /// The scope's distinct domains, in order of first appearance in
+    /// participant order; never empty. See [`places`](Self::places).
+    pub fn domains(&self) -> &[DomainKey] {
+        self.resolved().domains()
+    }
+
+    /// The index of participant `p`'s domain in [`domains`](Self::domains);
+    /// `None` when `p >= size()`.
+    pub fn domain_index(&self, p: usize) -> Option<usize> {
+        self.resolved().domain_index(p)
+    }
+
+    /// This scope's resolved placement.
+    fn resolved(&self) -> &Arc<Resolved> {
+        self.map.get_or_init(|| match (self.awake, &self.origin) {
+            (Some(awake), Some(o)) => awake.placer.child(&o.parent, o.start, o.share),
+            (Some(awake), None) => awake.placer.unknown(self.size().get()),
+            (None, _) => serial_map(),
+        })
+    }
+
+    /// This scope, reporting the outermost placement over the explicit mask
+    /// `cpus` (OS ids) instead of what its root scope pinned, for tests that
+    /// place a synthetic machine.
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) fn placed_on(self, cpus: &[usize], bind: crate::ProcBind) -> TeamExec<'team> {
+        let awake = self.awake.expect("a pooled scope");
+        let size = self.size().get();
+        TeamExec {
+            map: OnceLock::from(awake.placer.root_on(cpus, bind, size)),
+            origin: None,
+            ..self
+        }
+    }
+
+    /// The nesting level, partition and parent place this scope's region
+    /// inherited; `None` at the outermost level or without a placed parent.
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) fn inherited(&self) -> Option<(usize, crate::places::Partition, usize)> {
+        self.resolved().inherited()
+    }
+
     fn split_plan<F>(self, plan: &Plan<'_>, f: F)
     where
         F: for<'c> Fn(usize, TeamExec<'c>) + Sync,
@@ -650,6 +745,8 @@ impl<'team> TeamExec<'team> {
         let _released = track.release();
         let (awake, ids, policy, over) = (self.awake, self.ids, self.policy, self.over);
         let lead_node = self.lead_node;
+        // The parent's placement, looked up here, on the scope's leader.
+        let parent = self.awake.map(|_| Arc::clone(self.resolved()));
         split_raw(awake, ids, plan, over, |c, child_ids| {
             let _live = track.task();
             // Child `c > 0` is led by slot `ids[start - 1]` (`split_raw`); its
@@ -671,6 +768,15 @@ impl<'team> TeamExec<'team> {
                 track: track.child(),
                 over,
                 lead_node,
+                map: OnceLock::new(),
+                origin: parent.as_ref().map(|parent| {
+                    let (start, share) = plan.child(c);
+                    Origin {
+                        parent: Arc::clone(parent),
+                        start,
+                        share,
+                    }
+                }),
             };
             f(c, child);
         });

@@ -185,13 +185,17 @@ pub(crate) struct Awake {
     /// two-level section. Apart from the slots so that a flat section touches
     /// exactly the slot lines it touched before two-level sections existed.
     groups: Box<[crate::park::Group]>,
-    /// Participant pinning (`PoolBuilder::pin_participants`, on by default).
+    /// Whether a root scope pins its participants by default: the first
+    /// `PoolBuilder::proc_bind` entry is not `ProcBind::Unpinned` (on by
+    /// default). A region clause other than `Unpinned` pins regardless.
     pub(crate) pin: bool,
-    /// Which CPUs of the caller's set the participants take
-    /// (`PoolBuilder::pin_strategy`, `Spread` by default).
-    pub(crate) pin_strategy: crate::pin::PinStrategy,
-    /// Root scopes of a pinning pool that placed nobody because the caller's
-    /// set had fewer CPUs than the team had participants (`Pool::pin_skips`).
+    /// How a region's placement is resolved, and the cache of resolved
+    /// placements: what a root scope pins and what the domain map reports
+    /// (`domain_map::Placer`).
+    pub(crate) placer: crate::domain_map::Placer,
+    /// Root scopes that placed nobody because a participant would have shared
+    /// a CPU: the caller's set, or a place, had fewer CPUs than participants
+    /// (`Pool::pin_skips`).
     pub(crate) pin_skips: AtomicU64,
     /// The NUMA node each slot's member was pinned onto by the last root scope
     /// that placed it, `pin::NO_NODE` when unknown. Written only when the team
@@ -218,7 +222,7 @@ impl Awake {
         acquire_timeout: Duration,
         costs: Option<DispatchCosts>,
         pin: bool,
-        pin_strategy: crate::pin::PinStrategy,
+        placer: crate::domain_map::Placer,
         spin_polls: u32,
     ) -> Self {
         let explicit_costs = costs.is_some();
@@ -245,7 +249,7 @@ impl Awake {
             costs,
             calibrated_team: OnceLock::new(),
             pin,
-            pin_strategy,
+            placer,
             pin_skips: AtomicU64::new(0),
             nodes: (0..width)
                 .map(|_| AtomicU16::new(crate::pin::NO_NODE))
@@ -361,7 +365,7 @@ impl Awake {
     /// Records the node of each member's CPU in a placement: member `k >= 1`, on
     /// slot `ids[k - 1]`, is on `placement.get(k)`. `None` forgets them: the
     /// members are not on CPUs this crate chose.
-    pub(crate) fn record_nodes(&self, ids: &[usize], placement: Option<&crate::pin::Placement>) {
+    pub(crate) fn record_nodes(&self, ids: &[usize], placement: Option<crate::pin::Placement<'_>>) {
         for (k, &id) in ids.iter().enumerate() {
             let node = placement
                 .and_then(|p| p.get(k + 1))

@@ -68,6 +68,40 @@ fn fork_sized_slots(pool: &Pool) {
     assert_eq!(cursors, [1, 2, 3]);
 }
 
+/// `fork` and `fork_sized` of a placed token whose children read their maps
+/// and fork again: the children's placements are looked up in the parent's,
+/// not built per call (threadteam-rs#88).
+fn fork_reading_maps(pool: &Pool) {
+    let sink = AtomicUsize::new(0);
+    let exec = Exec::new(pool, 3).unwrap();
+    sink.fetch_add(exec.places().len(), Ordering::Relaxed);
+    exec.fork(3, |_, child| {
+        sink.fetch_add(
+            child.places().len() + child.domains().len(),
+            Ordering::Relaxed,
+        );
+        child.fork(2, |_, grandchild| {
+            sink.fetch_add(grandchild.domain_index(0).unwrap_or(0), Ordering::Relaxed);
+        });
+    });
+    assert!(sink.into_inner() >= 3);
+}
+
+/// `fork_reading_maps`'s counterpart for `fork_sized`, with a clause on
+/// the parent and another on each child (looked up again).
+fn fork_sized_reading_maps(pool: &Pool) {
+    let sink = AtomicUsize::new(0);
+    Exec::new(pool, 3)
+        .unwrap()
+        .proc_bind(threadteam::ProcBind::Spread)
+        .fork_sized(&[2, 1], |_, child| {
+            let child = child.proc_bind(threadteam::ProcBind::Close);
+            sink.fetch_add(child.places().len(), Ordering::Relaxed);
+        })
+        .unwrap();
+    assert_eq!(sink.into_inner(), 3);
+}
+
 fn external(pool: &Pool) {
     let w = Exec::new(pool, 3).unwrap().external(|w| w.get());
     assert_eq!(w, 3);
@@ -76,8 +110,13 @@ fn external(pool: &Pool) {
 /// Every parallel entry of a plain token but `broadcast` (whose Rayon call
 /// collects its jobs into a `Vec`) and `team` (measured by the team-scope
 /// window of the test below), each called once with a budget of three.
-const ENTRIES: [(&str, fn(&Pool)); 5] = [
+/// A named entry.
+type Entry = (&'static str, fn(&Pool));
+
+const ENTRIES: [Entry; 7] = [
     ("fork", fork),
+    ("fork_reading_maps", fork_reading_maps),
+    ("fork_sized_reading_maps", fork_sized_reading_maps),
     ("fork_sized", fork_sized),
     ("for_ranges", for_ranges),
     ("fork_sized_slots", fork_sized_slots),
@@ -167,7 +206,11 @@ fn entries_allocate_nothing_but_the_job_a_foreign_worker_submits() {
     let team_scope_window = |pin: bool| {
         let pool = Pool::builder()
             .threads(3)
-            .pin_participants(pin)
+            .proc_bind(&[if pin {
+                threadteam::ProcBind::Auto
+            } else {
+                threadteam::ProcBind::Unpinned
+            }])
             .idle_spin(std::time::Duration::from_millis(1))
             .acquire_timeout(std::time::Duration::from_secs(5))
             .build()
@@ -182,4 +225,50 @@ fn entries_allocate_nothing_but_the_job_a_foreign_worker_submits() {
     let on = team_scope_window(true);
     assert!(off <= 1, "a team scope allocates at most the id Vec: {off}");
     assert_eq!(on, off, "participant pinning added an allocation");
+
+    // Root scopes of alternating widths and clauses, each reading its map:
+    // every placement is resolved once and then found in the pool's cache, so
+    // the window with pinning on allocates what the one with pinning off does
+    // (the acquisitions' id `Vec`s). A single-entry memo missed on every
+    // scope here (threadteam-rs#104 review).
+    let alternating_window = |pin: bool| {
+        let pool = Pool::builder()
+            .threads(3)
+            .proc_bind(&[if pin {
+                threadteam::ProcBind::Auto
+            } else {
+                threadteam::ProcBind::Unpinned
+            }])
+            .idle_spin(std::time::Duration::from_millis(1))
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let scopes = |pool: &Pool| {
+            for (width, clause) in [
+                (3, None),
+                (2, None),
+                (3, Some(threadteam::ProcBind::Spread)),
+                (2, Some(threadteam::ProcBind::Close)),
+            ] {
+                let exec = Exec::new(pool, width).unwrap();
+                let mut exec = match clause {
+                    Some(bind) if pin => exec.proc_bind(bind),
+                    _ => exec,
+                };
+                let _live = exec.team(|mut team| {
+                    assert_eq!(team.places().len(), width);
+                    assert!(!team.domains().is_empty());
+                    team.reborrow().run(|_, _| {});
+                });
+            }
+        };
+        measure(10, || scopes(&pool))
+    };
+    let off = alternating_window(false);
+    let on = alternating_window(true);
+    assert!(
+        off <= 4,
+        "four team scopes allocate at most their id Vecs: {off}"
+    );
+    assert_eq!(on, off, "alternating root scopes added an allocation");
 }

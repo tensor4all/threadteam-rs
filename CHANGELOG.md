@@ -23,7 +23,51 @@ All notable changes to `threadteam` are recorded here. The format follows
   touching the table. Only the team row is replaced; the default rows are unchanged, and every team-priced read takes
   the effective row once per decision.
 
+- **NUMA places and `proc_bind` (#88).** The API approved on #88:
+  - `Topology` (`detect`, `from_sysfs(impl AsRef<Path>)`, `node_count`, `domain_count`, `socket_count`),
+    `TopologyError`, `PoolBuilder::topology`, `Pool::topology`;
+  - `Places` (`Threads`, `Cores`, `LlCaches`, `NumaDomains`, `Sockets`, `List`), `PoolBuilder::places`,
+    `Pool::places`;
+  - `ProcBind` (`Primary`, `Close`, `Spread`, `Auto`, `Unpinned`), `PoolBuilder::proc_bind`, `Pool::proc_bind`,
+    `Exec::proc_bind` (the clause of one region);
+  - `DomainLevel`, `PoolBuilder::auto_domain`, `Pool::auto_domain`;
+  - `Error::EmptyLevelList` for an empty `places` or `proc_bind` list;
+  - the per-participant map of a region: `Exec::{places, place, domains, domain_index}`,
+    `TeamExec::{places, place, domains, domain_index}`, `ParticipantPlace`, `NodeKey`, `DomainKey`
+    (`UNKNOWN`, `is_unknown`). The map says where the participants are pinned: it is resolved by the same function,
+    over the leader's mask, that a root scope pins by, and cached in the pool, so a warm read of a fresh token
+    allocates nothing. `domains()` is in order of first appearance in participant order; a region placed nowhere
+    (pinning off, a mask or place with too few CPUs, a one-participant region, a serial token, off Linux) reports
+    one `DomainKey::UNKNOWN` domain.
+  - The children of `fork`, `fork_sized` and `TeamExec::split` inherit the place partition their parent's
+    assignment left them, and are placed by the pool's entry for the next level (they re-bind no thread).
+
 ### Changed
+
+- **Breaking: `PinStrategy`, `PoolBuilder::pin_strategy` and `Pool::pin_strategy` are removed** (#88). The CPU
+  order of a root team scope is now the place assignment over the leader's mask: participant `k` takes a CPU of
+  the place `proc_bind` assigns it among the places of the pool's first `places` entry, classified by the pool's
+  `Topology`. The default `[Auto, Close]` keeps a team that fits one NUMA node on it and spreads a wider one; the
+  old `Spread` order (round-robin over nodes) is not reproduced by default, and `Pack` is
+  `proc_bind(&[ProcBind::Close])` over `Places::Threads`. An explicit `Places::List` is honoured, and `Primary`
+  pins (and the map reports it) like `Close` from the leader's place (documented divergence). Not verified on a
+  multi-node host.
+- **Breaking: `PoolBuilder::pin_participants(bool)` and `Pool::pin_participants()` are removed** (#88).
+  `pin_participants(false)` is `proc_bind(&[ProcBind::Unpinned])` (a first entry of `Unpinned` turns placement off);
+  `Pool::proc_bind()` reads the setting back. `Pool::pin_skips()` stays.
+- **A region clause now pins on a pool set to `Unpinned`** (#88). `pin_participants(false)` was absolute; now an
+  `Exec::proc_bind` clause other than `Unpinned` places its own root scope's members even when the pool's first
+  `proc_bind` entry is `Unpinned` (and `Exec::proc_bind(ProcBind::Unpinned)` unpins one scope of a pinning pool).
+- **A coarse place is filled one participant per CPU** (#88 §4). With places coarser than one CPU
+  (`Cores`, `LlCaches`, `NumaDomains`, `Sockets`, a multi-CPU `List` entry) the `j`-th participant assigned to a
+  place takes the place's `j`-th CPU in ascending order: members never stack on one CPU. A place with fewer CPUs
+  than the participants assigned to it places nobody and counts in `Pool::pin_skips()`, as a mask smaller than the
+  team already did (no wrapping). Example: `Places::NumaDomains` on two nodes of 48 CPUs with 96 participants
+  puts one participant on every CPU.
+- **Deferred: `dispatch_cost` priced by the selected participants** (#88 §6). The approved API prices width `k` at
+  the node span of the first `k` participants a region's placement selects. Not in this release: a team token is
+  still priced at its team's last placement at every width and a plain token at one node; the signatures will not
+  change when it lands.
 
 - **Behavior change for callers that are workers of another Rayon pool.** Such a caller of a plain token's `fork`,
   `fork_sized`, `fork_sized_slots` or `for_ranges`, or of any token's `external`, that enters the pool (more than one

@@ -91,8 +91,14 @@ fn team_dispatch_does_not_allocate_after_warm_up() {
                 p.barrier().unwrap();
                 sink.fetch_add(p.index(), Ordering::Relaxed);
             });
+            // The scope's map, and its children's (threadteam-rs#88).
+            sink.fetch_add(
+                team.places().len() + team.domains().len(),
+                Ordering::Relaxed,
+            );
             team.reborrow()
                 .split(&[2, 2], |c, child| {
+                    sink.fetch_add(child.domain_index(1).unwrap_or(0), Ordering::Relaxed);
                     child.run(|i, _| {
                         sink.fetch_add(i + c, Ordering::Relaxed);
                     });
@@ -124,8 +130,10 @@ fn team_dispatch_does_not_allocate_after_warm_up() {
     let grain = std::num::NonZeroUsize::MIN;
     let phases = |exec: &mut Exec<'_>| {
         exec.reborrow().fork(7, |i, child| {
-            sink.fetch_add(i, Ordering::Relaxed);
-            child.fork(2, |_, _| {});
+            sink.fetch_add(i + child.places().len(), Ordering::Relaxed);
+            child.fork(2, |_, c| {
+                sink.fetch_add(c.domains().len(), Ordering::Relaxed);
+            });
         });
         exec.reborrow().for_ranges(100, grain, |r| {
             sink.fetch_add(r.len(), Ordering::Relaxed);
@@ -194,7 +202,7 @@ fn team_dispatch_does_not_allocate_after_warm_up() {
     // slot, and both use `cpu_set_t` values, never a `Vec`.
     let pool = Pool::builder()
         .threads(4)
-        .pin_participants(true)
+        .proc_bind(&[threadteam::ProcBind::Auto])
         .idle_spin(Duration::from_millis(1))
         .acquire_timeout(Duration::from_secs(5))
         .build()
@@ -212,11 +220,24 @@ fn team_dispatch_does_not_allocate_after_warm_up() {
         .expect("the team token opens its scope");
         // pinned members dispatch as usual
         exec.reborrow().fork(2, |_, mut child| {
+            assert!(!child.domains().is_empty());
             child
                 .team(|team| team.run(|_, _| {}))
                 .expect("carried sub-team");
         });
         drop(exec); // drop
+                    // A narrower token of the same team, minted and read on every call:
+                    // it reports the first participants of the team's placement, found
+                    // in the team's resolved placement, and opens a narrower scope.
+        let mut narrow = team.exec(2);
+        assert_eq!(narrow.places().len(), 2);
+        narrow
+            .team(|t| {
+                assert_eq!(t.places().len(), 2);
+                t.run(|_, _| {});
+            })
+            .expect("the narrower token opens its scope");
+        drop(narrow);
     };
     for _ in 0..50 {
         token_phases(&team); // warm-up

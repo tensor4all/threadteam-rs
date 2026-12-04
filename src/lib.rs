@@ -49,12 +49,14 @@
 
 mod awake;
 mod cost;
+mod domain_map;
 mod error;
 mod exec;
 #[cfg(feature = "ledger")]
 pub mod ledger;
 mod park;
 mod pin;
+mod places;
 mod policy;
 mod pool;
 mod reserve;
@@ -64,6 +66,7 @@ mod sync;
 mod team;
 #[cfg(feature = "test-hooks")]
 pub mod test_hooks;
+mod topology;
 #[cfg(feature = "trace")]
 pub mod trace;
 mod track;
@@ -72,6 +75,7 @@ pub use cost::{
     pays_at, width_for_by, width_for_split_by, width_profile_by, DispatchCosts, DispatchKind,
     HostClass, SplitCost, TransferRate, WidthCosts, PAYS,
 };
+pub use domain_map::{DomainKey, NodeKey, ParticipantPlace};
 pub use error::{CalibrationError, Error, Refused};
 pub use exec::Exec;
 #[cfg(loom)]
@@ -80,13 +84,14 @@ pub use park::Parker;
 #[cfg(loom)]
 #[doc(hidden)]
 pub use park::{Barrier, Completion, Group, Latch, Waiter};
-pub use pin::PinStrategy;
+pub use places::{DomainLevel, Places, ProcBind};
 pub use policy::{raise_current_thread_qos, Qos, WaitOverride, WaitPolicy};
 #[doc(hidden)]
 pub use pool::WaitCounters;
 pub use pool::{spawned_workers, Pool, PoolBuilder};
 pub use reserve::{IntoTeamError, Team};
 pub use team::{Cancelled, Participant, TeamExec};
+pub use topology::{Topology, TopologyError};
 
 #[cfg(test)]
 mod tests;

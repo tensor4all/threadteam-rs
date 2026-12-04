@@ -3,7 +3,7 @@
 //! every section of the root.
 
 use crate::awake::{Geometry, Section};
-use crate::{Exec, PinStrategy, Pool};
+use crate::{Exec, Places, Pool, ProcBind};
 use core::num::NonZeroUsize;
 use std::time::Duration;
 
@@ -409,17 +409,15 @@ fn participant_masks(pool: &Pool) -> Vec<Vec<usize>> {
     rows.into_iter().map(|(_, mask)| mask).collect()
 }
 
-/// `exec::pin_scope` hands the pool's own strategy to `pin::Placement::of`. On
-/// one NUMA node `Spread` and `Pack` place identically, so the node map is a
-/// synthetic two-node machine over this host's own CPUs: `Spread` then takes the
-/// second participant across to the first CPU of the second node, `Pack` keeps
-/// it on the second CPU of the first.
-///
-/// A `pin_scope` that passes a hard-coded strategy (or the wrong field) moves
-/// one of the two members onto the other's CPU and fails here. That the builder's
-/// default is `Spread` is asserted in `tests/pinning.rs`.
+/// `exec::pin_scope` takes the CPU order from the place assignment over the
+/// leader's mask and the pool's first `places` entry (`pin::PinPlan`). The
+/// pool's topology is a synthetic two-node machine over this host's own CPUs, and
+/// `Places::NumaDomains` gives one place per node: `Spread` then takes the second
+/// participant across to the first CPU of the second node, `Close` over one-CPU
+/// places keeps it on the second CPU of the first. A pin that ignores the
+/// places or the clause moves a member and fails here.
 #[test]
-fn a_root_scope_places_under_the_pools_pin_strategy() {
+fn a_root_scope_places_under_the_pools_proc_bind() {
     let set = own_cpus();
     if set.len() < 4 {
         eprintln!(
@@ -434,15 +432,31 @@ fn a_root_scope_places_under_the_pools_pin_strategy() {
     crate::pin::set_test_topology(Some(topology));
     let _host = HostTopology;
 
-    let member_cpu = |strategy: PinStrategy| {
+    let topology_value = |set: &[usize]| {
+        crate::Topology::from_sets(
+            None,
+            Some(vec![(0, set[..2].to_vec()), (1, set[2..].to_vec())]),
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let member_cpu = |strategy: ProcBind| {
+        let places = if strategy == ProcBind::Spread {
+            Places::NumaDomains
+        } else {
+            Places::Threads
+        };
         let pool = Pool::builder()
             .threads(2)
-            .pin_strategy(strategy)
+            .topology(topology_value(&set))
+            .places(&[places])
+            .proc_bind(&[strategy])
             .idle_spin(Duration::ZERO)
             .acquire_timeout(Duration::from_secs(10))
             .build()
             .unwrap();
-        assert_eq!(pool.pin_strategy(), strategy);
+        assert_eq!(pool.proc_bind(), &[strategy]);
         let masks = participant_masks(&pool);
         // Participant 0, the leader, is on `S[0]` under either strategy, so the
         // member's CPU is the one the strategy decides.
@@ -452,12 +466,12 @@ fn a_root_scope_places_under_the_pools_pin_strategy() {
     };
 
     assert_eq!(
-        member_cpu(PinStrategy::Spread),
+        member_cpu(ProcBind::Spread),
         vec![set[2]],
         "Spread puts the second participant on node 2's first CPU"
     );
     assert_eq!(
-        member_cpu(PinStrategy::Pack),
+        member_cpu(ProcBind::Close),
         vec![set[1]],
         "Pack puts it on node 1's second CPU"
     );
@@ -502,11 +516,20 @@ fn a_placed_team_is_priced_at_the_nodes_its_placement_spans() {
     let without = DispatchCosts::host_default().with(DispatchKind::Team, WidthCosts::flat(one));
 
     // (in a whole-team scope, a token after it, the two `fork(2)` children)
-    let priced = |costs: DispatchCosts, strategy: PinStrategy, pin: bool, n: usize| {
+    let priced = |costs: DispatchCosts, strategy: ProcBind, pin: bool, n: usize| {
         let pool = Pool::builder()
             .threads(n)
-            .pin_participants(pin)
-            .pin_strategy(strategy)
+            .proc_bind(&[if pin {
+                ProcBind::Close
+            } else {
+                ProcBind::Unpinned
+            }])
+            .places(&[if strategy == ProcBind::Spread {
+                // Explicit places: the order S0, S2, S1, S3.
+                Places::List(vec![vec![0], vec![2], vec![1], vec![3]])
+            } else {
+                Places::Threads
+            }])
             .dispatch_costs(costs)
             .idle_spin(Duration::ZERO)
             .acquire_timeout(Duration::from_secs(10))
@@ -540,25 +563,25 @@ fn a_placed_team_is_priced_at_the_nodes_its_placement_spans() {
 
     // Spread over four: P = S0, S2, S1, S3 spans both nodes, and so does each
     // `fork(2)` child (leader P[0] with member P[1]; leader P[2] with P[3]).
-    let (inside, after, children) = priced(with_term, PinStrategy::Spread, true, 4);
+    let (inside, after, children) = priced(with_term, ProcBind::Spread, true, 4);
     assert_eq!((inside, after), (spanning(4), spanning(4)));
     assert_eq!(children, [spanning(2), spanning(2)]);
     // Pack over four: P = S0..S3 spans both nodes, but each child is inside one:
     // child 1 is led by the member on S2, not by the team's leader on S0.
-    let (inside, after, children) = priced(with_term, PinStrategy::Pack, true, 4);
+    let (inside, after, children) = priced(with_term, ProcBind::Close, true, 4);
     assert_eq!((inside, after), (spanning(4), spanning(4)));
     assert_eq!(children, [one, one]);
     // Two participants: Spread crosses to S2, Pack stays on S0 and S1.
-    let (inside, after, _) = priced(with_term, PinStrategy::Spread, true, 2);
+    let (inside, after, _) = priced(with_term, ProcBind::Spread, true, 2);
     assert_eq!((inside, after), (spanning(2), spanning(2)));
-    let (inside, after, _) = priced(with_term, PinStrategy::Pack, true, 2);
+    let (inside, after, _) = priced(with_term, ProcBind::Close, true, 2);
     assert_eq!((inside, after), (one, one));
     // Not placed by this crate: one node, whatever the scheduler does.
-    let (inside, after, children) = priced(with_term, PinStrategy::Spread, false, 4);
+    let (inside, after, children) = priced(with_term, ProcBind::Spread, false, 4);
     assert_eq!((inside, after), (one, one));
     assert_eq!(children, [one, one]);
     // No term installed: the row, whatever the placement.
-    let (inside, after, children) = priced(without, PinStrategy::Spread, true, 4);
+    let (inside, after, children) = priced(without, ProcBind::Spread, true, 4);
     assert_eq!((inside, after), (one, one));
     assert_eq!(children, [one, one]);
 }
@@ -667,7 +690,7 @@ fn a_pool_with_pinning_off_never_refreshes_the_count() {
     let budget = 50_000;
     let pool = Pool::builder()
         .threads(4)
-        .pin_participants(false)
+        .proc_bind(&[ProcBind::Unpinned])
         .spin_polls(budget)
         .acquire_timeout(Duration::from_secs(10))
         .build()
@@ -835,4 +858,51 @@ fn a_root_scope_of_another_pool_places_nobody_on_a_held_leader() {
     assert_eq!(own_cpus(), vec![set[0]], "and the token's pin is untouched");
     drop(exec);
     assert_eq!(own_cpus(), set, "the token gives the caller its set back");
+}
+
+/// The region's own `proc_bind` clause pins the members, not only the place
+/// map: over one-CPU places a pool whose first entry is `Close` puts the second
+/// participant on `S[1]`; a region with the clause `Spread` puts it on the first
+/// place of the second half of `S`, and the clause `Unpinned` leaves it unpinned.
+#[test]
+fn a_region_clause_decides_the_pin() {
+    let set = own_cpus();
+    if set.len() < 4 {
+        eprintln!(
+            "skipped: needs 4 allowed CPUs, this process has {}",
+            set.len()
+        );
+        return;
+    }
+    let pool = Pool::builder()
+        .threads(2)
+        .proc_bind(&[ProcBind::Close])
+        .idle_spin(Duration::ZERO)
+        .acquire_timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let member = |clause: Option<ProcBind>| {
+        let seen = std::sync::Mutex::new(Vec::new());
+        let mut exec = Exec::new(&pool, 2).expect("a two-wide token");
+        if let Some(clause) = clause {
+            exec = exec.proc_bind(clause);
+        }
+        exec.team(|mut team| {
+            team.reborrow().run_with(|p| {
+                seen.lock().unwrap().push((p.index(), own_cpus()));
+            });
+        })
+        .expect("an idle pool");
+        let mut rows = seen.into_inner().unwrap();
+        rows.sort_by_key(|&(index, _)| index);
+        rows.remove(1).1
+    };
+    assert_eq!(member(None), vec![set[1]], "the pool's entry");
+    assert_eq!(member(Some(ProcBind::Close)), vec![set[1]]);
+    assert_eq!(
+        member(Some(ProcBind::Spread)),
+        vec![set[set.len() / 2]],
+        "the region's own clause pins"
+    );
+    assert_eq!(member(Some(ProcBind::Unpinned)), set, "unpinned keeps S");
 }

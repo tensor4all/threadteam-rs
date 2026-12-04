@@ -6,6 +6,7 @@ use crate::cost::{
     TransferRate, WidthCosts,
 };
 use crate::error::Error;
+use crate::exec::{child_placement, next_level_list, TeamPlace};
 use crate::policy::{WaitOverride, WaitPolicy};
 use crate::split;
 use crate::track::Track;
@@ -208,6 +209,10 @@ pub struct TeamExec<'team> {
     /// for a split child. Fixed for the authority's life, during which no
     /// whole-team scope of the same team can run.
     pub(crate) lead_node: u16,
+    /// The place map of the region this scope was opened on; `None` when it
+    /// had none. `split` and `fork` cut each child's map and inheritance from
+    /// it, as [`Exec::fork`](crate::Exec::fork) does.
+    pub(crate) place: Option<TeamPlace<'team>>,
 }
 
 /// How the members of a split are divided.
@@ -378,6 +383,7 @@ impl<'team> TeamExec<'team> {
             track: self.track.alias(),
             over: self.over,
             lead_node: self.lead_node,
+            place: self.place.clone(),
         }
     }
 
@@ -642,6 +648,20 @@ impl<'team> TeamExec<'team> {
         self.split_plan(&Plan::Even { size, children }, f);
     }
 
+    /// The place map of this scope's region, if it has one.
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) fn domain_map(&self) -> Option<&crate::DomainMap> {
+        self.place.as_ref().map(|p| &*p.map)
+    }
+
+    /// The nesting level, partition and parent place this scope's region
+    /// inherited; `None` at the outermost level or without a map.
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) fn inherited(&self) -> Option<(usize, crate::places::Partition, usize)> {
+        let i = self.place.as_ref()?.inherit.as_ref()?;
+        Some((i.depth, i.partition, i.parent))
+    }
+
     fn split_plan<F>(self, plan: &Plan<'_>, f: F)
     where
         F: for<'c> Fn(usize, TeamExec<'c>) + Sync,
@@ -650,6 +670,8 @@ impl<'team> TeamExec<'team> {
         let _released = track.release();
         let (awake, ids, policy, over) = (self.awake, self.ids, self.policy, self.over);
         let lead_node = self.lead_node;
+        let place = self.place.as_ref();
+        let next_list = place.and_then(|p| next_level_list(Some(p.pool), Some(&p.map)));
         split_raw(awake, ids, plan, over, |c, child_ids| {
             let _live = track.task();
             // Child `c > 0` is led by slot `ids[start - 1]` (`split_raw`); its
@@ -671,6 +693,21 @@ impl<'team> TeamExec<'team> {
                 track: track.child(),
                 over,
                 lead_node,
+                place: place.and_then(|p| {
+                    let (start, share) = plan.child(c);
+                    let (map, inherit) = child_placement(
+                        Some(p.pool),
+                        Some(&p.map),
+                        next_list.as_ref(),
+                        start,
+                        share,
+                    );
+                    Some(TeamPlace {
+                        pool: p.pool,
+                        map: map?,
+                        inherit,
+                    })
+                }),
             };
             f(c, child);
         });

@@ -217,6 +217,74 @@ mod inheritance {
         }
     }
 
+    /// What each child of a team `split` saw: its index, what it inherited and
+    /// the domain of each of its participants. Sorted by child index.
+    fn seen_split(exec: Exec<'_>, sizes: &[usize]) -> Vec<Seen> {
+        let out = Mutex::new(Vec::new());
+        let mut exec = exec;
+        exec.team(|team| {
+            team.split(sizes, |i, child| {
+                let doms = (0..child.size().get())
+                    .map(|p| {
+                        child
+                            .domain_map()
+                            .and_then(|m| m.participant(p))
+                            .map_or(DomainKey::UNKNOWN, |x| x.domain)
+                    })
+                    .collect();
+                out.lock().unwrap().push((i, child.inherited(), doms));
+            })
+            .unwrap();
+        })
+        .unwrap();
+        let mut v = out.into_inner().unwrap();
+        v.sort_by_key(|x| x.0);
+        v
+    }
+
+    #[test]
+    fn team_split_children_inherit_like_fork_children() {
+        let pool = pool(
+            xeon_llc_is_node(),
+            &[Places::NumaDomains, Places::Threads],
+            &[ProcBind::Auto, ProcBind::Auto],
+        );
+        let exec = Exec::new(&pool, 4)
+            .unwrap()
+            .proc_bind(ProcBind::Spread)
+            .placed();
+        let forked = seen(
+            Exec::new(&pool, 4)
+                .unwrap()
+                .proc_bind(ProcBind::Spread)
+                .placed(),
+            Some(&[2, 2]),
+        );
+        let kids = seen_split(exec, &[2, 2]);
+        assert_eq!(kids.len(), 2);
+        // The same partitions, parent places and domains as `fork_sized`; the
+        // `Auto` clause of the next level resolves to `Close` inside a node.
+        assert_eq!(kids[0].1, Some((1, part(0, 8), 0)));
+        assert_eq!(kids[1].1, Some((1, part(8, 8), 8)));
+        assert_eq!(kids, forked);
+        for (_, _, doms) in &kids {
+            assert_eq!(doms.len(), 2);
+            assert_eq!(doms[0], doms[1]);
+        }
+        assert_ne!(kids[0].2[0], kids[1].2[0]);
+    }
+
+    #[test]
+    fn team_split_of_an_unplaced_parent_gives_its_children_no_map() {
+        let pool = pool(
+            xeon_llc_is_node(),
+            &[Places::NumaDomains, Places::Threads],
+            &[ProcBind::Auto, ProcBind::Auto],
+        );
+        let kids = seen_split(Exec::new(&pool, 4).unwrap(), &[2, 2]);
+        assert!(kids.iter().all(|k| k.1.is_none()));
+    }
+
     #[test]
     fn children_of_a_close_parent_resolve_as_at_the_outermost_level() {
         let pool = pool(

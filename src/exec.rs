@@ -125,15 +125,17 @@ pub struct Exec<'p> {
     /// Held by the root token of a `Team`: one leader at a time.
     _leader: Option<LeaderGuard<'p>>,
     /// The `proc_bind` clause of this region ([`Exec::proc_bind`]); `None`
-    /// takes the pool's entry for the region's level. Stored only: placement
-    /// does not read it yet (threadteam-rs#88).
+    /// takes the pool's entry for the region's level. [`Exec::placed`] reads
+    /// it for this region's map, and `fork`, `fork_sized` and
+    /// [`TeamExec::split`] take the pool's entry for the next level for their
+    /// children (threadteam-rs#88).
     proc_bind: Option<ProcBind>,
     /// The place map of this region ([`Exec::placed`]), built once; `None`
     /// until then. Shared by `reborrow`; dropped by `fork`, `limit` (when it
     /// narrows) and `proc_bind`, which would make it disagree with the region.
     map: Option<Arc<DomainMap>>,
     /// Where this region sits in its parent's placement: set on the children
-    /// of a placed region (`fork`, `fork_sized`), `None` at the outermost
+    /// of a placed region (`fork`, `fork_sized`, `TeamExec::split`), `None` at the outermost
     /// level. [`Exec::placed`] reads it, so a child places inside what its
     /// parent's assignment left it.
     inherit: Option<Inherit>,
@@ -142,11 +144,77 @@ pub struct Exec<'p> {
 /// The partition and parent place a child region inherits, in the places of
 /// its own nesting level (`depth`).
 #[derive(Clone)]
-struct Inherit {
-    depth: usize,
-    list: Arc<PlaceList>,
-    partition: Partition,
-    parent: usize,
+pub(crate) struct Inherit {
+    pub(crate) depth: usize,
+    pub(crate) list: Arc<PlaceList>,
+    pub(crate) partition: Partition,
+    pub(crate) parent: usize,
+}
+
+/// The place map of the region a team scope was opened on, and what that
+/// region inherited: what the children of `TeamExec::split` place from.
+#[derive(Clone)]
+pub(crate) struct TeamPlace<'p> {
+    pub(crate) pool: &'p Pool,
+    pub(crate) map: Arc<DomainMap>,
+    /// Read by tests; a placed `TeamExec` would place from it.
+    #[cfg_attr(not(all(test, feature = "parallel")), allow(dead_code))]
+    pub(crate) inherit: Option<Inherit>,
+}
+
+/// The place map and inheritance of the child region that takes slots
+/// `start..start + share` of this region, `None`s when this region has no
+/// map. The child's participants are the parent's participants
+/// `start..start + share`: it is led by participant `start`, so it sits on
+/// that participant's place, and inherits the hull of the partitions those
+/// participants inherited (the whole partition under `Close` and `Primary`,
+/// the participants' domains under `Spread`), cut in the places of the next
+/// level `next`. Its clause is the pool's entry for that level.
+pub(crate) fn child_placement(
+    pool: Option<&Pool>,
+    map: Option<&DomainMap>,
+    next: Option<&Arc<PlaceList>>,
+    start: usize,
+    share: usize,
+) -> (Option<Arc<DomainMap>>, Option<Inherit>) {
+    let (Some(pool), Some(region), Some(next)) = (pool, map.and_then(|m| m.region()), next) else {
+        return (None, None);
+    };
+    let Some(members) = region.assigns.get(start..start + share) else {
+        return (None, None);
+    };
+    let Some((partition, parent)) = inherit_partition(
+        &region.list,
+        next,
+        members.iter().map(|a| a.partition),
+        members[0].place,
+    ) else {
+        return (None, None);
+    };
+    let depth = region.depth + 1;
+    let map = pool
+        .level_bind(depth)
+        .and_then(|bind| pool.placed_map(share, bind, depth, next, partition, parent))
+        .map(Arc::new);
+    let inherit = Inherit {
+        depth,
+        list: Arc::clone(next),
+        partition,
+        parent,
+    };
+    (map, Some(inherit))
+}
+
+/// The place list of the level below the region of `map`, resolved once for
+/// every child of a split.
+pub(crate) fn next_level_list(
+    pool: Option<&Pool>,
+    map: Option<&DomainMap>,
+) -> Option<Arc<PlaceList>> {
+    match (pool, map.and_then(|m| m.region())) {
+        (Some(pool), Some(region)) => pool.level_list(region.depth + 1),
+        _ => None,
+    }
 }
 
 /// The reserved members a token may dispatch to; `ids.len() + 1 == budget`.
@@ -552,7 +620,7 @@ impl<'p> Exec<'p> {
 
     /// The `proc_bind` clause set on this region by [`Exec::proc_bind`].
     // Read by the tests only until placement reads the clause (#88).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(all(test, feature = "parallel")), allow(dead_code))]
     pub(crate) fn proc_bind_clause(&self) -> Option<ProcBind> {
         self.proc_bind
     }
@@ -884,52 +952,6 @@ impl<'p> Exec<'p> {
         })
     }
 
-    /// The place map and inheritance of the child region that takes slots
-    /// `start..start + share` of this region, `None`s when this region has no
-    /// map. The child's participants are the parent's participants
-    /// `start..start + share`: it is led by participant `start`, so it sits on
-    /// that participant's place, and inherits the hull of the partitions those
-    /// participants inherited (the whole partition under `Close` and `Primary`,
-    /// the participants' domains under `Spread`), cut in the places of the next
-    /// level `next`. Its clause is the pool's entry for that level.
-    fn child_placement(
-        &self,
-        next: Option<&Arc<PlaceList>>,
-        start: usize,
-        share: usize,
-    ) -> (Option<Arc<DomainMap>>, Option<Inherit>) {
-        let (Some(pool), Some(region), Some(next)) = (
-            self.pool,
-            self.map.as_deref().and_then(|m| m.region()),
-            next,
-        ) else {
-            return (None, None);
-        };
-        let Some(members) = region.assigns.get(start..start + share) else {
-            return (None, None);
-        };
-        let Some((partition, parent)) = inherit_partition(
-            &region.list,
-            next,
-            members.iter().map(|a| a.partition),
-            members[0].place,
-        ) else {
-            return (None, None);
-        };
-        let depth = region.depth + 1;
-        let map = pool
-            .level_bind(depth)
-            .and_then(|bind| pool.placed_map(share, bind, depth, next, partition, parent))
-            .map(Arc::new);
-        let inherit = Inherit {
-            depth,
-            list: Arc::clone(next),
-            partition,
-            parent,
-        };
-        (map, Some(inherit))
-    }
-
     /// The one splitter of `fork` and `fork_sized`: task `k` of `plan` gets a
     /// child token of `plan.child(k).1` slots. More `jobs` than tasks pull job
     /// indices from a shared counter; otherwise job `k` runs on task `k`,
@@ -943,15 +965,18 @@ impl<'p> Exec<'p> {
         let next = AtomicUsize::new(0);
         let this = &self;
         // The level below the parent's, resolved once for every child.
-        let next_list = match (self.pool, self.map.as_deref().and_then(|m| m.region())) {
-            (Some(pool), Some(region)) => pool.level_list(region.depth + 1),
-            _ => None,
-        };
+        let next_list = next_level_list(self.pool, self.map.as_deref());
         let body = |k: usize, team_ids: Option<&[usize]>| {
             let _live = this.track.task();
             let (start, share) = plan.child(k);
             let child = || {
-                let (map, inherit) = this.child_placement(next_list.as_ref(), start, share);
+                let (map, inherit) = child_placement(
+                    this.pool,
+                    this.map.as_deref(),
+                    next_list.as_ref(),
+                    start,
+                    share,
+                );
                 Exec {
                     pool: this.pool,
                     // Every share of a validated plan is at least one.
@@ -1358,6 +1383,16 @@ impl<'p> Exec<'p> {
         self.team_scope(over, None, f)
     }
 
+    /// The placement a team scope of this token hands to `TeamExec::split`.
+    fn team_place(&self) -> Option<TeamPlace<'p>> {
+        let pool = self.pool?;
+        Some(TeamPlace {
+            pool,
+            map: self.map.clone()?,
+            inherit: self.inherit.clone(),
+        })
+    }
+
     /// [`team_with`](Exec::team_with), where the root scope of a plain token
     /// records the home of its placement in `placement` as a
     /// [`Team`](crate::Team)'s whole-team root scope records its own (`0` when it
@@ -1385,6 +1420,7 @@ impl<'p> Exec<'p> {
                 } else {
                     crate::pin::NO_NODE
                 },
+                place: self.team_place(),
             };
             // Only the root token minted by a `Team` opens a root scope; a
             // child, a reborrow or a sub-team re-pins nothing of its own.
@@ -1451,6 +1487,7 @@ impl<'p> Exec<'p> {
                     track: self.track.alias(),
                     over: false,
                     lead_node: crate::pin::NO_NODE,
+                    place: self.team_place(),
                 }));
             }
         };
@@ -1473,6 +1510,7 @@ impl<'p> Exec<'p> {
             over: oversubscribed,
             // Set by `pin_scope` when it places the team.
             lead_node: crate::pin::NO_NODE,
+            place: self.team_place(),
         };
         // The pin (or unpin) section is also the acknowledgement; without
         // pinning the participants acknowledge as before. The guard gives the

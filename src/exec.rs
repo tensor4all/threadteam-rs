@@ -7,6 +7,7 @@ use crate::cost::{
     pays_at, section_cost, width_for_by, width_for_split_by, DispatchKind, SplitCost, TransferRate,
     WidthCosts,
 };
+use crate::domain_map::{DomainKey, DomainMap, ParticipantPlace};
 use crate::error::{Error, Refused};
 use crate::places::ProcBind;
 use crate::policy::{WaitOverride, WaitPolicy};
@@ -21,6 +22,7 @@ use core::num::NonZeroUsize;
 use core::ops::Range;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
+use std::sync::Arc;
 
 mod calibrate;
 
@@ -126,6 +128,10 @@ pub struct Exec<'p> {
     /// takes the pool's entry for the region's level. Stored only: placement
     /// does not read it yet (threadteam-rs#88).
     proc_bind: Option<ProcBind>,
+    /// The place map of this region ([`Exec::placed`]), built once; `None`
+    /// until then. Shared by `reborrow`; dropped by `fork`, `limit` (when it
+    /// narrows) and `proc_bind`, which would make it disagree with the region.
+    map: Option<Arc<DomainMap>>,
 }
 
 /// The reserved members a token may dispatch to; `ids.len() + 1 == budget`.
@@ -206,6 +212,7 @@ impl Exec<'static> {
             team: None,
             _leader: None,
             proc_bind: None,
+            map: None,
         }
     }
 }
@@ -240,6 +247,7 @@ impl<'p> Exec<'p> {
             team: None,
             _leader: None,
             proc_bind: None,
+            map: None,
         })
     }
 
@@ -258,6 +266,7 @@ impl<'p> Exec<'p> {
             team: Some(auth),
             _leader: Some(guard),
             proc_bind: None,
+            map: None,
         }
     }
 
@@ -478,8 +487,14 @@ impl<'p> Exec<'p> {
     /// ```
     pub fn limit(self, max: NonZeroUsize) -> Exec<'p> {
         let budget = self.budget.min(max);
+        let map = if budget == self.budget {
+            self.map
+        } else {
+            None
+        };
         Exec {
             budget,
+            map,
             team: self.team.map(|t| TeamAuth {
                 ids: &t.ids[..budget.get() - 1],
                 ..t
@@ -512,6 +527,7 @@ impl<'p> Exec<'p> {
     pub fn proc_bind(self, proc_bind: ProcBind) -> Exec<'p> {
         Exec {
             proc_bind: Some(proc_bind),
+            map: None,
             ..self
         }
     }
@@ -521,6 +537,62 @@ impl<'p> Exec<'p> {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn proc_bind_clause(&self) -> Option<ProcBind> {
         self.proc_bind
+    }
+
+    /// Resolves this region's placement and attaches its place map: the
+    /// participants (`budget` of them) are assigned by the region's
+    /// `proc_bind` clause ([`Exec::proc_bind`], else the pool's first-level
+    /// entry), the leader on the first place, and the map is built once, here,
+    /// from the places that assignment used ([`Pool::domain_map`]). Cold path:
+    /// it allocates; reading the map afterwards does not.
+    ///
+    /// The token carries no map (and [`Exec::participant`] returns `None`)
+    /// when there is no pool, the policy is
+    /// [`ProcBind::Auto`] (resolved by a later phase of threadteam-rs#88), or
+    /// the places do not resolve. [`fork`](Exec::fork) children do not inherit
+    /// the map yet.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use threadteam::{Exec, Pool, ProcBind};
+    ///
+    /// let pool = Pool::builder().threads(2).build()?;
+    /// let exec = Exec::new(&pool, 2)?.proc_bind(ProcBind::Unpinned).placed();
+    /// assert_eq!(exec.participant(1).unwrap().domain_rank, 1);
+    /// assert_eq!(exec.domains().len(), 1);
+    /// # Ok::<(), threadteam::Error>(())
+    /// ```
+    pub fn placed(self) -> Exec<'p> {
+        let map = self.pool.and_then(|pool| {
+            let bind = self
+                .proc_bind
+                .or_else(|| pool.proc_bind().first().copied())?;
+            pool.domain_map(self.budget.get(), bind).map(Arc::new)
+        });
+        Exec { map, ..self }
+    }
+
+    /// The place map attached by [`Exec::placed`].
+    pub fn domain_map(&self) -> Option<&DomainMap> {
+        self.map.as_deref()
+    }
+
+    /// The place of participant `p` of this region; `None` without a map or
+    /// when `p` is out of range. Returns a reference: allocates nothing.
+    pub fn participant(&self, p: usize) -> Option<&ParticipantPlace> {
+        self.map.as_deref()?.participant(p)
+    }
+
+    /// The region's distinct domains; empty without a map. Allocates nothing.
+    pub fn domains(&self) -> &[DomainKey] {
+        self.map.as_deref().map_or(&[], DomainMap::domains)
+    }
+
+    /// The index of participant `p`'s domain in [`Exec::domains`]. Allocates
+    /// nothing.
+    pub fn domain_index(&self, p: usize) -> Option<usize> {
+        self.map.as_deref()?.domain_index(p)
     }
 
     /// A token with the same pool and budget, borrowed from `self`.
@@ -550,6 +622,7 @@ impl<'p> Exec<'p> {
             team: self.team,
             _leader: None,
             proc_bind: self.proc_bind,
+            map: self.map.clone(),
         }
     }
 
@@ -801,6 +874,7 @@ impl<'p> Exec<'p> {
                 }),
                 _leader: None,
                 proc_bind: None,
+                map: None,
             };
             if jobs <= tasks {
                 f(k, child());

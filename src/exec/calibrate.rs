@@ -301,6 +301,7 @@ impl Exec<'_> {
                     }),
                     _leader: None,
                     proc_bind: None,
+                    map: None,
                 };
                 ladder_anchors(sampler, &mut token, widths, &default, budget)
             })

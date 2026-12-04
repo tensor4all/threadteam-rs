@@ -76,8 +76,8 @@ impl DomainMap {
 
     /// The place of participant `p`; `None` when `p >= width()`. Allocates
     /// nothing.
-    pub fn participant(&self, p: usize) -> Option<ParticipantPlace> {
-        self.places.get(p).copied()
+    pub fn participant(&self, p: usize) -> Option<&ParticipantPlace> {
+        self.places.get(p)
     }
 
     /// The distinct domains of the region, in a fixed order: the topology's

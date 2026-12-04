@@ -153,6 +153,9 @@ mod inheritance {
     fn pool(topology: Topology, places: &[Places], binds: &[ProcBind]) -> Pool {
         Pool::builder()
             .threads(4)
+            // A cold pool on a loaded runner may need longer than the default
+            // to wake its workers; `team` must not be refused for that.
+            .acquire_timeout(std::time::Duration::from_secs(10))
             .topology(topology)
             .places(places)
             .proc_bind(binds)

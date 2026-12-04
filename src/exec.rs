@@ -658,7 +658,15 @@ impl<'p> Exec<'p> {
         if !pool.awake.placer.has_cpus() {
             return None;
         }
-        match self.resolved().pin() {
+        // A prefix of a placed team's map reports places but carries no pin,
+        // so a `Team` token reads the CPU from the team's recorded placement,
+        // whose first participant it is.
+        let placed = self.team.and_then(|t| t.placement).and_then(|h| h.map());
+        let resolved = match placed {
+            Some(placed) => placed,
+            None => Arc::clone(self.resolved()),
+        };
+        match resolved.pin() {
             Pin::Cpus(cpus) => crate::pin::inline_pin(usize::from(*cpus.first()?)),
             _ => None,
         }
@@ -684,11 +692,14 @@ impl<'p> Exec<'p> {
         }
         if let Some(home) = self.team.and_then(|t| t.placement) {
             // A `Team` token: the members are where the team's last whole-team
-            // scope pinned them.
-            return match home.map() {
-                Some(placed) => placer.prefix(&placed, width),
-                None => placer.unknown(width),
-            };
+            // scope pinned them. A single participant of a team that placed
+            // nobody (a team of one, or no whole-team scope yet) under an
+            // explicit CPU set is placed like a plain token's, below.
+            match home.map() {
+                Some(placed) => return placer.prefix(&placed, width),
+                None if width >= 2 || !placer.has_cpus() => return placer.unknown(width),
+                None => {}
+            }
         }
         let bind = self.proc_bind.unwrap_or_else(|| placer.bind(0));
         if bind == ProcBind::Unpinned || (width < 2 && !placer.has_cpus()) {
@@ -1036,11 +1047,7 @@ impl<'p> Exec<'p> {
                 sched::run_tasks(pool, tasks, &self.track, |k| body(k, None));
             }
             _ => {
-                let _pin = if self.team.is_none() {
-                    self.inline_pin()
-                } else {
-                    None
-                };
+                let _pin = self.inline_pin();
                 for k in 0..tasks {
                     // The members of child `k`, as `split_raw` hands them out.
                     // This arm runs every share on the calling thread, which
@@ -1095,11 +1102,7 @@ impl<'p> Exec<'p> {
             }
             (None, Some(pool)) if tasks > 1 => sched::run_tasks(pool, tasks, track, body),
             _ => {
-                let _pin = if self.team.is_none() {
-                    self.inline_pin()
-                } else {
-                    None
-                };
+                let _pin = self.inline_pin();
                 for k in 0..tasks {
                     body(k);
                 }
@@ -1477,6 +1480,13 @@ impl<'p> Exec<'p> {
                 } else {
                     None
                 };
+                // One participant under an explicit set runs inline on the
+                // CPU its map names (the map is read above, before the pin).
+                let _inline = if team.size().get() == 1 {
+                    self.inline_pin()
+                } else {
+                    None
+                };
                 return Ok(f(team));
             }
             // A reborrow or a child of the root token: this scope places no
@@ -1486,6 +1496,11 @@ impl<'p> Exec<'p> {
             let _ = team.map.set(Arc::clone(self.resolved()));
             let _home = if team.size().get() > 1 {
                 crate::pin::home_pin(placement_home(t), t.owner)
+            } else {
+                None
+            };
+            let _inline = if team.size().get() == 1 {
+                self.inline_pin()
             } else {
                 None
             };

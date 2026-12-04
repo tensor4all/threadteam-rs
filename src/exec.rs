@@ -8,6 +8,7 @@ use crate::cost::{
     WidthCosts,
 };
 use crate::error::{Error, Refused};
+use crate::places::ProcBind;
 use crate::policy::{WaitOverride, WaitPolicy};
 use crate::pool::Pool;
 use crate::reserve::LeaderGuard;
@@ -121,6 +122,10 @@ pub struct Exec<'p> {
     team: Option<TeamAuth<'p>>,
     /// Held by the root token of a `Team`: one leader at a time.
     _leader: Option<LeaderGuard<'p>>,
+    /// The `proc_bind` clause of this region ([`Exec::proc_bind`]); `None`
+    /// takes the pool's entry for the region's level. Stored only: placement
+    /// does not read it yet (threadteam-rs#88).
+    proc_bind: Option<ProcBind>,
 }
 
 /// The reserved members a token may dispatch to; `ids.len() + 1 == budget`.
@@ -200,6 +205,7 @@ impl Exec<'static> {
             track: Track::NONE,
             team: None,
             _leader: None,
+            proc_bind: None,
         }
     }
 }
@@ -233,6 +239,7 @@ impl<'p> Exec<'p> {
             track: Track::root(),
             team: None,
             _leader: None,
+            proc_bind: None,
         })
     }
 
@@ -250,6 +257,7 @@ impl<'p> Exec<'p> {
             track: Track::root(),
             team: Some(auth),
             _leader: Some(guard),
+            proc_bind: None,
         }
     }
 
@@ -480,6 +488,41 @@ impl<'p> Exec<'p> {
         }
     }
 
+    /// The `proc_bind` clause for this one region: it replaces the entry of
+    /// [`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind) this region's
+    /// level would otherwise take, and the levels below keep the pool's list.
+    /// Consuming, like [`limit`](Exec::limit), so it also sets the policy of a
+    /// scope the token opens. A [`reborrow`](Exec::reborrow) keeps the clause;
+    /// the children of [`fork`](Exec::fork) do not.
+    ///
+    /// Stored only in this release: placement still follows
+    /// [`PoolBuilder::pin_strategy`](crate::PoolBuilder::pin_strategy) until
+    /// threadteam-rs#88 lands its placement.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use threadteam::{Exec, Pool, ProcBind};
+    ///
+    /// let pool = Pool::builder().threads(2).build()?;
+    /// let exec = Exec::new(&pool, 2)?.proc_bind(ProcBind::Close);
+    /// exec.fork(2, |_, _| {});
+    /// # Ok::<(), threadteam::Error>(())
+    /// ```
+    pub fn proc_bind(self, proc_bind: ProcBind) -> Exec<'p> {
+        Exec {
+            proc_bind: Some(proc_bind),
+            ..self
+        }
+    }
+
+    /// The `proc_bind` clause set on this region by [`Exec::proc_bind`].
+    // Read by the tests only until placement reads the clause (#88).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn proc_bind_clause(&self) -> Option<ProcBind> {
+        self.proc_bind
+    }
+
     /// A token with the same pool and budget, borrowed from `self`.
     ///
     /// Parallel entries consume the token, but a kernel often runs several
@@ -506,6 +549,7 @@ impl<'p> Exec<'p> {
             track: self.track.alias(),
             team: self.team,
             _leader: None,
+            proc_bind: self.proc_bind,
         }
     }
 
@@ -756,6 +800,7 @@ impl<'p> Exec<'p> {
                     ..t
                 }),
                 _leader: None,
+                proc_bind: None,
             };
             if jobs <= tasks {
                 f(k, child());

@@ -83,7 +83,7 @@ pub use park::Parker;
 #[doc(hidden)]
 pub use park::{Barrier, Completion, Group, Latch, Waiter};
 pub use pin::PinStrategy;
-pub use places::{Places, ProcBind};
+pub use places::{DomainLevel, Places, ProcBind};
 pub use policy::{raise_current_thread_qos, Qos, WaitOverride, WaitPolicy};
 #[doc(hidden)]
 pub use pool::WaitCounters;

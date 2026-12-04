@@ -300,6 +300,7 @@ impl Exec<'_> {
                         owner: crate::pin::NO_OWNER,
                     }),
                     _leader: None,
+                    proc_bind: None,
                 };
                 ladder_anchors(sampler, &mut token, widths, &default, budget)
             })

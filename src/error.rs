@@ -26,6 +26,11 @@ pub enum Error {
     /// The operating system or the scheduler refused to start the workers.
     #[error("failed to start the pool workers: {0}")]
     PoolBuild(String),
+    /// [`PoolBuilder::places`](crate::PoolBuilder::places) or
+    /// [`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind) was given an
+    /// empty list: each needs at least one nesting level.
+    #[error("a per-level list (places or proc_bind) must hold at least one level")]
+    EmptyLevelList,
     /// [`TeamExec::split`](crate::TeamExec::split) was given sizes that are
     /// empty, contain a zero, or sum to more than the team size.
     #[error("child team sizes must be non-empty, non-zero and sum to at most the team size")]

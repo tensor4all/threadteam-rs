@@ -96,6 +96,23 @@ impl ProcBind {
     }
 }
 
+/// The level [`ProcBind::Auto`] tests a region's width against
+/// ([`PoolBuilder::auto_domain`](crate::PoolBuilder::auto_domain)).
+///
+/// It changes only what `Auto` tests; the definition of a domain used for
+/// placement reports and for working memory (one last-level-cache sharing set
+/// inside one NUMA node) does not change with it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DomainLevel {
+    /// One NUMA node.
+    #[default]
+    NumaDomain,
+    /// One last-level-cache domain (L3 ∩ NUMA node).
+    LlCache,
+    /// One socket.
+    Socket,
+}
+
 /// A resolved placement rule: the three `proc_bind` values that place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Policy {

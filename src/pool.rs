@@ -4,6 +4,7 @@ use crate::awake::Awake;
 use crate::cost::DispatchCosts;
 use crate::error::Error;
 use crate::pin::PinStrategy;
+use crate::places::{DomainLevel, Places, ProcBind};
 use crate::policy::{Qos, WaitPolicy};
 use crate::topology::Topology;
 use core::fmt;
@@ -132,6 +133,28 @@ pub struct Pool {
     /// on the first [`Pool::topology`] call. Boxed: a `Pool` travels inside
     /// error values (`IntoTeamError`) and stays small.
     topology: Option<Box<Topology>>,
+    /// The per-level placement settings (`places`, `proc_bind`,
+    /// `auto_domain`). Boxed for the same reason as `topology`.
+    levels: Box<Levels>,
+}
+
+/// The per-level placement settings of a pool (threadteam-rs#88 §2, §3, §7).
+/// Stored and read back; placement does not read them yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Levels {
+    places: Box<[Places]>,
+    proc_bind: Box<[ProcBind]>,
+    auto_domain: DomainLevel,
+}
+
+impl Levels {
+    fn new() -> Self {
+        Levels {
+            places: Box::new([Places::Threads]),
+            proc_bind: Box::new([ProcBind::Auto, ProcBind::Close]),
+            auto_domain: DomainLevel::NumaDomain,
+        }
+    }
 }
 
 impl Pool {
@@ -259,6 +282,55 @@ impl Pool {
             Some(topology) => topology,
             None => HOST.get_or_init(Topology::detect),
         }
+    }
+
+    /// The place kind of each nesting level ([`PoolBuilder::places`];
+    /// `[Places::Threads]` by default).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use threadteam::{Places, Pool};
+    ///
+    /// let pool = Pool::builder().threads(1).build()?;
+    /// assert_eq!(pool.places(), &[Places::Threads]);
+    /// # Ok::<(), threadteam::Error>(())
+    /// ```
+    pub fn places(&self) -> &[Places] {
+        &self.levels.places
+    }
+
+    /// The `proc_bind` policy of each nesting level
+    /// ([`PoolBuilder::proc_bind`]; `[ProcBind::Auto, ProcBind::Close]` by
+    /// default).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use threadteam::{Pool, ProcBind};
+    ///
+    /// let pool = Pool::builder().threads(1).build()?;
+    /// assert_eq!(pool.proc_bind(), &[ProcBind::Auto, ProcBind::Close]);
+    /// # Ok::<(), threadteam::Error>(())
+    /// ```
+    pub fn proc_bind(&self) -> &[ProcBind] {
+        &self.levels.proc_bind
+    }
+
+    /// The level [`ProcBind::Auto`] tests against
+    /// ([`PoolBuilder::auto_domain`]; [`DomainLevel::NumaDomain`] by default).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use threadteam::{DomainLevel, Pool};
+    ///
+    /// let pool = Pool::builder().threads(1).build()?;
+    /// assert_eq!(pool.auto_domain(), DomainLevel::NumaDomain);
+    /// # Ok::<(), threadteam::Error>(())
+    /// ```
+    pub fn auto_domain(&self) -> DomainLevel {
+        self.levels.auto_domain
     }
 
     /// The placement strategy of this pool's pinned teams
@@ -495,6 +567,7 @@ pub struct PoolBuilder {
     pin_strategy: PinStrategy,
     spin_polls: u32,
     topology: Option<Topology>,
+    levels: Levels,
 }
 
 impl PoolBuilder {
@@ -511,6 +584,7 @@ impl PoolBuilder {
             pin_participants: PIN_PARTICIPANTS_DEFAULT,
             pin_strategy: PinStrategy::Spread,
             spin_polls: SPIN_POLLS_DEFAULT,
+            levels: Levels::new(),
             topology: None,
         }
     }
@@ -917,6 +991,89 @@ impl PoolBuilder {
         self
     }
 
+    /// The place kind of each nesting level: entry `d` gives the places of a
+    /// region at depth `d`, and the last entry serves every deeper level, as
+    /// with `OMP_PLACES`. Default `[Places::Threads]`: one CPU per place.
+    ///
+    /// Stored and returned by [`Pool::places`]; placement does not read it
+    /// yet and still follows [`pin_strategy`](Self::pin_strategy)
+    /// (threadteam-rs#88).
+    ///
+    /// # Errors
+    ///
+    /// [`build`](Self::build) returns [`Error::EmptyLevelList`] when `places`
+    /// is empty.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use threadteam::{Places, Pool};
+    ///
+    /// let pool = Pool::builder().threads(1).places(&[Places::Cores]).build()?;
+    /// assert_eq!(pool.places(), &[Places::Cores]);
+    /// # Ok::<(), threadteam::Error>(())
+    /// ```
+    #[must_use]
+    pub fn places(mut self, places: &[Places]) -> Self {
+        self.levels.places = places.into();
+        self
+    }
+
+    /// The `proc_bind` policy of each nesting level: entry `d` places the
+    /// participants of a region at depth `d`, and the last entry serves every
+    /// deeper level, as with `OMP_PROC_BIND`. Default
+    /// `[ProcBind::Auto, ProcBind::Close]`. [`Exec::proc_bind`](crate::Exec::proc_bind)
+    /// overrides the entry for one region.
+    ///
+    /// Stored and returned by [`Pool::proc_bind`]; placement does not read it
+    /// yet and still follows [`pin_participants`](Self::pin_participants) and
+    /// [`pin_strategy`](Self::pin_strategy) (threadteam-rs#88).
+    ///
+    /// # Errors
+    ///
+    /// [`build`](Self::build) returns [`Error::EmptyLevelList`] when
+    /// `proc_bind` is empty.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use threadteam::{Error, Pool, ProcBind};
+    ///
+    /// let pool = Pool::builder().threads(1).proc_bind(&[ProcBind::Spread, ProcBind::Close]).build()?;
+    /// assert_eq!(pool.proc_bind(), &[ProcBind::Spread, ProcBind::Close]);
+    /// assert_eq!(Pool::builder().proc_bind(&[]).build().unwrap_err(), Error::EmptyLevelList);
+    /// # Ok::<(), threadteam::Error>(())
+    /// ```
+    #[must_use]
+    pub fn proc_bind(mut self, proc_bind: &[ProcBind]) -> Self {
+        self.levels.proc_bind = proc_bind.into();
+        self
+    }
+
+    /// The level [`ProcBind::Auto`] tests a region's width against. Default
+    /// [`DomainLevel::NumaDomain`]. It changes only what `Auto` tests; the
+    /// definition of a domain used for placement reports and working memory
+    /// (one last-level-cache sharing set inside one NUMA node) does not change
+    /// with it.
+    ///
+    /// Stored and returned by [`Pool::auto_domain`]; nothing resolves `Auto`
+    /// yet (threadteam-rs#88).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use threadteam::{DomainLevel, Pool};
+    ///
+    /// let pool = Pool::builder().threads(1).auto_domain(DomainLevel::LlCache).build()?;
+    /// assert_eq!(pool.auto_domain(), DomainLevel::LlCache);
+    /// # Ok::<(), threadteam::Error>(())
+    /// ```
+    #[must_use]
+    pub fn auto_domain(mut self, level: DomainLevel) -> Self {
+        self.levels.auto_domain = level;
+        self
+    }
+
     /// Starts the workers.
     ///
     /// Without the `parallel` feature no thread is started and the pool has
@@ -924,7 +1081,9 @@ impl PoolBuilder {
     ///
     /// # Errors
     ///
-    /// [`Error::ZeroThreads`] when `threads(0)` was requested, and
+    /// [`Error::ZeroThreads`] when `threads(0)` was requested,
+    /// [`Error::EmptyLevelList`] when [`places`](Self::places) or
+    /// [`proc_bind`](Self::proc_bind) was given an empty list, and
     /// [`Error::PoolBuild`] when the workers cannot be started.
     ///
     /// # Examples
@@ -937,6 +1096,9 @@ impl PoolBuilder {
     pub fn build(self) -> Result<Pool, Error> {
         if self.threads == Some(0) {
             return Err(Error::ZeroThreads);
+        }
+        if self.levels.places.is_empty() || self.levels.proc_bind.is_empty() {
+            return Err(Error::EmptyLevelList);
         }
         if self.pin_participants
             && (self.pin_strategy == PinStrategy::Spread
@@ -993,6 +1155,7 @@ impl PoolBuilder {
                 self.spin_polls,
             )),
             topology: self.topology.map(Box::new),
+            levels: Box::new(self.levels),
         })
     }
 
@@ -1062,6 +1225,7 @@ impl PoolBuilder {
                 self.spin_polls,
             )),
             topology: self.topology.map(Box::new),
+            levels: Box::new(self.levels),
         })
     }
 }

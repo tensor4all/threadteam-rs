@@ -547,9 +547,9 @@ impl<'p> Exec<'p> {
     /// it allocates; reading the map afterwards does not.
     ///
     /// The token carries no map (and [`Exec::participant`] returns `None`)
-    /// when there is no pool, the policy is
-    /// [`ProcBind::Auto`] (resolved by a later phase of threadteam-rs#88), or
-    /// the places do not resolve. [`fork`](Exec::fork) children do not inherit
+    /// when there is no pool or the places do not resolve. A region with no
+    /// clause under the default `[Auto, Close]` gets a map: [`ProcBind::Auto`]
+    /// is resolved to `Close` or `Spread` by the pool's `auto_domain`. [`fork`](Exec::fork) children do not inherit
     /// the map yet.
     ///
     /// # Examples

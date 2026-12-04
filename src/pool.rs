@@ -325,8 +325,9 @@ impl Pool {
     ///
     /// The places are cut from the CPUs of [`Pool::topology`]. `Unpinned`
     /// yields one unknown domain. `None` when `width` is zero, when the places
-    /// do not resolve, or for [`ProcBind::Auto`], which is resolved by a later
-    /// phase of threadteam-rs#88.
+    /// do not resolve. [`ProcBind::Auto`] is resolved first, by
+    /// [`Pool::auto_domain`], into `Close` or `Spread` over the whole list
+    /// (see its documentation); the map describes that concrete binding.
     ///
     /// # Examples
     ///
@@ -346,11 +347,19 @@ impl Pool {
         if proc_bind == ProcBind::Unpinned {
             return Some(DomainMap::unknown(width));
         }
-        let policy = proc_bind.policy()?;
         let topology = self.topology();
         let mask = topology.cpus();
         let list = self.levels.places.first()?.resolve(topology, mask).ok()?;
         let parent = (0..list.len()).find(|&i| list.place(i).contains(&0))?;
+        let policy = proc_bind.resolve(
+            self.levels.auto_domain,
+            topology,
+            mask,
+            &list,
+            list.full(),
+            parent,
+            width,
+        )?;
         DomainMap::build(topology, mask, &list, policy, parent, width)
     }
 

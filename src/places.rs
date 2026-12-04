@@ -32,8 +32,9 @@
 //! [`assign`] answers one participant, [`assign_into`] fills a caller-provided
 //! slice. Only [`Places::resolve`] allocates, once, when a pool is built.
 //!
-//! `ProcBind::Auto` and `ProcBind::Unpinned` have no [`Policy`]: `Auto` is
-//! resolved against a domain before placement, and `Unpinned` places nothing.
+//! `ProcBind::Auto` and `ProcBind::Unpinned` have no [`Policy`] of their own:
+//! `Auto` is resolved to `Close` or `Spread` by [`ProcBind::resolve`] before
+//! placement, and `Unpinned` places nothing.
 
 // The pool consumes this module in the next phase of #88; until then only the
 // tests reach the crate-private part.
@@ -78,6 +79,39 @@ pub enum ProcBind {
     Spread,
     /// **The extension.** `Close` when the participants fit in the CPUs of the
     /// leader's domain inside the partition, `Spread` otherwise.
+    ///
+    /// # Resolution
+    ///
+    /// `Auto` is resolved to `Close` or `Spread` when a region's place map is
+    /// built ([`Pool::domain_map`](crate::Pool::domain_map),
+    /// [`Exec::placed`](crate::Exec::placed)); the map then describes the
+    /// concrete binding, never `Auto`. The test uses the pool's
+    /// [`auto_domain`](crate::Pool::auto_domain) (one NUMA node by default,
+    /// [`DomainLevel::NumaDomain`]): the *domain* is the set of that level
+    /// holding the leader's CPU, and its *capacity* is the number of its CPUs
+    /// that lie inside the partition. A region of `width <= capacity` resolves
+    /// to `Close`, a wider one to `Spread`.
+    ///
+    /// - **Outermost level** (a default `Exec::new(&pool, n)` with no clause,
+    ///   whose first level is `Auto`): the partition is the whole first place
+    ///   list, i.e. every CPU of the pool's topology, and the leader sits on
+    ///   the first place. A region that fits one domain stays inside it
+    ///   (sharing its cache and memory); a wider one is spread so that every
+    ///   domain it needs gets members.
+    /// - **Inside a region that already has a concrete clause:** `Auto` does
+    ///   not look at the clause, it inherits what the clause left: the
+    ///   partition and the parent place `assign` hands to the participant. The
+    ///   capacity is counted over that partition only, so a child region of a
+    ///   `Spread` parent, whose partition is one domain's places, resolves
+    ///   against that domain and stays `Close` inside it, while under a
+    ///   `Close` or `Primary` parent (partition inherited unchanged) it
+    ///   resolves as at the outermost level.
+    ///
+    /// Why: the test needs only the topology, the partition and the width, so
+    /// the map is the same however the region is reached and `assign`'s rule
+    /// is unchanged. Partition inheritance through `fork`, `fork_sized` and
+    /// `split` is not yet wired; until then only the outermost rule is
+    /// observable.
     Auto,
     /// Do not pin: participants keep the mask they already have.
     Unpinned,
@@ -93,6 +127,53 @@ impl ProcBind {
             ProcBind::Spread => Some(Policy::Spread),
             ProcBind::Auto | ProcBind::Unpinned => None,
         }
+    }
+
+    /// The concrete rule this value applies to `width` participants placed
+    /// over `partition` of `list`, the leader on place `parent`: `policy()`
+    /// for the concrete values, the `auto_domain` test for `Auto`, `None` for
+    /// `Unpinned` and when the leader's CPU is unknown.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve(
+        self,
+        level: DomainLevel,
+        topology: &Topology,
+        mask: &[usize],
+        list: &PlaceList,
+        partition: Partition,
+        parent: usize,
+        width: usize,
+    ) -> Option<Policy> {
+        if self != ProcBind::Auto {
+            return self.policy();
+        }
+        let leader = *mask.get(*list.place(parent).first()?)?;
+        let domain: &[usize] = match level {
+            DomainLevel::NumaDomain => topology
+                .numa_domains()
+                .iter()
+                .map(|d| d.cpus())
+                .find(|c| c.contains(&leader))?,
+            DomainLevel::LlCache => topology
+                .cache_domains()
+                .iter()
+                .map(|d| d.cpus())
+                .find(|c| c.contains(&leader))?,
+            DomainLevel::Socket => topology
+                .sockets()
+                .iter()
+                .map(|c| &c[..])
+                .find(|c| c.contains(&leader))?,
+        };
+        let capacity: usize = (partition.start..partition.start + partition.len)
+            .flat_map(|i| list.place(i))
+            .filter(|&&pos| mask.get(pos).is_some_and(|c| domain.contains(c)))
+            .count();
+        Some(if width <= capacity {
+            Policy::Close
+        } else {
+            Policy::Spread
+        })
     }
 }
 

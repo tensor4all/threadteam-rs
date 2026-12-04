@@ -389,4 +389,4 @@ pub(crate) fn assign_into(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

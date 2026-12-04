@@ -6,7 +6,7 @@ fn r(lo: usize, hi: usize) -> Vec<usize> {
 
 /// Two sockets of 4 cores x 2 hardware threads, one node and one L3 per socket
 /// (core `k` of socket `s` is `{8s + k, 8s + k + 4}`).
-fn xeon_llc_is_node() -> Topology {
+pub(crate) fn xeon_llc_is_node() -> Topology {
     let cores = (0..2)
         .flat_map(|s| (0..4).map(move |k| vec![8 * s + k, 8 * s + k + 4]))
         .collect();
@@ -44,7 +44,7 @@ fn ccx(i: usize) -> Vec<usize> {
 }
 
 /// One socket, NPS1 (one node), four 8-core CCXs with SMT.
-fn epyc_nps1() -> Topology {
+pub(crate) fn epyc_nps1() -> Topology {
     Topology::from_sets(
         Some(vec![r(0, 63)]),
         Some(vec![(0, r(0, 63))]),
@@ -164,7 +164,7 @@ fn explicit_lists_are_checked_against_the_mask() {
 }
 
 #[test]
-fn xeon_llc_is_node_spread_close_primary() {
+pub(crate) fn xeon_llc_is_node_spread_close_primary() {
     let t = xeon_llc_is_node();
     // P = 2 nodes.
     let nodes = places(&t, Places::NumaDomains);
@@ -279,7 +279,7 @@ fn xeon_snc2_spread_close_primary() {
 }
 
 #[test]
-fn epyc_nps1_spread_close_primary() {
+pub(crate) fn epyc_nps1_spread_close_primary() {
     let t = epyc_nps1();
     let ccxs = places(&t, Places::LlCaches);
     assert_eq!(on(&ccxs, Policy::Spread, 2), vec![0, 2]);

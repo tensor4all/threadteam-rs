@@ -2,6 +2,7 @@
 
 use crate::awake::Awake;
 use crate::cost::DispatchCosts;
+use crate::domain_map::DomainMap;
 use crate::error::Error;
 use crate::pin::PinStrategy;
 use crate::places::{DomainLevel, Places, ProcBind};
@@ -315,6 +316,42 @@ impl Pool {
     /// ```
     pub fn proc_bind(&self) -> &[ProcBind] {
         &self.levels.proc_bind
+    }
+
+    /// The domain map of a root region of `width` participants placed by
+    /// `proc_bind` over the first level of [`Pool::places`], the leader on the
+    /// place of the first CPU (v1 specification §3.3). Cold path: it allocates
+    /// the map once; reading the map does not allocate.
+    ///
+    /// The places are cut from the CPUs of [`Pool::topology`]. `Unpinned`
+    /// yields one unknown domain. `None` when `width` is zero, when the places
+    /// do not resolve, or for [`ProcBind::Auto`], which is resolved by a later
+    /// phase of threadteam-rs#88.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use threadteam::{Pool, ProcBind};
+    ///
+    /// let pool = Pool::builder().threads(1).build()?;
+    /// let map = pool.domain_map(2, ProcBind::Unpinned).unwrap();
+    /// assert_eq!(map.width(), 2);
+    /// assert!(map.participant(0).unwrap().domain.is_unknown());
+    /// # Ok::<(), threadteam::Error>(())
+    /// ```
+    pub fn domain_map(&self, width: usize, proc_bind: ProcBind) -> Option<DomainMap> {
+        if width == 0 {
+            return None;
+        }
+        if proc_bind == ProcBind::Unpinned {
+            return Some(DomainMap::unknown(width));
+        }
+        let policy = proc_bind.policy()?;
+        let topology = self.topology();
+        let mask = topology.cpus();
+        let list = self.levels.places.first()?.resolve(topology, mask).ok()?;
+        let parent = (0..list.len()).find(|&i| list.place(i).contains(&0))?;
+        DomainMap::build(topology, mask, &list, policy, parent, width)
     }
 
     /// The level [`ProcBind::Auto`] tests against

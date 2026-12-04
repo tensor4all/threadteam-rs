@@ -238,6 +238,79 @@ fn a_cancellation_wakes_a_participant_asleep_in_a_barrier() {
     });
 }
 
+/// The grow phase of a reserved section (threadteam-rs#103): each participant
+/// publishes what its own grow produced (its entry, or a failure), all meet at
+/// the one barrier, and every participant then reads every other's result
+/// before it decides to run the consumer or to return. Each must see the
+/// whole phase: a barrier that did not order the writes shows up as a stale
+/// read; a lost wake-up deadlocks. One leader and one member.
+#[test]
+fn the_grow_phase_barrier_publishes_every_entry_before_consumer_code() {
+    model(|| {
+        let barrier = Arc::new(Barrier::new(2));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let sync = Arc::new(Parker::new());
+        // The entries: written (as `Entry::grow` does) before the barrier.
+        let entries = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let failed = Arc::new(AtomicUsize::new(0));
+        let peer = {
+            let (barrier, cancelled, sync, entries, failed) = (
+                barrier.clone(),
+                cancelled.clone(),
+                sync.clone(),
+                entries.clone(),
+                failed.clone(),
+            );
+            thread::spawn(move || {
+                entries[1].store(4096, Ordering::Release);
+                assert!(barrier.arrive(&cancelled, Some(&sync), &mut Waiter::new(0)));
+                assert_eq!(failed.load(Ordering::SeqCst), 0);
+                assert_eq!(entries[0].load(Ordering::Acquire), 4096);
+            })
+        };
+        entries[0].store(4096, Ordering::Release);
+        assert!(barrier.arrive(&cancelled, Some(&sync), &mut Waiter::new(0)));
+        assert_eq!(failed.load(Ordering::SeqCst), 0);
+        assert_eq!(entries[1].load(Ordering::Acquire), 4096);
+        peer.join().unwrap();
+    });
+}
+
+/// A failed grow in one participant is seen by the other after the barrier:
+/// neither runs consumer code.
+#[test]
+fn a_failed_grow_is_seen_by_every_participant_after_the_barrier() {
+    model(|| {
+        let barrier = Arc::new(Barrier::new(2));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let sync = Arc::new(Parker::new());
+        let failed = Arc::new(AtomicUsize::new(0));
+        let ran = Arc::new(AtomicUsize::new(0));
+        let peer = {
+            let (barrier, cancelled, sync, failed, ran) = (
+                barrier.clone(),
+                cancelled.clone(),
+                sync.clone(),
+                failed.clone(),
+                ran.clone(),
+            );
+            thread::spawn(move || {
+                failed.fetch_max(4096, Ordering::SeqCst);
+                assert!(barrier.arrive(&cancelled, Some(&sync), &mut Waiter::new(0)));
+                if failed.load(Ordering::SeqCst) == 0 {
+                    ran.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+        assert!(barrier.arrive(&cancelled, Some(&sync), &mut Waiter::new(0)));
+        if failed.load(Ordering::SeqCst) == 0 {
+            ran.fetch_add(1, Ordering::SeqCst);
+        }
+        peer.join().unwrap();
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+    });
+}
+
 // The submission latch (`sched::submit_wait`): the exact `Latch` code. The
 // waiter frees the shared state as soon as its wait returns, as the caller's
 // frame does.

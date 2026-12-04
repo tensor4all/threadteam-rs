@@ -1097,6 +1097,35 @@ pair again, because `external` hands `S` back (threadteam-rs#54).
 `Pool::pin_skips` counts every root scope that could not be placed, as before.
 The doc-hidden `Pool::leader_moves` counter belonged to the nudge and is gone.
 
+### Team workspace (threadteam-rs#103)
+
+The v1 specification (tensor4all-meta `docs/design/numa-workspace-v1.md`, §4) governs; where the issue text differs, the
+specification wins. A `Team` owns a `WorkspaceStore` (`src/workspace.rs`).
+
+* **Entries.** Grow-only buffers of fresh OS pages, uninitialised, page-aligned: `mmap` on Linux and macOS, page-aligned
+  `std::alloc` elsewhere. The first write decides the node of a page, not an allocator free list. A slot serves one
+  participant; a panel serves the members of one domain of a region.
+* **Keys.** A slot is `(depth, participant, node)`, where the participant is the pool slot of its worker (the root leader
+  is its own id) and `node` the node of its placement now; a panel is `(depth, leader of the region, domain)`. The
+  specification keys slots by `(node, local index)`; this key is equivalent for one region and also makes the entries of
+  concurrent children disjoint by construction (their participants and leaders differ). `depth` counts the live
+  reservations above a region (`WorkspaceReservation::split` / `fork`), so a nested reservation never takes an ancestor's
+  live entry. A participant re-pinned to another node takes another entry; the old one is retained until the cap needs it.
+* **Reserve.** `TeamExec::reserve` runs on the leader: it validates the request, sums the bytes the region's entries need
+  against the cap under one mutex, marks them held and allocates nothing. Warm, it reads each entry's size (no dispatch,
+  no allocation). Over the cap it frees every idle entry (never one held by a live reservation) and retries once.
+* **Grow.** The first section of a reservation whose entries are too small runs, inside the same dispatch and before any
+  consumer code, a grow phase: each participant grows its own slot on its own thread, the participant with
+  `domain_rank == 0` grows its domain's panel, one `Participant::barrier` closes the phase, and a recorded failure
+  returns `WorkspaceError::Alloc` from `run_with` with nobody having run the consumer's closure. The model of that
+  barrier is in `tests/loom_park.rs`.
+* **Cap.** `max(100 MiB, 2 × Σ over the team's domains of L3 bytes + 2 × width × L2 bytes)`, from the pool's `Topology`
+  (sysfs `cache/index*/size`, or `Topology::from_cpu_sets` plus `with_l2_bytes`); an unknown size counts as zero. Under SNC
+  a domain is the L3 cut at the node boundary and each cut reports the whole L3 size, so the sum counts such an L3 once per
+  domain, which only raises the cap.
+* **Not measured.** This project's workers have one NUMA node. The checks are deterministic: injected topologies,
+  recording sections, an injected allocation failure. No node-placement or timing claim is made.
+
 ### Waiting policy
 
 `PoolBuilder::idle_spin` (default 200 ms, may be zero) and `idle_runs_rayon`

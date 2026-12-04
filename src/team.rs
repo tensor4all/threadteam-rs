@@ -218,6 +218,8 @@ pub struct TeamExec<'team> {
     /// The parent placement of a child of `split` or `fork`, and the
     /// participants it took; `None` for a scope.
     pub(crate) origin: Option<Origin>,
+    /// The team's workspace, for a scope that belongs to a [`Team`](crate::Team).
+    pub(crate) ws: Option<crate::workspace::WsCtx<'team>>,
 }
 
 /// How the members of a split are divided.
@@ -390,7 +392,19 @@ impl<'team> TeamExec<'team> {
             lead_node: self.lead_node,
             map: self.map.clone(),
             origin: self.origin.clone(),
+            ws: self.ws,
         }
+    }
+
+    /// [`reborrow`](Self::reborrow) for the children of a reservation: their
+    /// reservations take the next nesting depth, so their entries are
+    /// disjoint from the live ones of this scope.
+    pub(crate) fn reborrow_nested(&mut self) -> TeamExec<'_> {
+        let mut nested = self.reborrow();
+        if let Some(ws) = nested.ws.as_mut() {
+            ws.depth += 1;
+        }
+        nested
     }
 
     /// Runs `f` on the calling thread with its CPU mask widened to the whole
@@ -708,12 +722,17 @@ impl<'team> TeamExec<'team> {
     }
 
     /// This scope's resolved placement.
-    fn resolved(&self) -> &Arc<Resolved> {
+    pub(crate) fn resolved(&self) -> &Arc<Resolved> {
         self.map.get_or_init(|| match (self.awake, &self.origin) {
             (Some(awake), Some(o)) => awake.placer.child(&o.parent, o.start, o.share),
             (Some(awake), None) => awake.placer.unknown(self.size().get()),
             (None, _) => serial_map(),
         })
+    }
+
+    /// A handle on the resolved placement that does not borrow the scope.
+    pub(crate) fn resolved_arc(&self) -> Arc<Resolved> {
+        Arc::clone(self.resolved())
     }
 
     /// This scope, reporting the outermost placement over the explicit mask
@@ -744,7 +763,7 @@ impl<'team> TeamExec<'team> {
         let track = &self.track;
         let _released = track.release();
         let (awake, ids, policy, over) = (self.awake, self.ids, self.policy, self.over);
-        let lead_node = self.lead_node;
+        let (lead_node, ws) = (self.lead_node, self.ws);
         // The parent's placement, looked up here, on the scope's leader.
         let parent = self.awake.map(|_| Arc::clone(self.resolved()));
         split_raw(awake, ids, plan, over, |c, child_ids| {
@@ -776,6 +795,14 @@ impl<'team> TeamExec<'team> {
                         start,
                         share,
                     }
+                }),
+                // Child `c > 0` is led by slot `ids[start - 1]`.
+                ws: ws.map(|w| crate::workspace::WsCtx {
+                    lead_uid: match plan.child(c).0.checked_sub(1) {
+                        Some(lead) if c > 0 => ids.get(lead).map_or(w.lead_uid, |&id| id + 1),
+                        _ => w.lead_uid,
+                    },
+                    ..w
                 }),
             };
             f(c, child);

@@ -236,7 +236,7 @@ impl Pool {
                 Err(reason) => return Err(IntoTeamError { pool: self, reason }),
             };
         // Nothing is pinned here. The acknowledgement scope below places the
-        // members on `S` minus `S[0]` (`pin::PinPlan`) and records `S[0]` in
+        // members on `S` minus `S[0]` (`domain_map::Placer`) and records `S[0]` in
         // `placement`, so the first outermost entry of a token afterwards puts
         // the leader on that one CPU and holds it there until the token drops
         // (`pin::home_pin`, `pin::release`), while the calling thread keeps its

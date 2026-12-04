@@ -110,7 +110,10 @@ fn external(pool: &Pool) {
 /// Every parallel entry of a plain token but `broadcast` (whose Rayon call
 /// collects its jobs into a `Vec`) and `team` (measured by the team-scope
 /// window of the test below), each called once with a budget of three.
-const ENTRIES: [(&str, fn(&Pool)); 7] = [
+/// A named entry.
+type Entry = (&'static str, fn(&Pool));
+
+const ENTRIES: [Entry; 7] = [
     ("fork", fork),
     ("fork_reading_maps", fork_reading_maps),
     ("fork_sized_reading_maps", fork_sized_reading_maps),

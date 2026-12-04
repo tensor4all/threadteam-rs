@@ -104,7 +104,7 @@ pub struct Pool {
 }
 
 /// The per-level placement settings of a pool (threadteam-rs#88 §2, §3, §7).
-/// Read back, and read by a root scope's pin (`pin::PinPlan`).
+/// Read back, and read by a root scope's pin (`domain_map::Placer`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Levels {
     places: Box<[Places]>,
@@ -874,7 +874,7 @@ impl PoolBuilder {
         if self.levels.places.is_empty() || self.levels.proc_bind.is_empty() {
             return Err(Error::EmptyLevelList);
         }
-        if self.pin_participants()
+        if self.pins_by_default()
             && self
                 .costs
                 .unwrap_or_else(DispatchCosts::host_default)
@@ -922,7 +922,7 @@ impl PoolBuilder {
                 self.wait,
                 self.acquire_timeout,
                 self.costs,
-                self.pin_participants(),
+                self.pins_by_default(),
                 self.placer(),
                 self.spin_polls,
             )),
@@ -992,7 +992,7 @@ impl PoolBuilder {
                 self.wait,
                 self.acquire_timeout,
                 self.costs,
-                self.pin_participants(),
+                self.pins_by_default(),
                 self.placer(),
                 self.spin_polls,
             )),
@@ -1004,7 +1004,7 @@ impl PoolBuilder {
 
 impl PoolBuilder {
     /// Whether level 0 of `proc_bind` pins the participants of a root scope.
-    fn pin_participants(&self) -> bool {
+    fn pins_by_default(&self) -> bool {
         self.levels.proc_bind.first() != Some(&ProcBind::Unpinned)
     }
 

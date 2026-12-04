@@ -71,7 +71,7 @@ impl PoolBuilder {
     pub fn thread_name(self, f: impl Fn(usize) -> String + 'static) -> Self;
     pub fn stack_size(self, bytes: usize) -> Self;   // default sized for LU recursion
     pub fn on_start(self, f: impl Fn(usize) + Send + Sync + 'static) -> Self; // e.g. pinning
-    pub fn pin_participants(self, on: bool) -> Self;  // Linux; on by default
+    pub fn proc_bind(self, proc_bind: &[ProcBind]) -> Self; // Linux; pins by default
     pub fn build(self) -> Result<Pool>;
 }
 
@@ -607,9 +607,10 @@ sleep at all in joins and barriers) is in the history of this file.
 
 ### Participant placement (on by default)
 
-`PoolBuilder::pin_participants(bool)` (default **on**; `Pool::pin_participants()`
-reads it back, `Pool::pin_skips()` counts the scopes it could not place) makes a
-root team scope place its participants. It exists because of the measurement in
+The first entry of `PoolBuilder::proc_bind` (default `[Auto, Close]`, which
+pins; `ProcBind::Unpinned` turns placement off; `Pool::proc_bind()` reads it
+back, `Pool::pin_skips()` counts the scopes it could not place) makes a root
+team scope place its participants. It exists because of the measurement in
 tensor4all/faer#107: `qr_factor` f64 512 at 16 threads on
 16 allowed CPUs, 20 processes on broccoli (EPYC 7702P, boost 0, governor
 `performance`), 20 repetitions each.
@@ -693,8 +694,14 @@ leader's **actual** mask `S` (the mask the leader has when the scope opens):
    entry of `PoolBuilder::proc_bind`; `Auto` is resolved by `auto_domain`
    against the partition (all of `S`'s places) and the width.
 3. `places::assign(policy, partition, parent, T, k)` gives participant `k` its
-   place, `parent` being the place holding `S[0]`; participant `k` takes **the
-   first CPU of that place**. So `P[0] = S[0]` always.
+   place, `parent` being the place holding `S[0]`. A place is filled **in
+   ascending CPU order, one participant per CPU** (#88 §4): the `j`-th
+   participant assigned to a place takes its `j`-th CPU. So `P[0] = S[0]`
+   always. A place with fewer CPUs than the participants assigned to it places
+   nobody and counts in `Pool::pin_skips`, as a too-small `S` does; nothing
+   stacks and nothing wraps. Example: `Places::NumaDomains` on two nodes of 48
+   CPUs with `T = 96` gives every CPU one participant, participants `0..48` on
+   the leader's node (`pin::tests::coarse_places_give_one_cpu_per_participant`).
 
 `Unpinned` (pool level 0, or the region's clause) pins nobody; a region clause
 that pins pins even on a pool whose first entry is `Unpinned`. The default
@@ -705,23 +712,50 @@ that node and spreads a wider one, in place of the old always-spread default.
 
 * `Primary` pins like `Close` starting at the leader's place: members keep one
   CPU each and re-binding per region is a non-goal, so `primary` (all `T`
-  participants on one place) cannot be expressed. The place map still reports
-  the parent's place for every participant (one domain, `domain_rank`
-  `0..width-1`). Pinned by `pin::tests::primary_gives_the_cpu_order_of_close`.
-* With places coarser than one CPU and more participants than places,
-  participants of one place share its first CPU. Use one-CPU places or an
-  explicit list when members must not stack.
+  participants on one place) cannot be expressed. The place map reports what is
+  pinned, i.e. the `Close` placement, not the parent's place for every
+  participant. Pinned by
+  `pin::tests::primary_gives_the_cpu_order_and_the_map_of_close`.
 
 Invariants kept: a team never takes a CPU outside `S`; `P[0] = S[0]` (the
 leader's home, the `Team`'s recorded `pin::Home`, `home_pin` and the nested
 placement of threadteam-rs#54/#55 are unchanged); a set smaller than the team
 places nobody and counts in `Pool::pin_skips`.
 
-How it is computed: `pin::PinPlan::placement` runs the above once per placing
-root scope into a stack array (`pin::Placement`) and memoises the last result
-under `(mask, width, clause)`, so a scope on an unchanged mask neither allocates
-nor resolves again; a miss allocates (cold path). Member `k` reads its entry in
-the pin section.
+How it is computed: `domain_map::Placer` resolves the above as one pure
+function of `S`, the pool's `Topology`, the level's places, the clause and the
+width, into a `Resolved`: the CPU of every participant (what the pin section
+pins; member `k` reads its entry) and the region's domain map (what
+`Exec::places` and `TeamExec::places` report). The pin and the map are the same
+value, so they cannot disagree. Resolutions are cached in the pool, keyed by
+those inputs (a bounded list, oldest out first), and the children of a placed
+region in the parent's `Resolved`; a lookup is a read lock, a key comparison
+and an `Arc` clone. A root scope of any width or clause, a fresh token's first
+map read, a `fork` of a placed token and a `split` of a placed scope therefore
+allocate nothing once their inputs have been seen (rule 5:
+`tests/alloc_free.rs`, `tests/team_alloc_free.rs`,
+`tests/domain_map_alloc_free.rs`); only the first resolution of given inputs
+allocates.
+
+**The domain map (threadteam-rs#88, v1 specification §3.3).** Every token and
+scope reports `places()`, `place(p)`, `domains()` (in order of first
+appearance in participant order) and `domain_index(p)`:
+
+* a root scope reports what it pinned; a scope that pinned nobody (pinning
+  off, a mask or place with fewer CPUs than participants, off Linux) reports
+  one `DomainKey::UNKNOWN` domain, as does a serial token and a one-participant
+  region;
+* a plain token reports what a root scope it opens on the calling thread pins
+  (the same lookup, over the calling thread's mask, read once per token);
+* a `Team` token, and a scope that runs on a team's existing placement,
+  reports where the team's last whole-team scope pinned the members (its
+  first `budget` participants);
+* the children of `fork`, `fork_sized` and `split` report the place their
+  parent's assignment gives them at the next level (they select members, they
+  re-bind none).
+
+`dispatch_cost` is **not yet** priced from this map (#88 §6, deferred): a team
+token is priced at its team's last placement, a plain token at one node.
 
 **History and the trade-off of #57.** Until 0.5.1 member `k` took `S[k]`; 0.6
 dealt `S` round-robin over the NUMA nodes (`Spread`) because first touch of a
@@ -792,7 +826,7 @@ and one holds with a bound:
 * *It takes CPUs away from other users of the process.* It can: a placed member
   owns its CPU of `S` while the scope runs. It never takes a CPU outside `S`,
   and a set too small for the team places nobody (below). A pool that shares
-  its CPUs with other work on purpose passes `pin_participants(false)`.
+  its CPUs with other work on purpose passes `proc_bind(&[ProcBind::Unpinned])`.
 
 An unpinned team is not a configuration the tensor4all stack ships, so a default
 of off only gave the stalling configuration to every caller who did not know

@@ -78,9 +78,9 @@ impl Drop for Restrict {
 /// A pool for the placement tests. They check the leader's pin, the members'
 /// pins and their restores against the exact CPUs `S[k]`, so they use
 /// `ProcBind::Close`, whose order does not depend on the host's NUMA nodes.
-/// The default, `Spread`, places identically on a one-node mask; its order is a
-/// pure function tested in `src/pin.rs`, and
-/// `the_default_spread_strategy_places_inside_the_callers_set` covers it here.
+/// The default, `[Auto, Close]`, places identically on a one-node mask; its
+/// order is a pure function tested in `src/pin.rs` and `src/domain_map.rs`, and
+/// `the_default_placement_places_inside_the_callers_set` covers it here.
 fn builder(width: usize, pin: bool) -> threadteam::PoolBuilder {
     Pool::builder()
         .threads(width)
@@ -1804,13 +1804,13 @@ fn a_mask_that_left_the_placement_is_not_narrowed() {
         .expect("a team token opens its scope");
 }
 
-/// The default strategy (`Spread`) on whatever host runs the tests: every
+/// The default placement (`[Auto, Close]`) on whatever host runs the tests: every
 /// participant on its own CPU of the caller's set, the leader on `S[0]`, no
 /// member on `S[0]`, and the members' masks back when the pool is released. On
-/// a host whose mask spans one NUMA node this is also `S[k]`; the round-robin
-/// order on several nodes is checked without the hardware in `src/pin.rs`.
+/// a host whose mask spans one NUMA node this is also `S[k]`; the order on
+/// several nodes is checked without the hardware in `src/pin.rs`.
 #[test]
-fn the_default_spread_strategy_places_inside_the_callers_set() {
+fn the_default_placement_places_inside_the_callers_set() {
     let _w = watchdog();
     let set = own_cpus();
     if set.len() < 2 {
@@ -1850,12 +1850,12 @@ fn the_default_spread_strategy_places_inside_the_callers_set() {
 }
 
 /// The leader and member invariants of the placement under the default
-/// strategy (`Spread`), which the tests above check under `Pack`: the leader
+/// (`[Auto, Close]`), which the tests above check under an explicit `Close`: the leader
 /// keeps `S` between sections and after `into_team`, `TeamExec::external`
 /// widens it to `S` for the call and puts `{S[0]}` back, and every member
 /// restores the mask it saved before it returns its thread to Rayon.
 #[test]
-fn the_default_spread_strategy_keeps_the_leader_and_member_invariants() {
+fn the_default_placement_keeps_the_leader_and_member_invariants() {
     let _w = watchdog();
     let set = own_cpus();
     if set.len() < 3 {

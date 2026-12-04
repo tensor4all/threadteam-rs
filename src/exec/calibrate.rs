@@ -7,7 +7,6 @@ use crate::cost::WidthCosts;
 use crate::error::CalibrationError;
 use crate::policy::WaitOverride;
 use core::num::NonZeroUsize;
-use core::sync::atomic::AtomicUsize;
 use core::time::Duration;
 use std::time::Instant;
 
@@ -277,7 +276,7 @@ impl Exec<'_> {
             // on a team token over that reservation. The scope records its home
             // as a `Team`'s root scope over the whole budget does, so the token's
             // `for_ranges` takes the path of a placed team token.
-            let home = AtomicUsize::new(0);
+            let home = crate::pin::TeamHome::new();
             let top = self.budget;
             self.team_scope(WaitOverride::new(), Some(&home), |team| {
                 let awake = match team.awake {
@@ -301,8 +300,8 @@ impl Exec<'_> {
                     }),
                     _leader: None,
                     proc_bind: None,
-                    map: None,
-                    inherit: None,
+                    map: std::sync::OnceLock::new(),
+                    origin: None,
                 };
                 ladder_anchors(sampler, &mut token, widths, &default, budget)
             })

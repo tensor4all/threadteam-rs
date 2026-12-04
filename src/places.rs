@@ -81,10 +81,10 @@ pub enum ProcBind {
     ///
     /// # Resolution
     ///
-    /// `Auto` is resolved to `Close` or `Spread` when a region's place map is
-    /// built ([`Pool::domain_map`](crate::Pool::domain_map),
-    /// [`Exec::placed`](crate::Exec::placed)); the map then describes the
-    /// concrete binding, never `Auto`. The test uses the pool's
+    /// `Auto` is resolved to `Close` or `Spread` when a region's placement is
+    /// resolved (the CPUs a root scope pins and the map
+    /// [`Exec::places`](crate::Exec::places) reports, one function of both);
+    /// the map then describes the concrete binding, never `Auto`. The test uses the pool's
     /// [`auto_domain`](crate::Pool::auto_domain) (one NUMA node by default,
     /// [`DomainLevel::NumaDomain`]): the *domain* is the set of that level
     /// holding the leader's CPU, and its *capacity* is the number of its CPUs
@@ -93,8 +93,8 @@ pub enum ProcBind {
     ///
     /// - **Outermost level** (a default `Exec::new(&pool, n)` with no clause,
     ///   whose first level is `Auto`): the partition is the whole first place
-    ///   list, i.e. every CPU of the pool's topology, and the leader sits on
-    ///   the first place. A region that fits one domain stays inside it
+    ///   list over the leader's affinity mask `S`, and the leader sits on the
+    ///   place holding `S[0]`. A region that fits one domain stays inside it
     ///   (sharing its cache and memory); a wider one is spread so that every
     ///   domain it needs gets members.
     /// - **Inside a region that already has a concrete clause:** `Auto` does

@@ -2,9 +2,8 @@
 
 use crate::awake::Awake;
 use crate::cost::DispatchCosts;
-use crate::domain_map::DomainMap;
 use crate::error::Error;
-use crate::places::{DomainLevel, Partition, PlaceList, Places, ProcBind};
+use crate::places::{DomainLevel, Places, ProcBind};
 use crate::policy::{Qos, WaitPolicy};
 use crate::topology::Topology;
 use core::fmt;
@@ -222,14 +221,13 @@ impl Pool {
     ///
     /// ```
     /// let pool = threadteam::Pool::builder().threads(1).build()?;
-    /// assert!(!pool.topology().numa_domains().is_empty());
+    /// assert!(pool.topology().node_count() >= 1);
     /// # Ok::<(), threadteam::Error>(())
     /// ```
     pub fn topology(&self) -> &Topology {
-        static HOST: std::sync::OnceLock<Topology> = std::sync::OnceLock::new();
         match &self.topology {
             Some(topology) => topology,
-            None => HOST.get_or_init(Topology::detect),
+            None => detected(),
         }
     }
 
@@ -266,90 +264,6 @@ impl Pool {
         &self.levels.proc_bind
     }
 
-    /// The domain map of a root region of `width` participants placed by
-    /// `proc_bind` over the first level of [`Pool::places`], the leader on the
-    /// place of the first CPU (v1 specification §3.3). Cold path: it allocates
-    /// the map once; reading the map does not allocate.
-    ///
-    /// The places are cut from the CPUs of [`Pool::topology`]. `Unpinned`
-    /// yields one unknown domain. `None` when `width` is zero, when the places
-    /// do not resolve. [`ProcBind::Auto`] is resolved first, by
-    /// [`Pool::auto_domain`], into `Close` or `Spread` over the whole list
-    /// (see its documentation); the map describes that concrete binding.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use threadteam::{Pool, ProcBind};
-    ///
-    /// let pool = Pool::builder().threads(1).build()?;
-    /// let map = pool.domain_map(2, ProcBind::Unpinned).unwrap();
-    /// assert_eq!(map.width(), 2);
-    /// assert!(map.participant(0).unwrap().domain.is_unknown());
-    /// # Ok::<(), threadteam::Error>(())
-    /// ```
-    pub fn domain_map(&self, width: usize, proc_bind: ProcBind) -> Option<DomainMap> {
-        if width == 0 {
-            return None;
-        }
-        if proc_bind == ProcBind::Unpinned {
-            return Some(DomainMap::unknown(width));
-        }
-        let list = self.level_list(0)?;
-        let parent = (0..list.len()).find(|&i| list.place(i).contains(&0))?;
-        self.placed_map(width, proc_bind, 0, &list, list.full(), parent)
-    }
-
-    /// The places of nesting level `depth`: entry `depth` of
-    /// [`Pool::places`], the last entry serving every deeper level.
-    pub(crate) fn level_list(&self, depth: usize) -> Option<Arc<PlaceList>> {
-        let places = &self.levels.places;
-        let kind = places.get(depth).or_else(|| places.last())?;
-        let topology = self.topology();
-        kind.resolve(topology, topology.cpus()).ok().map(Arc::new)
-    }
-
-    /// The `proc_bind` clause of nesting level `depth`, with the same
-    /// last-entry rule.
-    pub(crate) fn level_bind(&self, depth: usize) -> Option<ProcBind> {
-        let binds = &self.levels.proc_bind;
-        binds.get(depth).or_else(|| binds.last()).copied()
-    }
-
-    /// The map of `width` participants placed by `proc_bind` inside
-    /// `partition` of `list` (the places of level `depth`), the parent on
-    /// place `parent`.
-    pub(crate) fn placed_map(
-        &self,
-        width: usize,
-        proc_bind: ProcBind,
-        depth: usize,
-        list: &Arc<PlaceList>,
-        partition: Partition,
-        parent: usize,
-    ) -> Option<DomainMap> {
-        if width == 0 {
-            return None;
-        }
-        if proc_bind == ProcBind::Unpinned {
-            return Some(DomainMap::unknown(width));
-        }
-        let topology = self.topology();
-        let mask = topology.cpus();
-        let policy = proc_bind.resolve(
-            self.levels.auto_domain,
-            topology,
-            mask,
-            list,
-            partition,
-            parent,
-            width,
-        )?;
-        DomainMap::build_in(
-            topology, mask, list, depth, policy, partition, parent, width,
-        )
-    }
-
     /// The level [`ProcBind::Auto`] tests against
     /// ([`PoolBuilder::auto_domain`]; [`DomainLevel::NumaDomain`] by default).
     ///
@@ -366,8 +280,10 @@ impl Pool {
         self.levels.auto_domain
     }
 
-    /// Root team scopes of this pool that placed nobody because the calling
-    /// thread's CPU set had fewer CPUs than the team had participants.
+    /// Root team scopes of this pool that placed nobody because a participant
+    /// would have shared a CPU: the calling thread's CPU set had fewer CPUs
+    /// than the team had participants, or a place (of a coarse
+    /// [`Places`] kind) had fewer CPUs than the participants assigned to it.
     ///
     /// Such a scope runs with the scheduler's placement, as with
     /// a level-0 `ProcBind::Unpinned`; members never wrap around the set
@@ -878,8 +794,10 @@ impl PoolBuilder {
     /// the leader on `S[0]`, one CPU of `S` per participant, nothing wraps (a
     /// set smaller than the team places nobody and counts in
     /// [`Pool::pin_skips`]). The CPU order is the place assignment of the
-    /// clause over `S` and the first entry of [`PoolBuilder::places`]:
-    /// participant `k` takes the first CPU of the place it is assigned.
+    /// clause over `S` and the first entry of [`PoolBuilder::places`]: a
+    /// place is filled in ascending CPU order, one participant per CPU, and a
+    /// place with fewer CPUs than its participants places nobody (counted in
+    /// [`Pool::pin_skips`] too).
     /// [`ProcBind::Primary`] pins like [`ProcBind::Close`] from the leader's
     /// place (members keep one CPU each; see `docs/design/placement.md`,
     /// "Divergences"). An [`Exec::proc_bind`](crate::Exec::proc_bind) clause
@@ -1005,7 +923,7 @@ impl PoolBuilder {
                 self.acquire_timeout,
                 self.costs,
                 self.pin_participants(),
-                self.pin_plan(),
+                self.placer(),
                 self.spin_polls,
             )),
             topology: self.topology.map(Box::new),
@@ -1075,7 +993,7 @@ impl PoolBuilder {
                 self.acquire_timeout,
                 self.costs,
                 self.pin_participants(),
-                self.pin_plan(),
+                self.placer(),
                 self.spin_polls,
             )),
             topology: self.topology.map(Box::new),
@@ -1090,29 +1008,23 @@ impl PoolBuilder {
         self.levels.proc_bind.first() != Some(&ProcBind::Unpinned)
     }
 
-    /// What a root scope places by: the pool's topology, the first entry of
-    /// `places` and of `proc_bind`, and `auto_domain`.
-    fn pin_plan(&self) -> crate::pin::PinPlan {
-        static HOST: std::sync::OnceLock<Topology> = std::sync::OnceLock::new();
-        let topology = self
-            .topology
-            .clone()
-            .unwrap_or_else(|| HOST.get_or_init(Topology::detect).clone());
-        crate::pin::PinPlan::new(
+    /// How the pool's regions are placed: its topology, the per-level
+    /// `places` and `proc_bind` entries, and `auto_domain`.
+    fn placer(&self) -> crate::domain_map::Placer {
+        let topology = self.topology.clone().unwrap_or_else(|| detected().clone());
+        crate::domain_map::Placer::new(
             topology,
-            self.levels
-                .places
-                .first()
-                .cloned()
-                .unwrap_or(Places::Threads),
-            self.levels
-                .proc_bind
-                .first()
-                .copied()
-                .unwrap_or(ProcBind::Auto),
+            &self.levels.places,
+            &self.levels.proc_bind,
             self.levels.auto_domain,
         )
     }
+}
+
+/// The host's topology, detected once per process.
+fn detected() -> &'static Topology {
+    static HOST: std::sync::OnceLock<Topology> = std::sync::OnceLock::new();
+    HOST.get_or_init(Topology::detect)
 }
 
 impl fmt::Debug for PoolBuilder {

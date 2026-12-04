@@ -32,17 +32,20 @@
 //!   [`widened`] (`TeamExec::external`) or drop the token first. `into_team` pins
 //!   nothing, so the creating thread keeps `S` for the vendor code that builds a
 //!   pool right there (threadteam-rs#52, tenferro-rs `PERFORMANCE_TIPS.md`).
-//! * **Member `k >= 1` pins itself onto `P[k]`**, the first CPU of the place
-//!   that `places::assign` gives participant `k` over `S`, under the region's
-//!   `proc_bind` clause (else the pool's first entry) and the pool's first
-//!   `places` entry ([`PinPlan`]). `P[0]` is always `S[0]`, the leader's home.
+//! * **Member `k >= 1` pins itself onto `P[k]`**: the `j`-th participant that
+//!   `places::assign` puts on a place, over `S`, takes that place's `j`-th CPU
+//!   in ascending order, under the region's `proc_bind` clause (else the
+//!   pool's first entry) and the pool's first `places` entry
+//!   ([`Placer`](crate::domain_map::Placer)). `P[0]` is always `S[0]`, the
+//!   leader's home.
 //!   With the default `[Auto, Close]` over one-CPU places a team that fits one
 //!   NUMA node stays on it (`Close`), a wider one is spread (`Spread`).
 //!   `Primary` pins like `Close` from the leader's place. A member saves its
 //!   previous mask in its own slot and restores it itself before it stops being
 //!   reserved.
-//! * **No wrapping.** When `S` has fewer CPUs than the team has participants
-//!   nothing is pinned (today's unpinned placement), the members of a persistent
+//! * **No wrapping.** When `S` has fewer CPUs than the team has participants,
+//!   or a place has fewer CPUs than the participants assigned to it, nothing is
+//!   pinned (today's unpinned placement), the members of a persistent
 //!   team that an earlier scope pinned restore their own masks, and the skip is
 //!   counted ([`Pool::pin_skips`](crate::Pool::pin_skips)). Wrapping would stack
 //!   two members on one CPU, which is worse than leaving them to the scheduler.
@@ -51,9 +54,10 @@
 //! `sched_setaffinity(0, ...)`, so no thread ever changes another thread's
 //! placement and there is no thread-id bookkeeping. Linux only: on other
 //! targets the option is accepted and does nothing. Nothing on a scope's path
-//! allocates: the masks are `cpu_set_t` values on the stack and the placement
-//! order is a stack array the leader computes once per distinct mask (a cache
-//! miss allocates). The node map for the multi-node cost term is read from sysfs
+//! allocates once the placement has been seen: the masks are `cpu_set_t`
+//! values on the stack and the placement order is resolved once per distinct
+//! input and cached in the pool ([`Placer`](crate::domain_map::Placer)), where
+//! the domain map is read from too. The node map for the multi-node cost term is read from sysfs
 //! once per process ([`host_topology`]).
 //!
 //! **A mask is not a provider's thread count.** Widening the leader to `S`
@@ -69,14 +73,14 @@
 //! from the pool ([`PoolBuilder::places`](crate::PoolBuilder::places),
 //! [`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind)) or from an
 //! [`Exec::proc_bind`](crate::Exec::proc_bind) clause, classified by the pool's
-//! [`Topology`](crate::Topology). The order `P` is computed by the leader once
-//! per placing root scope ([`PinPlan::placement`], memoised on the leader's
-//! mask); the sections inside a scope, and the sections a `Team` token
+//! [`Topology`](crate::Topology). The order `P` is looked up by the leader once
+//! per placing root scope (resolved once per distinct leader mask, clause and
+//! width, and cached in the pool); the sections inside a scope, and the sections a `Team` token
 //! dispatches without a scope, never recompute it: the members keep the CPUs
 //! that scope gave them. A coarser place than one CPU (`NumaDomains`, ...)
-//! gives its participants the place's first CPU, so more participants than
-//! places share CPUs; use one-CPU places or an explicit [`Places::List`](crate::Places::List)
-//! when members must not stack. The NUMA effect is **not verified on this
+//! is filled in ascending CPU order, one participant per CPU (#88 §4), so
+//! members never stack; a place with fewer CPUs than its participants places
+//! nobody, as a too-small `S` does. The NUMA effect is **not verified on this
 //! project's hosts**, which all have one NUMA node.
 //!
 //! The same CPU set decides whether a root scope is *oversubscribed* (see
@@ -395,134 +399,78 @@ fn parse_cpulist(list: &str) -> Vec<usize> {
 }
 
 /// The placement of one root scope: participant `k`'s CPU, for every
-/// participant. Computed by the leader ([`PinPlan::placement`]) and read by
-/// each member in the pin section.
-#[derive(Clone)]
-pub(crate) struct Placement {
-    cpus: [u16; MAX_CPUS],
-    len: usize,
-}
+/// participant, borrowed from the scope's resolved placement
+/// ([`Resolved`](crate::domain_map::Resolved), the same value its domain map
+/// is read from). Read by each member in the pin section.
+#[derive(Clone, Copy)]
+pub(crate) struct Placement<'a>(pub(crate) &'a [u16]);
 
-impl Placement {
+impl Placement<'_> {
     /// Participant `k`'s CPU, `None` past the placement (never wraps).
     pub(crate) fn get(&self, k: usize) -> Option<usize> {
-        (k < self.len).then(|| usize::from(self.cpus[k]))
+        self.0.get(k).map(|&c| usize::from(c))
     }
 }
 
-/// What a pool needs to turn the leader's mask into a CPU order: the pool's
-/// [`Topology`](crate::Topology), the places of its first nesting level, the
-/// first `proc_bind` entry, and the `auto_domain` level. The CPU order of a
-/// root scope is the place assignment of `places::assign` over the leader's
-/// actual mask (`Places::resolve`), participant `k` taking the first CPU of
-/// its assigned place. There is no second placement rule.
-///
-/// The last placement is memoised under `(mask, participants, bind)`, so a
-/// scope on an unchanged mask neither allocates nor resolves the places again.
-pub(crate) struct PinPlan {
-    topology: crate::Topology,
-    places: crate::Places,
-    pub(crate) bind: crate::ProcBind,
-    auto_domain: crate::DomainLevel,
-    last: std::sync::Mutex<Option<Memo>>,
+/// What a [`Team`](crate::Team) knows of its members' placement: the
+/// [`Home`] its sections send the leader to and the resolved placement of the
+/// last root scope over the whole team, which the team's tokens and scopes
+/// report as their map. Written by those scopes only.
+pub(crate) struct TeamHome {
+    home: core::sync::atomic::AtomicUsize,
+    map: std::sync::Mutex<Option<std::sync::Arc<crate::domain_map::Resolved>>>,
 }
 
-struct Memo {
-    mask: Vec<u16>,
-    participants: usize,
-    bind: crate::ProcBind,
-    placement: Option<Placement>,
-}
-
-impl PinPlan {
-    pub(crate) fn new(
-        topology: crate::Topology,
-        places: crate::Places,
-        bind: crate::ProcBind,
-        auto_domain: crate::DomainLevel,
-    ) -> PinPlan {
-        PinPlan {
-            topology,
-            places,
-            bind,
-            auto_domain,
-            last: std::sync::Mutex::new(None),
+impl TeamHome {
+    pub(crate) const fn new() -> TeamHome {
+        TeamHome {
+            home: core::sync::atomic::AtomicUsize::new(0),
+            map: std::sync::Mutex::new(None),
         }
     }
 
-    /// The placement of `participants` participants on `set` under `bind`;
-    /// `None` when `bind` is `Unpinned` or the places do not resolve over
-    /// `set` (the scope then places nobody).
-    pub(crate) fn placement(
-        &self,
-        set: &CpuMask,
-        bind: crate::ProcBind,
-        participants: usize,
-    ) -> Option<Placement> {
-        let mut buf = [0u16; MAX_CPUS];
-        let m = cpus(set, &mut buf);
-        let mask = &buf[..m];
-        let mut last = self
-            .last
+    /// The team's [`Home`]: `0` when its members are not placed.
+    pub(crate) fn home(&self) -> Home {
+        self.home.load(Ordering::Relaxed)
+    }
+
+    /// The placement the members are pinned by; `None` when they are not.
+    pub(crate) fn map(&self) -> Option<std::sync::Arc<crate::domain_map::Resolved>> {
+        self.map
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(memo) = last.as_ref() {
-            if memo.participants == participants && memo.bind == bind && memo.mask == mask {
-                return memo.placement.clone();
-            }
-        }
-        let placement = self.compute(mask, bind, participants);
-        *last = Some(Memo {
-            mask: mask.to_vec(),
-            participants,
-            bind,
-            placement: placement.clone(),
-        });
-        placement
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
-    fn compute(
-        &self,
-        mask: &[u16],
-        bind: crate::ProcBind,
-        participants: usize,
-    ) -> Option<Placement> {
-        use crate::places::{assign, Policy};
-        if bind == crate::ProcBind::Unpinned || mask.is_empty() {
-            return None;
-        }
-        let ids: Vec<usize> = mask.iter().map(|&c| usize::from(c)).collect();
-        let list = self.places.resolve(&self.topology, &ids).ok()?;
-        let partition = list.full();
-        // The leader sits on `S[0]`, position 0 of the mask.
-        let parent = (0..list.len()).find(|&i| list.place(i).contains(&0))?;
-        let width = participants.min(MAX_CPUS);
-        // `Primary` collapses to `Close` from the leader's place: members keep
-        // one CPU each (docs/design/placement.md, "Divergences").
-        let policy = match bind.resolve(
-            self.auto_domain,
-            &self.topology,
-            &ids,
-            &list,
-            partition,
-            parent,
-            width,
-        ) {
-            Some(Policy::Primary) | None => Policy::Close,
-            Some(policy) => policy,
-        };
-        let mut placement = Placement {
-            cpus: [0; MAX_CPUS],
-            len: 0,
-        };
-        for k in 0..width {
-            let assigned = assign(policy, partition, parent, width, k)?;
-            let first = *list.place(assigned.place).first()?;
-            placement.cpus[k] = mask[first];
-            placement.len += 1;
-        }
-        Some(placement)
+    /// Records a root scope's placement: `None` when it placed nobody.
+    pub(crate) fn set(&self, placed: Option<&std::sync::Arc<crate::domain_map::Resolved>>) {
+        let home = placed
+            .and_then(|r| match r.pin() {
+                crate::domain_map::Pin::Cpus(cpus) => Some(home_of(&Placement(cpus))),
+                _ => None,
+            })
+            .unwrap_or(0);
+        *self
+            .map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            placed.filter(|_| home != 0).cloned();
+        self.home.store(home, Ordering::Relaxed);
     }
+}
+
+/// The calling thread's affinity mask as a placement key: the `S` a root
+/// scope of a plain token entered here would place its participants in.
+/// `None` off Linux or when the mask cannot be read.
+pub(crate) fn region_mask() -> Option<crate::domain_map::MaskKey> {
+    read_here().map(|set| mask_key(&set))
+}
+
+/// `set` as a placement key.
+pub(crate) fn mask_key(set: &CpuMask) -> crate::domain_map::MaskKey {
+    let mut buf = [0u16; MAX_CPUS];
+    let n = cpus(set, &mut buf);
+    crate::domain_map::MaskKey::from_cpus(buf[..n].iter().map(|&c| usize::from(c)))
 }
 
 /// What a placed root scope remembers about its leader thread: the whole set
@@ -1012,31 +960,50 @@ mod tests {
         assert!(spans_nodes([NO_NODE, 2, NO_NODE, 3]));
     }
 
-    fn plan(places: crate::Places) -> PinPlan {
-        let nodes = vec![(0, vec![0, 1, 2, 3]), (1, vec![4, 5, 6, 7])];
+    fn plan_on(
+        nodes: Vec<(usize, Vec<usize>)>,
+        places: crate::Places,
+    ) -> crate::domain_map::Placer {
         let topology = crate::Topology::from_sets(None, Some(nodes), None, None).unwrap();
-        PinPlan::new(
+        crate::domain_map::Placer::new(
             topology,
-            places,
-            crate::ProcBind::Close,
+            &[places],
+            &[crate::ProcBind::Close],
             crate::DomainLevel::NumaDomain,
         )
     }
 
-    fn order_of(plan: &PinPlan, bind: crate::ProcBind, n: usize) -> Vec<usize> {
-        let mask: Vec<u16> = (0..8).collect();
-        let placement = plan.compute(&mask, bind, n).expect("a placement");
-        (0..n).map(|k| placement.get(k).unwrap()).collect()
+    fn plan(places: crate::Places) -> crate::domain_map::Placer {
+        plan_on(vec![(0, vec![0, 1, 2, 3]), (1, vec![4, 5, 6, 7])], places)
+    }
+
+    fn pinned(r: &crate::domain_map::Resolved) -> Vec<usize> {
+        match r.pin() {
+            crate::domain_map::Pin::Cpus(c) => c.iter().map(|&c| usize::from(c)).collect(),
+            other => panic!("expected a placement, got {other:?}"),
+        }
+    }
+
+    fn order_of(plan: &crate::domain_map::Placer, bind: crate::ProcBind, n: usize) -> Vec<usize> {
+        let mask: Vec<usize> = (0..8).collect();
+        pinned(&plan.root_on(&mask, bind, n))
     }
 
     /// `Primary` places like `Close` from the leader's place (the documented
     /// divergence): one CPU per member, never T participants on one place.
+    /// The map reports what is pinned.
     #[test]
-    fn primary_gives_the_cpu_order_of_close() {
+    fn primary_gives_the_cpu_order_and_the_map_of_close() {
         use crate::ProcBind::{Close, Primary};
         let plan = plan(crate::Places::Threads);
         assert_eq!(order_of(&plan, Primary, 4), order_of(&plan, Close, 4));
         assert_eq!(order_of(&plan, Primary, 4), [0, 1, 2, 3]);
+        let mask: Vec<usize> = (0..8).collect();
+        let primary = plan.root_on(&mask, Primary, 6);
+        let close = plan.root_on(&mask, Close, 6);
+        assert_eq!(primary.places(), close.places());
+        // Six members on one-CPU places span both nodes, and the map says so.
+        assert_eq!(primary.domains().len(), 2);
     }
 
     /// An explicit `Places::List` decides the order, not the host topology.
@@ -1045,6 +1012,51 @@ mod tests {
         let list = crate::Places::List(vec![vec![0], vec![2], vec![1], vec![3]]);
         let plan = plan(list);
         assert_eq!(order_of(&plan, crate::ProcBind::Close, 4), [0, 2, 1, 3]);
+    }
+
+    /// A coarse place is filled in ascending CPU order, one participant per
+    /// CPU (#88 §4): `NumaDomains` on two nodes of 48 CPUs with `T = 96`
+    /// gives every CPU one participant, the first 48 on the leader's node.
+    #[test]
+    fn coarse_places_give_one_cpu_per_participant() {
+        use crate::ProcBind::{Close, Spread};
+        let nodes = vec![(0, (0..48).collect()), (1, (48..96).collect())];
+        let plan = plan_on(nodes, crate::Places::NumaDomains);
+        let mask: Vec<usize> = (0..96).collect();
+        for bind in [Close, Spread] {
+            let r = plan.root_on(&mask, bind, 96);
+            assert_eq!(pinned(&r), (0..96).collect::<Vec<_>>(), "{bind:?}");
+            assert_eq!(r.domains().len(), 2);
+            assert!(r.places().iter().all(|p| p.domain_width == 48));
+            // T > P: four participants on two nodes, two consecutive ones each.
+            assert_eq!(pinned(&plan.root_on(&mask, bind, 4)), [0, 1, 48, 49]);
+            // One participant more than a place holds: nothing is pinned and
+            // the map is unknown.
+            let over = plan.root_on(&mask, bind, 97);
+            assert_eq!(over.pin(), &crate::domain_map::Pin::TooFew);
+            assert_eq!(over.domains(), &[crate::DomainKey::UNKNOWN]);
+        }
+    }
+
+    /// The map is resolved over the leader's actual mask: a mask that is the
+    /// second node only (positions are not OS ids) places, and reports, the
+    /// participants on that node, not on the machine's first CPUs.
+    #[test]
+    fn the_map_follows_the_leaders_mask() {
+        let plan = plan(crate::Places::Threads);
+        let second: Vec<usize> = (4..8).collect();
+        let first: Vec<usize> = (0..4).collect();
+        let on_second = plan.root_on(&second, crate::ProcBind::Close, 4);
+        let on_first = plan.root_on(&first, crate::ProcBind::Close, 4);
+        assert_eq!(pinned(&on_second), [4, 5, 6, 7]);
+        assert_eq!(on_second.domains().len(), 1);
+        assert_eq!(on_first.domains().len(), 1);
+        assert_ne!(on_second.domains(), on_first.domains());
+        assert_ne!(on_second.places()[0].node, on_first.places()[0].node);
+        // A mask smaller than the region pins nobody, and the map is unknown.
+        let small = plan.root_on(&second, crate::ProcBind::Close, 5);
+        assert_eq!(small.pin(), &crate::domain_map::Pin::TooFew);
+        assert!(small.places().iter().all(|p| p.domain.is_unknown()));
     }
 
     #[test]

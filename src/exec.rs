@@ -7,9 +7,9 @@ use crate::cost::{
     pays_at, section_cost, width_for_by, width_for_split_by, DispatchKind, SplitCost, TransferRate,
     WidthCosts,
 };
-use crate::domain_map::{DomainKey, DomainMap, ParticipantPlace};
+use crate::domain_map::{serial_map, DomainKey, ParticipantPlace, Pin, Resolved};
 use crate::error::{Error, Refused};
-use crate::places::{inherit_partition, Partition, PlaceList, ProcBind};
+use crate::places::ProcBind;
 use crate::policy::{WaitOverride, WaitPolicy};
 use crate::pool::Pool;
 use crate::reserve::LeaderGuard;
@@ -22,7 +22,7 @@ use core::num::NonZeroUsize;
 use core::ops::Range;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 mod calibrate;
 
@@ -125,96 +125,27 @@ pub struct Exec<'p> {
     /// Held by the root token of a `Team`: one leader at a time.
     _leader: Option<LeaderGuard<'p>>,
     /// The `proc_bind` clause of this region ([`Exec::proc_bind`]); `None`
-    /// takes the pool's entry for the region's level. [`Exec::placed`] reads
-    /// it for this region's map, and `fork`, `fork_sized` and
-    /// [`TeamExec::split`] take the pool's entry for the next level for their
-    /// children (threadteam-rs#88).
+    /// takes the pool's entry for the region's level. The region's map reads
+    /// it; `fork`, `fork_sized` and [`TeamExec::split`] take the pool's entry
+    /// for the next level for their children (threadteam-rs#88).
     proc_bind: Option<ProcBind>,
-    /// The place map of this region ([`Exec::placed`]), built once; `None`
-    /// until then. Shared by `reborrow`; dropped by `fork`, `limit` (when it
-    /// narrows) and `proc_bind`, which would make it disagree with the region.
-    map: Option<Arc<DomainMap>>,
-    /// Where this region sits in its parent's placement: set on the children
-    /// of a placed region (`fork`, `fork_sized`, `TeamExec::split`), `None` at the outermost
-    /// level. [`Exec::placed`] reads it, so a child places inside what its
-    /// parent's assignment left it.
-    inherit: Option<Inherit>,
+    /// The resolved placement of this region ([`Exec::places`]), looked up
+    /// on the first read (or the first `fork`). Shared by `reborrow`; emptied
+    /// by a narrowing `limit` and by `proc_bind`, which change its inputs.
+    map: OnceLock<Arc<Resolved>>,
+    /// The parent placement of a child of `fork` or `fork_sized`, and the
+    /// participants of the parent this child took; `None` at the outermost
+    /// level.
+    origin: Option<Origin>,
 }
 
-/// The partition and parent place a child region inherits, in the places of
-/// its own nesting level (`depth`).
+/// Where a child region sits in its parent's placement: the parent's resolved
+/// placement and the participants `start..start + share` the child took.
 #[derive(Clone)]
-pub(crate) struct Inherit {
-    pub(crate) depth: usize,
-    pub(crate) list: Arc<PlaceList>,
-    pub(crate) partition: Partition,
-    pub(crate) parent: usize,
-}
-
-/// The place map of the region a team scope was opened on, and what that
-/// region inherited: what the children of `TeamExec::split` place from.
-#[derive(Clone)]
-pub(crate) struct TeamPlace<'p> {
-    pub(crate) pool: &'p Pool,
-    pub(crate) map: Arc<DomainMap>,
-    /// Read by tests; a placed `TeamExec` would place from it.
-    #[cfg_attr(not(all(test, feature = "parallel")), allow(dead_code))]
-    pub(crate) inherit: Option<Inherit>,
-}
-
-/// The place map and inheritance of the child region that takes slots
-/// `start..start + share` of this region, `None`s when this region has no
-/// map. The child's participants are the parent's participants
-/// `start..start + share`: it is led by participant `start`, so it sits on
-/// that participant's place, and inherits the hull of the partitions those
-/// participants inherited (the whole partition under `Close` and `Primary`,
-/// the participants' domains under `Spread`), cut in the places of the next
-/// level `next`. Its clause is the pool's entry for that level.
-pub(crate) fn child_placement(
-    pool: Option<&Pool>,
-    map: Option<&DomainMap>,
-    next: Option<&Arc<PlaceList>>,
-    start: usize,
-    share: usize,
-) -> (Option<Arc<DomainMap>>, Option<Inherit>) {
-    let (Some(pool), Some(region), Some(next)) = (pool, map.and_then(|m| m.region()), next) else {
-        return (None, None);
-    };
-    let Some(members) = region.assigns.get(start..start + share) else {
-        return (None, None);
-    };
-    let Some((partition, parent)) = inherit_partition(
-        &region.list,
-        next,
-        members.iter().map(|a| a.partition),
-        members[0].place,
-    ) else {
-        return (None, None);
-    };
-    let depth = region.depth + 1;
-    let map = pool
-        .level_bind(depth)
-        .and_then(|bind| pool.placed_map(share, bind, depth, next, partition, parent))
-        .map(Arc::new);
-    let inherit = Inherit {
-        depth,
-        list: Arc::clone(next),
-        partition,
-        parent,
-    };
-    (map, Some(inherit))
-}
-
-/// The place list of the level below the region of `map`, resolved once for
-/// every child of a split.
-pub(crate) fn next_level_list(
-    pool: Option<&Pool>,
-    map: Option<&DomainMap>,
-) -> Option<Arc<PlaceList>> {
-    match (pool, map.and_then(|m| m.region())) {
-        (Some(pool), Some(region)) => pool.level_list(region.depth + 1),
-        _ => None,
-    }
+pub(crate) struct Origin {
+    pub(crate) parent: Arc<Resolved>,
+    pub(crate) start: usize,
+    pub(crate) share: usize,
 }
 
 /// The reserved members a token may dispatch to; `ids.len() + 1 == budget`.
@@ -236,7 +167,7 @@ pub(crate) struct TeamAuth<'p> {
     /// each reborrowed scope, so the leader goes home (`pin::home_pin`). `None`
     /// on a child that a member leads, whose leader must keep the CPU its own
     /// share was given.
-    pub(crate) placement: Option<&'p AtomicUsize>,
+    pub(crate) placement: Option<&'p crate::pin::TeamHome>,
     /// The NUMA node of the leader of a token whose `placement` is `None` (a
     /// child that a member leads): that member's recorded node, captured when
     /// the child is made (`pin::NO_NODE` if unknown). A token with a
@@ -257,7 +188,7 @@ impl TeamAuth<'_> {
     pub(crate) fn lead(&self) -> u16 {
         match self.placement {
             Some(home) => home
-                .load(Ordering::Relaxed)
+                .home()
                 .checked_sub(1)
                 .map_or(crate::pin::NO_NODE, crate::pin::node_of),
             None => self.lead_node,
@@ -295,8 +226,8 @@ impl Exec<'static> {
             team: None,
             _leader: None,
             proc_bind: None,
-            map: None,
-            inherit: None,
+            map: OnceLock::new(),
+            origin: None,
         }
     }
 }
@@ -331,8 +262,8 @@ impl<'p> Exec<'p> {
             team: None,
             _leader: None,
             proc_bind: None,
-            map: None,
-            inherit: None,
+            map: OnceLock::new(),
+            origin: None,
         })
     }
 
@@ -351,8 +282,8 @@ impl<'p> Exec<'p> {
             team: Some(auth),
             _leader: Some(guard),
             proc_bind: None,
-            map: None,
-            inherit: None,
+            map: OnceLock::new(),
+            origin: None,
         }
     }
 
@@ -576,7 +507,7 @@ impl<'p> Exec<'p> {
         let map = if budget == self.budget {
             self.map
         } else {
-            None
+            OnceLock::new()
         };
         Exec {
             budget,
@@ -596,7 +527,7 @@ impl<'p> Exec<'p> {
     /// scope the token opens. A [`reborrow`](Exec::reborrow) keeps the clause;
     /// the children of [`fork`](Exec::fork) do not.
     ///
-    /// The clause drives the place map ([`Exec::placed`]) and the CPUs a root
+    /// The clause drives the place map ([`Exec::places`]) and the CPUs a root
     /// team scope of this token pins its members to; it replaces the pool's
     /// level-0 entry of
     /// [`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind) for that scope
@@ -616,7 +547,7 @@ impl<'p> Exec<'p> {
     pub fn proc_bind(self, proc_bind: ProcBind) -> Exec<'p> {
         Exec {
             proc_bind: Some(proc_bind),
-            map: None,
+            map: OnceLock::new(),
             ..self
         }
     }
@@ -628,29 +559,39 @@ impl<'p> Exec<'p> {
         self.proc_bind
     }
 
-    /// Resolves this region's placement and attaches its place map: the
-    /// participants (`budget` of them) are assigned by the region's
-    /// `proc_bind` clause ([`Exec::proc_bind`], else the pool's first-level
-    /// entry), the leader on the first place, and the map is built once, here,
-    /// from the places that assignment used ([`Pool::domain_map`]). Cold path:
-    /// it allocates; reading the map afterwards does not.
+    /// The place of every participant of this region, in participant order;
+    /// `len() == budget()` (v1 specification §3.3).
     ///
-    /// The token carries no map (and [`Exec::participant`] returns `None`)
-    /// when there is no pool or the places do not resolve. A region with no
-    /// clause under the default `[Auto, Close]` gets a map: [`ProcBind::Auto`]
-    /// is resolved to `Close` or `Spread` by the pool's `auto_domain`.
+    /// The map says where the region's participants are pinned. It is
+    /// resolved on the first read (or the first [`fork`](Exec::fork)) by the
+    /// same function a root team scope pins its members by: over the calling
+    /// thread's affinity mask `S`, the pool's [`Topology`](crate::Topology),
+    /// the first entry of [`Pool::places`], and the region's `proc_bind`
+    /// clause ([`Exec::proc_bind`], else the pool's first entry;
+    /// [`ProcBind::Auto`] reports the value it resolves to, [`ProcBind::Primary`]
+    /// reports `Close`, as it is pinned). Resolutions are cached in the pool,
+    /// so the first read of a fresh token allocates nothing once the same
+    /// inputs have been seen; later reads are a field access.
     ///
-    /// The children of a placed region ([`fork`](Exec::fork),
-    /// [`fork_sized`](Exec::fork_sized)) carry a map of their own, built when
-    /// they are created (it allocates, once per child; a region never placed
-    /// pays nothing): the child is led by the parent's participant at its first
-    /// slot, sits on that participant's place, and places its participants
-    /// inside the partition the parent's assignment left those participants
-    /// (under `Spread` their domains, under `Close` and `Primary` the whole
-    /// partition), with the pool's entry for the next nesting level as its
-    /// clause. Calling `placed` on a child again, after
-    /// [`proc_bind`](Exec::proc_bind) or a narrowing [`limit`](Exec::limit),
-    /// rebuilds the map inside the same inherited partition.
+    /// * A token of a [`Team`](crate::Team) reports where the team's members
+    ///   are pinned (the last root scope over the whole team), its first
+    ///   `budget()` participants; its clause takes effect at that team's next
+    ///   whole-team scope.
+    /// * A token of a plain pool reports what a root team scope it opens here
+    ///   pins (its `fork` and `for_ranges` tasks run on pool workers it does
+    ///   not pin).
+    /// * The children of [`fork`](Exec::fork) and
+    ///   [`fork_sized`](Exec::fork_sized) report the place their parent's
+    ///   placement gives them: led by the parent's participant at their first
+    ///   slot, placed by the pool's next-level entry inside the partition the
+    ///   parent's assignment left those participants (under `Spread` their
+    ///   domains, under `Close` the whole partition). A child re-binds no
+    ///   thread.
+    /// * A region placed nowhere (pinning off, a mask or a place with fewer
+    ///   CPUs than participants, one participant at the outermost level, a
+    ///   serial token, off Linux) reports one domain,
+    ///   [`DomainKey::UNKNOWN`], with `domain_rank = p` and
+    ///   `domain_width = budget()`.
     ///
     /// # Examples
     ///
@@ -658,62 +599,92 @@ impl<'p> Exec<'p> {
     /// use threadteam::{Exec, Pool, ProcBind};
     ///
     /// let pool = Pool::builder().threads(2).build()?;
-    /// let exec = Exec::new(&pool, 2)?.proc_bind(ProcBind::Unpinned).placed();
-    /// // Without the `parallel` feature the pool has width 1.
-    /// let last = pool.width().get().min(2) - 1;
-    /// assert_eq!(exec.participant(last).unwrap().domain_rank, last);
-    /// assert_eq!(exec.domains().len(), 1);
+    /// let exec = Exec::new(&pool, 2)?.proc_bind(ProcBind::Unpinned);
+    /// assert_eq!(exec.places().len(), exec.budget().get());
+    /// assert_eq!(exec.domains(), &[threadteam::DomainKey::UNKNOWN]);
+    /// assert_eq!(Exec::serial().place(0).unwrap().domain_width, 1);
     /// # Ok::<(), threadteam::Error>(())
     /// ```
-    pub fn placed(self) -> Exec<'p> {
-        let map = self.pool.and_then(|pool| {
-            let depth = self.inherit.as_ref().map_or(0, |i| i.depth);
-            let bind = self.proc_bind.or_else(|| pool.level_bind(depth))?;
-            match &self.inherit {
-                Some(i) => pool.placed_map(
-                    self.budget.get(),
-                    bind,
-                    i.depth,
-                    &i.list,
-                    i.partition,
-                    i.parent,
+    pub fn places(&self) -> &[ParticipantPlace] {
+        self.resolved().places()
+    }
+
+    /// The place of participant `p`; `None` when `p >= budget()`. See
+    /// [`places`](Exec::places).
+    pub fn place(&self, p: usize) -> Option<ParticipantPlace> {
+        self.places().get(p).copied()
+    }
+
+    /// The region's distinct domains, in order of first appearance in
+    /// participant order; never empty (a region placed nowhere has
+    /// [`DomainKey::UNKNOWN`]). Kernels index per-domain storage by position
+    /// here. See [`places`](Exec::places).
+    pub fn domains(&self) -> &[DomainKey] {
+        self.resolved().domains()
+    }
+
+    /// The index of participant `p`'s domain in [`domains`](Exec::domains);
+    /// `None` when `p >= budget()`.
+    pub fn domain_index(&self, p: usize) -> Option<usize> {
+        self.resolved().domain_index(p)
+    }
+
+    /// This region's resolved placement, looked up once.
+    fn resolved(&self) -> &Arc<Resolved> {
+        self.map.get_or_init(|| self.resolve())
+    }
+
+    /// Looks this region's placement up (see [`places`](Exec::places)).
+    fn resolve(&self) -> Arc<Resolved> {
+        let width = self.budget.get();
+        let Some(pool) = self.pool else {
+            return serial_map();
+        };
+        let placer = &pool.awake.placer;
+        if let Some(o) = &self.origin {
+            let base = placer.child(&o.parent, o.start, o.share);
+            return match self.proc_bind {
+                None if width == o.share => base,
+                clause => placer.rebind(
+                    &base,
+                    clause.unwrap_or_else(|| placer.bind(base.depth())),
+                    width,
                 ),
-                None => pool.domain_map(self.budget.get(), bind),
-            }
-            .map(Arc::new)
-        });
-        Exec { map, ..self }
+            };
+        }
+        if let Some(home) = self.team.and_then(|t| t.placement) {
+            // A `Team` token: the members are where the team's last whole-team
+            // scope pinned them.
+            return match home.map() {
+                Some(placed) => placer.prefix(&placed, width),
+                None => placer.unknown(width),
+            };
+        }
+        let bind = self.proc_bind.unwrap_or_else(|| placer.bind(0));
+        if bind == ProcBind::Unpinned || width < 2 {
+            return placer.unknown(width);
+        }
+        placer.root(crate::pin::region_mask().as_ref(), bind, width)
+    }
+
+    /// Resolves this outermost region over the explicit mask `cpus` (OS ids)
+    /// instead of the calling thread's, for tests that place a synthetic
+    /// machine.
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) fn placed_on(self, cpus: &[usize]) -> Exec<'p> {
+        if let Some(pool) = self.pool {
+            let placer = &pool.awake.placer;
+            let bind = self.proc_bind.unwrap_or_else(|| placer.bind(0));
+            let _ = self.map.set(placer.root_on(cpus, bind, self.budget.get()));
+        }
+        self
     }
 
     /// The nesting level, partition (places of that level) and parent place
     /// this region inherited from its parent; `None` at the outermost level.
     #[cfg(all(test, feature = "parallel"))]
-    pub(crate) fn inherited(&self) -> Option<(usize, Partition, usize)> {
-        self.inherit
-            .as_ref()
-            .map(|i| (i.depth, i.partition, i.parent))
-    }
-
-    /// The place map attached by [`Exec::placed`].
-    pub fn domain_map(&self) -> Option<&DomainMap> {
-        self.map.as_deref()
-    }
-
-    /// The place of participant `p` of this region; `None` without a map or
-    /// when `p` is out of range. Returns a reference: allocates nothing.
-    pub fn participant(&self, p: usize) -> Option<&ParticipantPlace> {
-        self.map.as_deref()?.participant(p)
-    }
-
-    /// The region's distinct domains; empty without a map. Allocates nothing.
-    pub fn domains(&self) -> &[DomainKey] {
-        self.map.as_deref().map_or(&[], DomainMap::domains)
-    }
-
-    /// The index of participant `p`'s domain in [`Exec::domains`]. Allocates
-    /// nothing.
-    pub fn domain_index(&self, p: usize) -> Option<usize> {
-        self.map.as_deref()?.domain_index(p)
+    pub(crate) fn inherited(&self) -> Option<(usize, crate::places::Partition, usize)> {
+        self.resolved().inherited()
     }
 
     /// A token with the same pool and budget, borrowed from `self`.
@@ -744,7 +715,7 @@ impl<'p> Exec<'p> {
             _leader: None,
             proc_bind: self.proc_bind,
             map: self.map.clone(),
-            inherit: self.inherit.clone(),
+            origin: self.origin.clone(),
         }
     }
 
@@ -967,19 +938,13 @@ impl<'p> Exec<'p> {
         let _released = self.track.release();
         let next = AtomicUsize::new(0);
         let this = &self;
-        // The level below the parent's, resolved once for every child.
-        let next_list = next_level_list(self.pool, self.map.as_deref());
+        // The parent's placement, looked up here, on the region's leader, so
+        // a child resolves its own from it on whichever thread runs it.
+        let parent = self.pool.map(|_| Arc::clone(self.resolved()));
         let body = |k: usize, team_ids: Option<&[usize]>| {
             let _live = this.track.task();
             let (start, share) = plan.child(k);
             let child = || {
-                let (map, inherit) = child_placement(
-                    this.pool,
-                    this.map.as_deref(),
-                    next_list.as_ref(),
-                    start,
-                    share,
-                );
                 Exec {
                     pool: this.pool,
                     // Every share of a validated plan is at least one.
@@ -1006,8 +971,12 @@ impl<'p> Exec<'p> {
                     }),
                     _leader: None,
                     proc_bind: None,
-                    map,
-                    inherit,
+                    map: OnceLock::new(),
+                    origin: parent.as_ref().map(|parent| Origin {
+                        parent: Arc::clone(parent),
+                        start,
+                        share,
+                    }),
                 }
             };
             if jobs <= tasks {
@@ -1386,16 +1355,6 @@ impl<'p> Exec<'p> {
         self.team_scope(over, None, f)
     }
 
-    /// The placement a team scope of this token hands to `TeamExec::split`.
-    fn team_place(&self) -> Option<TeamPlace<'p>> {
-        let pool = self.pool?;
-        Some(TeamPlace {
-            pool,
-            map: self.map.clone()?,
-            inherit: self.inherit.clone(),
-        })
-    }
-
     /// [`team_with`](Exec::team_with), where the root scope of a plain token
     /// records the home of its placement in `placement` as a
     /// [`Team`](crate::Team)'s whole-team root scope records its own (`0` when it
@@ -1405,7 +1364,7 @@ impl<'p> Exec<'p> {
     pub(crate) fn team_scope<R>(
         &mut self,
         over: WaitOverride,
-        placement: Option<&AtomicUsize>,
+        placement: Option<&crate::pin::TeamHome>,
         f: impl for<'team> FnOnce(TeamExec<'team>) -> R,
     ) -> Result<R, Refused> {
         if let Some(t) = self.team {
@@ -1423,7 +1382,8 @@ impl<'p> Exec<'p> {
                 } else {
                     crate::pin::NO_NODE
                 },
-                place: self.team_place(),
+                map: OnceLock::new(),
+                origin: None,
             };
             // Only the root token minted by a `Team` opens a root scope; a
             // child, a reborrow or a sub-team re-pins nothing of its own.
@@ -1457,6 +1417,14 @@ impl<'p> Exec<'p> {
                 } else {
                     None
                 };
+                if _pin.is_some() {
+                    // The team was placed again: the token reports the new
+                    // placement.
+                    self.map = OnceLock::new();
+                }
+                // A scope that placed nobody itself runs on the team's
+                // placement, which the token reports.
+                let _ = team.map.set(Arc::clone(self.resolved()));
                 // The leader is placed whatever the scope's width: a narrower
                 // one takes its home from the team's record, as a reborrowed
                 // scope does. Left wide it ran on the CPUs its members are
@@ -1471,7 +1439,9 @@ impl<'p> Exec<'p> {
             }
             // A reborrow or a child of the root token: this scope places no
             // members (the whole-team scope that set the placement did), but the
-            // leader still runs its shares here and goes home first.
+            // leader still runs its shares here and goes home first. Its map is
+            // the token's.
+            let _ = team.map.set(Arc::clone(self.resolved()));
             let _home = if team.size().get() > 1 {
                 crate::pin::home_pin(placement_home(t), t.owner)
             } else {
@@ -1490,7 +1460,8 @@ impl<'p> Exec<'p> {
                     track: self.track.alias(),
                     over: false,
                     lead_node: crate::pin::NO_NODE,
-                    place: self.team_place(),
+                    map: OnceLock::from(Arc::clone(self.resolved())),
+                    origin: None,
                 }));
             }
         };
@@ -1513,7 +1484,8 @@ impl<'p> Exec<'p> {
             over: oversubscribed,
             // Set by `pin_scope` when it places the team.
             lead_node: crate::pin::NO_NODE,
-            place: self.team_place(),
+            map: OnceLock::new(),
+            origin: None,
         };
         // The pin (or unpin) section is also the acknowledgement; without
         // pinning the participants acknowledge as before. The guard gives the
@@ -1526,6 +1498,8 @@ impl<'p> Exec<'p> {
         if pin.is_none() {
             team.acknowledge();
         }
+        // A scope that ran no pin section (pinning off, no mask) places nobody.
+        let _ = team.map.set(pool.awake.placer.unknown(team.size().get()));
         let _pin = pin;
         Ok(f(team))
     }
@@ -1577,12 +1551,13 @@ struct ScopePin(#[allow(dead_code)] Option<crate::pin::LeaderPin>);
 /// Places a root team scope on the calling thread's CPU set `S`: the leader is
 /// pinned to `S[0]` for the life of the scope (`pin::LeaderPin`, one
 /// `sched_setaffinity` now and one when the returned guard drops), member `k`
-/// pins itself onto `P[k]`: the first CPU of the place that `places::assign`
-/// gives participant `k` over `S` (`pin::PinPlan`), under the region's
+/// pins itself onto `P[k]`: the `j`-th participant `places::assign` puts on a
+/// place over `S` takes the place's `j`-th CPU (`domain_map::Placer`, which
+/// the scope's map is read from too), under the region's
 /// `proc_bind` clause, else the pool's first entry, and the pool's first
 /// `places` entry. A region clause of `Unpinned` unpins the members instead.
 ///
-/// When `S` has fewer CPUs than the team has participants nothing is pinned:
+/// When `S`, or a place, has fewer CPUs than its participants nothing is pinned:
 /// the skip is counted (`Pool::pin_skips`) and the members restore their own
 /// masks, in case an earlier scope of a persistent team pinned them. Wrapping
 /// members around `S` puts two of them on one CPU, which measured worse than
@@ -1603,7 +1578,7 @@ struct ScopePin(#[allow(dead_code)] Option<crate::pin::LeaderPin>);
 /// alive for the scope.
 fn pin_scope(
     team: &mut TeamExec<'_>,
-    placement: Option<&AtomicUsize>,
+    placement: Option<&crate::pin::TeamHome>,
     owner: crate::pin::Owner,
     clause: Option<ProcBind>,
 ) -> Option<ScopePin> {
@@ -1612,7 +1587,7 @@ fn pin_scope(
     let awake = team
         .awake
         .filter(|awake| awake.pin || clause.is_some_and(|c| c != ProcBind::Unpinned))?;
-    let bind = clause.unwrap_or(awake.pin_plan.bind);
+    let bind = clause.unwrap_or_else(|| awake.placer.bind(0));
     // The leader reads its own mask: that set is where the team is placed, and
     // the leader's mask is that set again once the scope has closed. A leader a
     // token has already pinned runs on `{S[0]}` and would place nobody from it;
@@ -1637,35 +1612,36 @@ fn pin_scope(
     // team row (`WidthCosts::with_multi_node`); recorded only when one is
     // installed, so the default path does nothing more.
     let nodes = awake.multi_node();
-    if cpus < team.size().get() {
-        if nodes {
-            awake.record_nodes(team.ids, None);
-            team.lead_node = crate::pin::NO_NODE;
-        }
-        awake.pin_skips.fetch_add(1, Ordering::Relaxed);
-        if let Some(placement) = placement {
-            placement.store(0, Ordering::Relaxed);
-        }
-        team.unpin_section();
-        return Some(ScopePin(None));
-    }
-    // Participant `k`'s CPU under the place assignment (`pin::PinPlan`). The
-    // leader's home is participant 0's, which is `S[0]` under every strategy and
-    // which no member takes. It is pinned there before the pin section, so the
-    // scope opens with the leader home too, and recorded for the sections and
+    // Participant `k`'s CPU under the place assignment (`domain_map::Placer`,
+    // which the scope's map is read from too). The leader's home is
+    // participant 0's, which is `S[0]` under every strategy and which no
+    // member takes. It is pinned there before the pin section, so the scope
+    // opens with the leader home too, and recorded for the sections and
     // reborrowed scopes that follow.
-    let Some(order) = awake.pin_plan.placement(&set, bind, team.size().get()) else {
-        // `Unpinned` for this region (or places that do not resolve over `S`):
-        // the members run on the masks they own.
-        if nodes {
-            awake.record_nodes(team.ids, None);
-            team.lead_node = crate::pin::NO_NODE;
+    let resolved = awake
+        .placer
+        .root(Some(&crate::pin::mask_key(&set)), bind, team.size().get());
+    let _ = team.map.set(Arc::clone(&resolved));
+    let order = match resolved.pin() {
+        Pin::Cpus(cpus) => crate::pin::Placement(cpus),
+        unplaced => {
+            // `Unpinned` for this region, places that do not resolve over `S`,
+            // or a participant that would share a CPU (a set, or a place,
+            // with fewer CPUs than its participants: counted). The members run
+            // on the masks they own.
+            if nodes {
+                awake.record_nodes(team.ids, None);
+                team.lead_node = crate::pin::NO_NODE;
+            }
+            if *unplaced == Pin::TooFew {
+                awake.pin_skips.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(placement) = placement {
+                placement.set(None);
+            }
+            team.unpin_section();
+            return Some(ScopePin(None));
         }
-        if let Some(placement) = placement {
-            placement.store(0, Ordering::Relaxed);
-        }
-        team.unpin_section();
-        return Some(ScopePin(None));
     };
     // The leader's pin belongs to the token, not to the scope: it is either
     // already home (`held`) or placed now, under the token's owner, which gives
@@ -1676,10 +1652,10 @@ fn pin_scope(
         _ => None,
     };
     if let Some(placement) = placement {
-        placement.store(crate::pin::home_of(&order), Ordering::Relaxed);
+        placement.set(Some(&resolved));
     }
     if nodes {
-        awake.record_nodes(team.ids, Some(&order));
+        awake.record_nodes(team.ids, Some(order));
         team.lead_node = order
             .get(0)
             .map_or(crate::pin::NO_NODE, crate::pin::node_of);
@@ -1691,8 +1667,7 @@ fn pin_scope(
 /// The placement a team token dispatches under: the [`Team`](crate::Team)'s
 /// `pin::Home`, or `0` on a child that a member leads.
 fn placement_home(auth: TeamAuth<'_>) -> crate::pin::Home {
-    auth.placement
-        .map_or(0, |placement| placement.load(Ordering::Relaxed))
+    auth.placement.map_or(0, crate::pin::TeamHome::home)
 }
 
 impl fmt::Debug for Exec<'_> {

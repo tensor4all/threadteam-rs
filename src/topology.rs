@@ -26,7 +26,7 @@ const MAX_CPUS: usize = 1024;
 
 /// A NUMA domain of a [`Topology`]: the CPUs of one node.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NumaDomain {
+pub(crate) struct NumaDomain {
     node: usize,
     socket: usize,
     cpus: CpuSet,
@@ -36,13 +36,15 @@ impl NumaDomain {
     /// The OS node id (`N` of `/sys/devices/system/node/nodeN`). When the host
     /// reports no nodes, the domain is a socket and this is the index of its
     /// socket.
-    pub fn node(&self) -> usize {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn node(&self) -> usize {
         self.node
     }
 
     /// The index of the socket that holds the lowest CPU of this domain, in
     /// the order of the sockets' lowest CPUs.
-    pub fn socket(&self) -> usize {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn socket(&self) -> usize {
         self.socket
     }
 
@@ -56,7 +58,7 @@ impl NumaDomain {
 /// last-level unified cache **and** one NUMA node (L3 ∩ node), so a cache
 /// domain never spans nodes, also under sub-NUMA clustering.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CacheDomain {
+pub(crate) struct CacheDomain {
     node: usize,
     cpus: CpuSet,
 }
@@ -64,7 +66,8 @@ pub struct CacheDomain {
 impl CacheDomain {
     /// The node id ([`NumaDomain::node`]) of the NUMA domain this cache domain
     /// lies in.
-    pub fn node(&self) -> usize {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn node(&self) -> usize {
         self.node
     }
 
@@ -87,7 +90,9 @@ impl CacheDomain {
 ///
 /// ```
 /// let topology = threadteam::Topology::detect();
-/// assert!(topology.numa_domains().len() >= 1);
+/// assert!(topology.node_count() >= 1);
+/// assert!(topology.domain_count() >= topology.node_count());
+/// assert!(topology.socket_count() >= 1);
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Topology {
@@ -158,7 +163,8 @@ impl Topology {
     /// When no CPU is found, or when the files of a level that is present do
     /// not partition the CPUs (a CPU in two nodes, a node naming a CPU that
     /// does not exist).
-    pub fn from_sysfs(root: &Path) -> Result<Topology, TopologyError> {
+    pub fn from_sysfs(root: impl AsRef<Path>) -> Result<Topology, TopologyError> {
+        let root = root.as_ref();
         let cpu_dirs = numbered(&root.join("cpu"), "cpu");
         let mut cpus: Vec<usize> = Vec::new();
         let mut packages: Vec<(usize, usize)> = Vec::new();
@@ -350,8 +356,44 @@ impl Topology {
         })
     }
 
+    /// The number of NUMA nodes (one per socket when the host reports no
+    /// nodes).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// assert!(threadteam::Topology::detect().node_count() >= 1);
+    /// ```
+    pub fn node_count(&self) -> usize {
+        self.numa.len()
+    }
+
+    /// The number of domains: last-level-cache sharing sets intersected with
+    /// one NUMA node (the [`DomainKey`](crate::DomainKey)s a region's map can
+    /// name).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let t = threadteam::Topology::detect();
+    /// assert!(t.domain_count() >= t.node_count());
+    /// ```
+    pub fn domain_count(&self) -> usize {
+        self.caches.len()
+    }
+
+    /// The number of sockets.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// assert!(threadteam::Topology::detect().socket_count() >= 1);
+    /// ```
+    pub fn socket_count(&self) -> usize {
+        self.sockets.len()
+    }
+
     /// Every CPU of the machine, as OS CPU ids, ascending.
-    // Read by the tests only until the pool places through `Places` (#88).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn cpus(&self) -> &[usize] {
         &self.cpus
@@ -363,13 +405,13 @@ impl Topology {
     }
 
     /// The NUMA domains, in the order of their lowest CPU.
-    pub fn numa_domains(&self) -> &[NumaDomain] {
+    pub(crate) fn numa_domains(&self) -> &[NumaDomain] {
         &self.numa
     }
 
     /// The last-level-cache domains (L3 ∩ node), in the order of their lowest
     /// CPU.
-    pub fn cache_domains(&self) -> &[CacheDomain] {
+    pub(crate) fn cache_domains(&self) -> &[CacheDomain] {
         &self.caches
     }
 

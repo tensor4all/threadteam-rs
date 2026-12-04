@@ -75,7 +75,7 @@ pub use cost::{
     pays_at, width_for_by, width_for_split_by, width_profile_by, DispatchCosts, DispatchKind,
     HostClass, SplitCost, TransferRate, WidthCosts, PAYS,
 };
-pub use domain_map::{DomainKey, DomainMap, NodeKey, ParticipantPlace};
+pub use domain_map::{DomainKey, NodeKey, ParticipantPlace};
 pub use error::{CalibrationError, Error, Refused};
 pub use exec::Exec;
 #[cfg(loom)]
@@ -91,7 +91,7 @@ pub use pool::WaitCounters;
 pub use pool::{spawned_workers, Pool, PoolBuilder};
 pub use reserve::{IntoTeamError, Team};
 pub use team::{Cancelled, Participant, TeamExec};
-pub use topology::{CacheDomain, NumaDomain, Topology, TopologyError};
+pub use topology::{Topology, TopologyError};
 
 #[cfg(test)]
 mod tests;

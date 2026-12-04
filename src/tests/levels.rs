@@ -66,41 +66,52 @@ fn two_node_pool(auto: DomainLevel) -> Pool {
         .unwrap()
 }
 
+/// The outermost map of `width` participants placed by `bind` over every CPU
+/// of the pool's (injected) topology, as a leader whose mask is the whole
+/// machine sees it.
+fn root_map(
+    pool: &Pool,
+    bind: ProcBind,
+    width: usize,
+) -> std::sync::Arc<crate::domain_map::Resolved> {
+    pool.awake
+        .placer
+        .root_on(pool.topology().cpus(), bind, width)
+}
+
 #[test]
 #[cfg(feature = "parallel")]
 fn auto_default_yields_a_map_that_stays_in_the_domain_when_it_fits() {
     let pool = two_node_pool(DomainLevel::NumaDomain);
     // No clause: the pool's first level, Auto, resolves to Close (4 <= 8).
-    let exec = Exec::new(&pool, 4).unwrap().placed();
-    let map = exec.domain_map().expect("the default pool places");
-    assert_eq!(map.width(), 4);
+    let exec = Exec::new(&pool, 4)
+        .unwrap()
+        .placed_on(pool.topology().cpus());
+    assert_eq!(exec.places().len(), 4);
     assert_eq!(exec.domains().len(), 1);
-    assert_eq!(map.domains().len(), 1);
-    assert_eq!(exec.participant(3).unwrap().domain_width, 4);
+    assert!(!exec.domains()[0].is_unknown());
+    assert_eq!(exec.place(3).unwrap().domain_width, 4);
+    assert_eq!(exec.place(4), None);
     assert_eq!(
-        pool.domain_map(4, ProcBind::Auto).unwrap().domains(),
-        pool.domain_map(4, ProcBind::Close).unwrap().domains()
+        root_map(&pool, ProcBind::Auto, 4).domains(),
+        root_map(&pool, ProcBind::Close, 4).domains()
     );
 }
 
 #[test]
 fn auto_spreads_when_the_width_exceeds_the_domain() {
     let pool = two_node_pool(DomainLevel::NumaDomain);
-    let auto = pool.domain_map(12, ProcBind::Auto).unwrap();
-    let spread = pool.domain_map(12, ProcBind::Spread).unwrap();
+    let auto = root_map(&pool, ProcBind::Auto, 12);
+    let spread = root_map(&pool, ProcBind::Spread, 12);
     assert_eq!(auto.domains(), spread.domains());
-    for p in 0..12 {
-        assert_eq!(auto.participant(p), spread.participant(p));
-    }
+    assert_eq!(auto.places(), spread.places());
+    assert_eq!(auto.pin(), spread.pin());
     // 12 > 8 CPUs of the node: Spread reaches both nodes.
     assert_eq!(auto.domains().len(), 2);
     // The threshold is the capacity of the leader's domain: 8 fits, 9 does not.
-    let at = pool.domain_map(8, ProcBind::Auto).unwrap();
+    let at = root_map(&pool, ProcBind::Auto, 8);
     assert_eq!(at.domains().len(), 1);
-    assert_eq!(
-        pool.domain_map(9, ProcBind::Auto).unwrap().domains().len(),
-        2
-    );
+    assert_eq!(root_map(&pool, ProcBind::Auto, 9).domains().len(), 2);
 }
 
 #[test]
@@ -113,7 +124,9 @@ fn auto_follows_the_pools_auto_domain() {
         DomainLevel::Socket,
     ] {
         let pool = two_node_pool(level);
-        assert!(pool.domain_map(2, ProcBind::Auto).is_some());
+        let map = root_map(&pool, ProcBind::Auto, 2);
+        assert_eq!(map.domains().len(), 1);
+        assert!(!map.domains()[0].is_unknown());
     }
 }
 
@@ -124,15 +137,47 @@ fn a_concrete_clause_also_yields_a_map() {
     let exec = Exec::new(&pool, 4)
         .unwrap()
         .proc_bind(ProcBind::Close)
-        .placed();
-    assert!(exec.domain_map().is_some());
+        .placed_on(pool.topology().cpus());
     assert_eq!(exec.domains().len(), 1);
+    assert!(!exec.domains()[0].is_unknown());
     // Spread over 4 threads on 16 places reaches both nodes.
     let spread = Exec::new(&pool, 4)
         .unwrap()
         .proc_bind(ProcBind::Spread)
-        .placed();
+        .placed_on(pool.topology().cpus());
     assert_eq!(spread.domains().len(), 2);
+}
+
+/// A region placed nowhere reports one unknown domain of the whole width, never
+/// an empty list: a serial token, an `Unpinned` clause, a pool whose first
+/// level is `Unpinned`.
+#[test]
+fn a_region_placed_nowhere_reports_one_unknown_domain() {
+    use crate::DomainKey;
+    let serial = Exec::serial();
+    assert_eq!(serial.domains(), &[DomainKey::UNKNOWN]);
+    assert_eq!(serial.places().len(), 1);
+    assert_eq!(serial.domain_index(0), Some(0));
+    assert_eq!(serial.domain_index(1), None);
+    let pool = two_node_pool(DomainLevel::NumaDomain);
+    let width = pool.width().get();
+    let unpinned = Exec::new(&pool, width)
+        .unwrap()
+        .proc_bind(ProcBind::Unpinned);
+    assert_eq!(unpinned.domains(), &[DomainKey::UNKNOWN]);
+    assert_eq!(unpinned.places().len(), width);
+    for (p, place) in unpinned.places().iter().enumerate() {
+        assert!(place.node.is_unknown());
+        assert_eq!(place.domain_rank, p);
+        assert_eq!(place.domain_width, width);
+    }
+    let off = Pool::builder()
+        .threads(2)
+        .proc_bind(&[ProcBind::Unpinned])
+        .build()
+        .unwrap();
+    let exec = Exec::new(&off, 2).unwrap();
+    assert_eq!(exec.domains(), &[DomainKey::UNKNOWN]);
 }
 
 // Partition inheritance through `fork` and `fork_sized`, on injected
@@ -160,6 +205,26 @@ mod inheritance {
             .unwrap()
     }
 
+    /// Every CPU of the injected machines: the leader's mask `S` of a test.
+    const CPUS16: [usize; 16] = {
+        let mut c = [0; 16];
+        let mut i = 0;
+        while i < 16 {
+            c[i] = i;
+            i += 1;
+        }
+        c
+    };
+    const CPUS64: [usize; 64] = {
+        let mut c = [0; 64];
+        let mut i = 0;
+        while i < 64 {
+            c[i] = i;
+            i += 1;
+        }
+        c
+    };
+
     fn part(start: usize, len: usize) -> Partition {
         Partition { start, len }
     }
@@ -170,11 +235,7 @@ mod inheritance {
         let out = Mutex::new(Vec::new());
         let note = |i: usize, child: Exec<'_>| {
             let doms = (0..child.budget().get())
-                .map(|p| {
-                    child
-                        .participant(p)
-                        .map_or(DomainKey::UNKNOWN, |x| x.domain)
-                })
+                .map(|p| child.place(p).map_or(DomainKey::UNKNOWN, |x| x.domain))
                 .collect();
             out.lock().unwrap().push((i, child.inherited(), doms));
         };
@@ -199,7 +260,7 @@ mod inheritance {
             let exec = Exec::new(&pool, 4)
                 .unwrap()
                 .proc_bind(ProcBind::Spread)
-                .placed();
+                .placed_on(&CPUS16);
             // Spread, 4 participants on 2 places: two per node.
             assert_eq!(exec.domains().len(), 2);
             let kids = seen(exec, shares);
@@ -219,18 +280,19 @@ mod inheritance {
 
     /// What each child of a team `split` saw: its index, what it inherited and
     /// the domain of each of its participants. Sorted by child index.
-    fn seen_split(exec: Exec<'_>, sizes: &[usize]) -> Vec<Seen> {
+    fn seen_split(exec: Exec<'_>, sizes: &[usize], on: Option<ProcBind>) -> Vec<Seen> {
         let out = Mutex::new(Vec::new());
         let mut exec = exec;
         exec.team(|team| {
+            // The scope reports the placement over the injected machine, not
+            // over this host's mask, which its root scope pinned.
+            let team = match on {
+                Some(bind) => team.placed_on(&CPUS16, bind),
+                None => team,
+            };
             team.split(sizes, |i, child| {
                 let doms = (0..child.size().get())
-                    .map(|p| {
-                        child
-                            .domain_map()
-                            .and_then(|m| m.participant(p))
-                            .map_or(DomainKey::UNKNOWN, |x| x.domain)
-                    })
+                    .map(|p| child.place(p).map_or(DomainKey::UNKNOWN, |x| x.domain))
                     .collect();
                 out.lock().unwrap().push((i, child.inherited(), doms));
             })
@@ -249,18 +311,15 @@ mod inheritance {
             &[Places::NumaDomains, Places::Threads],
             &[ProcBind::Auto, ProcBind::Auto],
         );
-        let exec = Exec::new(&pool, 4)
-            .unwrap()
-            .proc_bind(ProcBind::Spread)
-            .placed();
+        let exec = Exec::new(&pool, 4).unwrap().proc_bind(ProcBind::Spread);
         let forked = seen(
             Exec::new(&pool, 4)
                 .unwrap()
                 .proc_bind(ProcBind::Spread)
-                .placed(),
+                .placed_on(&CPUS16),
             Some(&[2, 2]),
         );
-        let kids = seen_split(exec, &[2, 2]);
+        let kids = seen_split(exec, &[2, 2], Some(ProcBind::Spread));
         assert_eq!(kids.len(), 2);
         // The same partitions, parent places and domains as `fork_sized`; the
         // `Auto` clause of the next level resolves to `Close` inside a node.
@@ -275,14 +334,16 @@ mod inheritance {
     }
 
     #[test]
-    fn team_split_of_an_unplaced_parent_gives_its_children_no_map() {
+    fn team_split_of_a_scope_that_pinned_nobody_gives_its_children_no_map() {
         let pool = pool(
             xeon_llc_is_node(),
             &[Places::NumaDomains, Places::Threads],
             &[ProcBind::Auto, ProcBind::Auto],
         );
-        let kids = seen_split(Exec::new(&pool, 4).unwrap(), &[2, 2]);
+        let exec = Exec::new(&pool, 4).unwrap().proc_bind(ProcBind::Unpinned);
+        let kids = seen_split(exec, &[2, 2], None);
         assert!(kids.iter().all(|k| k.1.is_none()));
+        assert!(kids.iter().all(|k| k.2.iter().all(|d| d.is_unknown())));
     }
 
     #[test]
@@ -295,7 +356,7 @@ mod inheritance {
         let exec = Exec::new(&pool, 4)
             .unwrap()
             .proc_bind(ProcBind::Close)
-            .placed();
+            .placed_on(&CPUS16);
         let kids = seen(exec, None);
         // Close inherits the whole partition: both children see all 16 threads;
         // child `k` is led by participant `2k`, on node `k`.
@@ -303,8 +364,8 @@ mod inheritance {
         assert_eq!(kids[1].1, Some((1, part(0, 16), 8)));
         // The first child sits where the outermost region does, so its map is
         // the outermost map of the same width.
-        let outer = pool.domain_map(2, ProcBind::Auto).unwrap();
-        assert_eq!(kids[0].2, vec![outer.participant(0).unwrap().domain; 2]);
+        let outer = pool.awake.placer.root_on(&CPUS16, ProcBind::Auto, 2);
+        assert_eq!(kids[0].2, vec![outer.places()[0].domain; 2]);
         assert_eq!(kids[0].2.len(), 2);
         assert_ne!(kids[0].2[0], kids[1].2[0]);
     }
@@ -319,11 +380,18 @@ mod inheritance {
         let exec = Exec::new(&pool, 4)
             .unwrap()
             .proc_bind(ProcBind::Primary)
-            .placed();
-        for k in seen(exec, None) {
+            .placed_on(&CPUS16);
+        let kids = seen(exec, None);
+        for k in &kids {
             assert_eq!(k.1.unwrap().1, part(0, 16));
-            assert_eq!(k.1.unwrap().2, 0);
         }
+        // `Primary` is placed, and reported, as `Close` from the leader's
+        // place (the documented divergence; the map says what is pinned): the
+        // four participants fill the two nodes two by two, so child 1 is led
+        // by participant 2 on the second node, whose first thread is its
+        // parent place.
+        assert_eq!(kids[0].1.unwrap().2, 0);
+        assert_eq!(kids[1].1.unwrap().2, 8);
     }
 
     #[test]
@@ -337,7 +405,7 @@ mod inheritance {
         let exec = Exec::new(&pool, 4)
             .unwrap()
             .proc_bind(ProcBind::Spread)
-            .placed();
+            .placed_on(&CPUS16);
         let kids = seen(exec, Some(&[3, 1]));
         let parts: Vec<_> = kids.iter().map(|k| k.1.unwrap().1).collect();
         assert_eq!(parts, vec![part(0, 12), part(12, 4)]);
@@ -357,7 +425,7 @@ mod inheritance {
             &[Places::LlCaches, Places::Cores],
             &[ProcBind::Spread, ProcBind::Close],
         );
-        let exec = Exec::new(&pool, 4).unwrap().placed();
+        let exec = Exec::new(&pool, 4).unwrap().placed_on(&CPUS64);
         // One participant per CCX; each is a child of its own on 8 cores.
         let kids = seen(exec, Some(&[1, 1, 1, 1]));
         for (i, k) in kids.iter().enumerate() {
@@ -375,10 +443,10 @@ mod inheritance {
         let exec = Exec::new(&pool, 4)
             .unwrap()
             .proc_bind(ProcBind::Spread)
-            .placed();
+            .placed_on(&CPUS16);
         exec.fork(2, |i, child| {
             // Spread over two participants, inside one node: still one node.
-            let again = child.proc_bind(ProcBind::Spread).placed();
+            let again = child.proc_bind(ProcBind::Spread);
             assert_eq!(again.domains().len(), 1, "child {i}");
             assert_eq!(again.inherited().unwrap().1.len, 8);
         });
@@ -386,19 +454,28 @@ mod inheritance {
 
     #[test]
     fn an_unplaced_or_unpinned_parent_gives_its_children_no_map() {
+        let off = pool(
+            xeon_llc_is_node(),
+            &[Places::NumaDomains, Places::Threads],
+            &[ProcBind::Unpinned, ProcBind::Auto],
+        );
+        Exec::new(&off, 4).unwrap().fork(2, |_, child| {
+            assert_eq!(child.domains(), &[DomainKey::UNKNOWN]);
+            assert_eq!(child.places().len(), child.budget().get());
+            assert!(child.inherited().is_none());
+        });
         let pool = pool(
             xeon_llc_is_node(),
             &[Places::NumaDomains, Places::Threads],
             &[ProcBind::Auto, ProcBind::Auto],
         );
-        Exec::new(&pool, 4).unwrap().fork(2, |_, child| {
-            assert!(child.domain_map().is_none());
-            assert!(child.inherited().is_none());
-        });
         Exec::new(&pool, 4)
             .unwrap()
             .proc_bind(ProcBind::Unpinned)
-            .placed()
-            .fork(2, |_, child| assert!(child.domain_map().is_none()));
+            .placed_on(&CPUS16)
+            .fork(2, |_, child| {
+                assert_eq!(child.domains(), &[DomainKey::UNKNOWN]);
+                assert!(child.inherited().is_none());
+            });
     }
 }

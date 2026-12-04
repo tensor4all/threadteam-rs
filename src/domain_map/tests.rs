@@ -1,11 +1,13 @@
 use super::*;
 use crate::places::tests::{epyc_nps1, xeon_llc_is_node};
-use crate::places::{Partition, Places};
 
-/// The domain key `assign` implies for participant `i`, derived without
-/// `DomainMap`: the cache domain holding the lowest CPU of its place.
-fn expected_domain(t: &Topology, list: &PlaceList, mask: &[usize], place: usize) -> DomainKey {
-    let cpu = mask[list.place(place)[0]];
+fn placer(t: &Topology, kind: Places, bind: ProcBind) -> Placer {
+    Placer::new(t.clone(), &[kind], &[bind], DomainLevel::NumaDomain)
+}
+
+/// The domain key of OS CPU `cpu`, derived without the placer: the index of
+/// the cache domain that holds it.
+fn domain_of(t: &Topology, cpu: usize) -> DomainKey {
     let i = t
         .cache_domains()
         .iter()
@@ -14,35 +16,65 @@ fn expected_domain(t: &Topology, list: &PlaceList, mask: &[usize], place: usize)
     DomainKey(i as u32)
 }
 
+/// The CPUs `assign` gives participants `0..width` over `list` (the full
+/// partition, the leader on place 0), a place filled one CPU per participant
+/// in ascending order; `None` when a place has fewer CPUs than participants.
+fn filled(list: &PlaceList, mask: &[usize], policy: Policy, width: usize) -> Option<Vec<usize>> {
+    let mut used = vec![0usize; list.len()];
+    (0..width)
+        .map(|i| {
+            let a = assign(policy, list.full(), 0, width, i).unwrap();
+            let pos = *list.place(a.place).get(used[a.place])?;
+            used[a.place] += 1;
+            Some(mask[pos])
+        })
+        .collect()
+}
+
 #[test]
-fn map_agrees_with_assign_for_p_places_and_t_threads() {
+fn the_map_reports_the_cpus_the_placement_pins() {
     for t in [xeon_llc_is_node(), epyc_nps1()] {
         let mask = t.cpus().to_vec();
         for kind in [Places::Cores, Places::LlCaches, Places::NumaDomains] {
             let list = kind.resolve(&t, &mask).unwrap();
             let p = list.len();
-            for policy in [Policy::Close, Policy::Spread] {
-                for width in 1..=2 * p + 3 {
-                    let part: Partition = list.full();
-                    let map = DomainMap::build(&t, &mask, &list, policy, 0, width).unwrap();
-                    assert_eq!(map.width(), width);
-                    assert!(map.participant(width).is_none());
-                    assert!(map.domain_index(width).is_none());
-                    let doms: Vec<DomainKey> = (0..width)
-                        .map(|i| {
-                            let a = assign(policy, part, 0, width, i).unwrap();
-                            expected_domain(&t, &list, &mask, a.place)
-                        })
-                        .collect();
-                    let mut distinct = doms.clone();
-                    distinct.sort_by_key(|d| d.0);
+            for (bind, policy) in [
+                (ProcBind::Close, Policy::Close),
+                (ProcBind::Spread, Policy::Spread),
+            ] {
+                let placer = placer(&t, kind.clone(), bind);
+                for width in 2..=2 * p + 3 {
+                    let r = placer.root_on(&mask, bind, width);
+                    assert_eq!(r.places().len(), width);
+                    assert!(r.domain_index(width).is_none());
+                    let Some(cpus) = filled(&list, &mask, policy, width) else {
+                        // A place holds fewer CPUs than its participants:
+                        // nothing is pinned, and the map says so.
+                        assert_eq!(r.pin(), &Pin::TooFew);
+                        assert_eq!(r.domains(), &[DomainKey::UNKNOWN]);
+                        continue;
+                    };
+                    // One CPU per participant, never stacked.
+                    let mut distinct = cpus.clone();
+                    distinct.sort_unstable();
                     distinct.dedup();
-                    assert_eq!(map.domains(), &distinct[..]);
+                    assert_eq!(distinct.len(), width);
+                    assert_eq!(cpus[0], mask[0]);
+                    let pinned: Box<[u16]> = cpus.iter().map(|&c| c as u16).collect();
+                    assert_eq!(r.pin(), &Pin::Cpus(pinned));
+                    let doms: Vec<DomainKey> = cpus.iter().map(|&c| domain_of(&t, c)).collect();
+                    let mut first = Vec::new();
+                    for d in &doms {
+                        if !first.contains(d) {
+                            first.push(*d);
+                        }
+                    }
+                    assert_eq!(r.domains(), &first[..]);
                     for i in 0..width {
-                        let pp = map.participant(i).unwrap();
+                        let pp = r.places()[i];
                         assert_eq!(pp.domain, doms[i]);
                         assert!(!pp.node.is_unknown());
-                        assert_eq!(map.domains()[map.domain_index(i).unwrap()], doms[i]);
+                        assert_eq!(r.domains()[r.domain_index(i).unwrap()], doms[i]);
                         let same: Vec<usize> = (0..width).filter(|&j| doms[j] == doms[i]).collect();
                         assert_eq!(pp.domain_width, same.len());
                         assert_eq!(pp.domain_rank, same.iter().position(|&j| j == i).unwrap());
@@ -57,14 +89,72 @@ fn map_agrees_with_assign_for_p_places_and_t_threads() {
 fn close_t_gt_p_ranks_in_domain_and_unknown_map_is_one_domain() {
     // EPYC, 4 CCXs, Close over 8 threads: two consecutive participants per CCX.
     let t = epyc_nps1();
-    let mask = t.cpus().to_vec();
-    let list = Places::LlCaches.resolve(&t, &mask).unwrap();
-    let m = DomainMap::build(&t, &mask, &list, Policy::Close, 0, 8).unwrap();
+    let placer = placer(&t, Places::LlCaches, ProcBind::Close);
+    let m = placer.root_on(t.cpus(), ProcBind::Close, 8);
     assert_eq!(m.domains().len(), 4);
-    assert_eq!(m.participant(5).unwrap().domain_rank, 1);
-    assert_eq!(m.participant(5).unwrap().domain_width, 2);
-    let u = DomainMap::unknown(3);
+    assert_eq!(m.places()[5].domain_rank, 1);
+    assert_eq!(m.places()[5].domain_width, 2);
+    let u = placer.unknown(3);
     assert_eq!(u.domains(), &[DomainKey::UNKNOWN]);
-    assert_eq!(u.participant(2).unwrap().domain_rank, 2);
-    assert!(u.participant(0).unwrap().node.is_unknown());
+    assert_eq!(u.places().len(), 3);
+    assert_eq!(u.places()[2].domain_rank, 2);
+    assert_eq!(u.places()[2].domain_width, 3);
+    assert!(u.places()[0].node.is_unknown());
+    // One participant at the outermost level pins nobody.
+    assert_eq!(
+        placer.root_on(t.cpus(), ProcBind::Close, 1).domains(),
+        &[DomainKey::UNKNOWN]
+    );
+    assert_eq!(serial_map().domains(), &[DomainKey::UNKNOWN]);
+}
+
+/// `domains()` is in order of first appearance in participant order, not in
+/// key order: on a machine whose nodes interleave CPUs, a leader whose mask
+/// starts on the second node lists that node's domain first.
+#[test]
+fn domains_are_in_order_of_first_appearance() {
+    let even: Vec<usize> = (0..8).step_by(2).collect();
+    let odd: Vec<usize> = (1..8).step_by(2).collect();
+    let t = Topology::from_sets(None, Some(vec![(0, even), (1, odd)]), None, None).unwrap();
+    let placer = placer(&t, Places::Threads, ProcBind::Close);
+    // `taskset -c 1-7`: positions are not OS ids, and `S[0] = 1` is on node 1.
+    let mask: Vec<usize> = (1..8).collect();
+    let r = placer.root_on(&mask, ProcBind::Close, 7);
+    assert_eq!(r.domains().len(), 2);
+    assert_eq!(r.domain_index(0), Some(0));
+    assert_eq!(r.places()[0].domain, r.domains()[0]);
+    assert_eq!(r.places()[1].domain, r.domains()[1]);
+    // The leader's domain is the second in key order.
+    assert_eq!(r.places()[0].domain, domain_of(&t, 1));
+    assert_eq!(domain_of(&t, 1), DomainKey(1));
+}
+
+/// A resolution is cached: the same inputs give the same `Arc`, and the
+/// children of a placed region are kept by it.
+#[test]
+fn resolutions_are_cached() {
+    let t = xeon_llc_is_node();
+    let placer = placer(&t, Places::Threads, ProcBind::Close);
+    let a = placer.root_on(t.cpus(), ProcBind::Close, 4);
+    let b = placer.root_on(t.cpus(), ProcBind::Close, 4);
+    assert!(Arc::ptr_eq(&a, &b));
+    let c = placer.root_on(t.cpus(), ProcBind::Close, 2);
+    assert!(!Arc::ptr_eq(&a, &c));
+    assert!(Arc::ptr_eq(
+        &a,
+        &placer.root_on(t.cpus(), ProcBind::Close, 4)
+    ));
+    let kid = placer.child(&a, 2, 2);
+    assert!(Arc::ptr_eq(&kid, &placer.child(&a, 2, 2)));
+    assert_eq!(kid.places().len(), 2);
+    let pre = placer.prefix(&a, 3);
+    assert!(Arc::ptr_eq(&pre, &placer.prefix(&a, 3)));
+    assert_eq!(pre.places().len(), 3);
+    for (p, q) in pre.places().iter().zip(a.places()) {
+        assert_eq!(
+            (p.node, p.domain, p.domain_rank),
+            (q.node, q.domain, q.domain_rank)
+        );
+        assert_eq!(p.domain_width, 3);
+    }
 }

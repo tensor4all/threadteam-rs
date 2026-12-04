@@ -1,25 +1,43 @@
 //! Reading the place map of a region from its token allocates nothing
 //! (threadteam-rs#88, maintainer point 2): `participant`, `domain_index` and
 //! `domains` are reads of a map built once by `Exec::placed`.
+//!
+//! The counter is per thread, so it counts what the reading thread allocates
+//! and nothing else. The first version counted process-wide and failed on
+//! macOS (267 allocations after the loop against 258 before it, with the pool's
+//! worker threads running in the background); the reads themselves run on one
+//! thread and are what this test is about.
 #![cfg(feature = "parallel")]
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 use threadteam::{Exec, Pool, ProcBind};
 
 struct Counting;
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    // `const` and without a destructor: reading or bumping it never allocates.
+    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn bump() {
+    let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+}
+
+fn count() -> usize {
+    ALLOCS.with(Cell::get)
+}
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::SeqCst);
+        bump();
         System.alloc(l)
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         System.dealloc(p, l)
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::SeqCst);
+        bump();
         System.realloc(p, l, n)
     }
 }
@@ -38,7 +56,7 @@ fn reading_the_map_from_a_token_allocates_nothing() {
             "the places of this machine did not resolve"
         );
         let mut sink = 0usize;
-        let before = ALLOCS.load(Ordering::SeqCst);
+        let before = count();
         for n in 0..2000 {
             let p = n % (width + 1); // includes one out-of-range index
             if let Some(pp) = exec.participant(p) {
@@ -47,7 +65,7 @@ fn reading_the_map_from_a_token_allocates_nothing() {
             sink += exec.domain_index(p).unwrap_or(0);
             sink += exec.domains().len();
         }
-        let after = ALLOCS.load(Ordering::SeqCst);
+        let after = count();
         assert_eq!(after, before, "a read allocated ({bind:?}, sink {sink})");
         assert!(sink > 0);
     }

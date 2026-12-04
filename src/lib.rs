@@ -91,7 +91,7 @@ pub use pool::WaitCounters;
 pub use pool::{spawned_workers, Pool, PoolBuilder};
 pub use reserve::{IntoTeamError, Team};
 pub use team::{Cancelled, Participant, TeamExec};
-pub use topology::{Topology, TopologyError};
+pub use topology::{CoreId, Topology, TopologyError};
 
 #[cfg(test)]
 mod tests;

@@ -31,6 +31,26 @@ pub enum Error {
     /// empty list: each needs at least one nesting level.
     #[error("a per-level list (places or proc_bind) must hold at least one level")]
     EmptyLevelList,
+    /// [`PoolBuilder::cpus`](crate::PoolBuilder::cpus) was given no CPU.
+    #[error("an explicit CPU set must name at least one CPU")]
+    EmptyCpuSet,
+    /// [`PoolBuilder::cpus`](crate::PoolBuilder::cpus) named one CPU twice.
+    #[error("CPU {0} is named twice in the explicit CPU set")]
+    DuplicateCpu(usize),
+    /// [`PoolBuilder::cpus`](crate::PoolBuilder::cpus) named a CPU that the
+    /// building thread's affinity mask does not hold (or one this crate cannot
+    /// place, 1024 and above).
+    #[error("CPU {0} of the explicit CPU set is outside the building thread's CPU mask")]
+    CpuOutsideMask(usize),
+    /// [`PoolBuilder::threads`](crate::PoolBuilder::threads) asked for more
+    /// workers than [`PoolBuilder::cpus`](crate::PoolBuilder::cpus) names CPUs.
+    #[error("{threads} threads do not fit the {cpus} CPUs of the explicit CPU set")]
+    ThreadsExceedCpus {
+        /// The requested worker count.
+        threads: usize,
+        /// The number of CPUs in the set.
+        cpus: usize,
+    },
     /// [`TeamExec::split`](crate::TeamExec::split) was given sizes that are
     /// empty, contain a zero, or sum to more than the team size.
     #[error("child team sizes must be non-empty, non-zero and sum to at most the team size")]

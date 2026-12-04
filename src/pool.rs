@@ -5,7 +5,7 @@ use crate::cost::DispatchCosts;
 use crate::error::Error;
 use crate::places::{DomainLevel, Places, ProcBind};
 use crate::policy::{Qos, WaitPolicy};
-use crate::topology::Topology;
+use crate::topology::{CoreId, Topology};
 use core::fmt;
 use core::num::NonZeroUsize;
 use core::sync::atomic::Ordering;
@@ -499,6 +499,7 @@ pub struct PoolBuilder {
     costs: Option<DispatchCosts>,
     spin_polls: u32,
     topology: Option<Topology>,
+    cpus: Option<Vec<CoreId>>,
     levels: Levels,
 }
 
@@ -516,6 +517,7 @@ impl PoolBuilder {
             spin_polls: SPIN_POLLS_DEFAULT,
             levels: Levels::new(),
             topology: None,
+            cpus: None,
         }
     }
 
@@ -752,6 +754,61 @@ impl PoolBuilder {
         self
     }
 
+    /// Builds the pool over exactly these CPUs instead of the building thread's
+    /// whole affinity mask (threadteam-rs#76): a hard constraint on where
+    /// pinned regions place their participants, with the exceptions listed
+    /// under *Limits*: a region of one participant runs inline and unpinned,
+    /// and a leader whose mask holds none of the CPUs is not pinned.
+    ///
+    /// Every root region is placed over its leader's mask cut to this set, so
+    /// pinned leader and members stay inside it, and [`Pool::topology`]
+    /// describes this subset only (the [`Topology`] given to
+    /// [`topology`](Self::topology), else the host's, cut to the CPUs): node,
+    /// domain and socket counts and [`Topology::nodes`] are those of the
+    /// subset. A CPU in the list that the topology does not classify is left
+    /// out of [`Topology::nodes`]. A caller that splits a machine hands each
+    /// pool its own list. No environment variable is read and no other OS CPU
+    /// id is exposed.
+    ///
+    /// Oversubscription pacing (how members park and a leader waits) still
+    /// counts the leader's full mask, not this list.
+    ///
+    /// Without [`threads`](Self::threads) the pool is as wide as the set (and
+    /// no wider than the host's parallelism).
+    ///
+    /// # Limits
+    ///
+    /// A region of one participant (width 1) runs inline on its caller and is
+    /// not pinned, as without `cpus`. A leader whose mask holds none of the
+    /// set's CPUs is not pinned either.
+    ///
+    /// # Errors
+    ///
+    /// [`build`](Self::build) fails before starting a thread, with
+    /// [`Error::EmptyCpuSet`] for an empty list, [`Error::DuplicateCpu`] for a
+    /// repeated CPU, [`Error::CpuOutsideMask`] for a CPU outside the building
+    /// thread's mask (checked where the mask can be read, Linux), and
+    /// [`Error::ThreadsExceedCpus`] when `threads` is larger than the list.
+    /// The members' masks are restored when the pool ends, as without `cpus`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use threadteam::{CoreId, Error, Pool};
+    ///
+    /// assert_eq!(Pool::builder().cpus(&[]).build().unwrap_err(), Error::EmptyCpuSet);
+    /// let host = threadteam::Topology::detect();
+    /// let first: CoreId = host.nodes().next().unwrap().1[0];
+    /// let pool = Pool::builder().cpus(&[first]).build()?;
+    /// assert_eq!(pool.topology().nodes().count(), 1);
+    /// # Ok::<(), Error>(())
+    /// ```
+    #[must_use]
+    pub fn cpus(mut self, cpus: &[CoreId]) -> Self {
+        self.cpus = Some(cpus.to_vec());
+        self
+    }
+
     /// The place kind of each nesting level: entry `d` gives the places of a
     /// region at depth `d`, and the last entry serves every deeper level, as
     /// with `OMP_PLACES`. Default `[Places::Threads]`: one CPU per place.
@@ -874,6 +931,7 @@ impl PoolBuilder {
         if self.levels.places.is_empty() || self.levels.proc_bind.is_empty() {
             return Err(Error::EmptyLevelList);
         }
+        self.check_cpus()?;
         if self.pins_by_default()
             && self
                 .costs
@@ -891,9 +949,10 @@ impl PoolBuilder {
 
     #[cfg(feature = "parallel")]
     fn build_checked(mut self) -> Result<Pool, Error> {
-        let n = self
-            .threads
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, NonZeroUsize::get));
+        let n = self.threads.unwrap_or_else(|| {
+            let host = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+            self.cpus.as_ref().map_or(host, |c| host.min(c.len()))
+        });
         let shared = self.thread_name.is_none()
             && self.on_start.is_none()
             && self.stack_size == DEFAULT_STACK_BYTES
@@ -926,7 +985,7 @@ impl PoolBuilder {
                 self.placer(),
                 self.spin_polls,
             )),
-            topology: self.topology.map(Box::new),
+            topology: self.effective_topology().map(Box::new),
             levels: Box::new(self.levels),
         })
     }
@@ -996,7 +1055,7 @@ impl PoolBuilder {
                 self.placer(),
                 self.spin_polls,
             )),
-            topology: self.topology.map(Box::new),
+            topology: self.effective_topology().map(Box::new),
             levels: Box::new(self.levels),
         })
     }
@@ -1011,13 +1070,67 @@ impl PoolBuilder {
     /// How the pool's regions are placed: its topology, the per-level
     /// `places` and `proc_bind` entries, and `auto_domain`.
     fn placer(&self) -> crate::domain_map::Placer {
-        let topology = self.topology.clone().unwrap_or_else(|| detected().clone());
-        crate::domain_map::Placer::new(
+        let topology = self
+            .effective_topology()
+            .unwrap_or_else(|| detected().clone());
+        let placer = crate::domain_map::Placer::new(
             topology,
             &self.levels.places,
             &self.levels.proc_bind,
             self.levels.auto_domain,
-        )
+        );
+        match &self.cpus {
+            Some(cpus) => placer.with_cpus(&Self::ids(cpus)),
+            None => placer,
+        }
+    }
+
+    fn ids(cpus: &[CoreId]) -> Vec<usize> {
+        cpus.iter().map(|c| c.get()).collect()
+    }
+
+    /// The topology of the pool: the given or detected one, cut to `cpus`
+    /// when they are set; `None` reads the host's on demand.
+    fn effective_topology(&self) -> Option<Topology> {
+        match &self.cpus {
+            Some(cpus) => Some(
+                self.topology
+                    .as_ref()
+                    .unwrap_or_else(|| detected())
+                    .restricted(&Self::ids(cpus)),
+            ),
+            None => self.topology.clone(),
+        }
+    }
+
+    /// Validates the explicit CPU set before anything starts.
+    fn check_cpus(&self) -> Result<(), Error> {
+        let Some(cpus) = &self.cpus else {
+            return Ok(());
+        };
+        if cpus.is_empty() {
+            return Err(Error::EmptyCpuSet);
+        }
+        let mask = crate::pin::read_here();
+        for (i, cpu) in cpus.iter().enumerate() {
+            if cpus[..i].contains(cpu) {
+                return Err(Error::DuplicateCpu(cpu.get()));
+            }
+            let outside = cpu.get() >= crate::pin::MAX_CPUS
+                || mask
+                    .as_ref()
+                    .is_some_and(|m| !crate::pin::contains(m, cpu.get()));
+            if outside {
+                return Err(Error::CpuOutsideMask(cpu.get()));
+            }
+        }
+        match self.threads {
+            Some(threads) if threads > cpus.len() => Err(Error::ThreadsExceedCpus {
+                threads,
+                cpus: cpus.len(),
+            }),
+            _ => Ok(()),
+        }
     }
 }
 

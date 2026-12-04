@@ -158,3 +158,25 @@ fn resolutions_are_cached() {
         assert_eq!(p.domain_width, 3);
     }
 }
+
+#[test]
+fn explicit_cpus_cut_the_leaders_mask() {
+    let t = Topology::from_sets(
+        None,
+        Some(vec![(0, (0..4).collect()), (1, (4..8).collect())]),
+        None,
+        None,
+    )
+    .unwrap();
+    let all: Vec<usize> = (0..8).collect();
+    let placer = placer(&t, Places::Threads, ProcBind::Close).with_cpus(&[5, 6, 7]);
+    let r = placer.root_on(&all, ProcBind::Close, 3);
+    assert_eq!(r.pin(), &Pin::Cpus(Box::new([5, 6, 7])));
+    // Wider than the set: nothing is pinned, and it is counted.
+    assert_eq!(placer.root_on(&all, ProcBind::Close, 4).pin(), &Pin::TooFew);
+    // A leader that holds none of the set is not pinned.
+    assert_eq!(
+        placer.root_on(&[0, 1], ProcBind::Close, 2).pin(),
+        &Pin::Unpinned
+    );
+}

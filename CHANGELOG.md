@@ -25,6 +25,15 @@ All notable changes to `threadteam` are recorded here. The format follows
 
 ### Changed
 
+- **Breaking: `PinStrategy`, `PoolBuilder::pin_strategy` and `Pool::pin_strategy` are removed** (#88). The CPU
+  order of a root team scope is now the place assignment over the leader's mask: participant `k` takes the first
+  CPU of the place `proc_bind` assigns it among the places of the pool's first `places` entry, classified by the
+  pool's `Topology`. The default `[Auto, Close]` keeps a team that fits one NUMA node on it and spreads a wider
+  one; the old `Spread` order (round-robin over nodes) is not reproduced by default, and `Pack` is
+  `proc_bind(&[ProcBind::Close])` over `Places::Threads`. `Exec::proc_bind` now pins its own region, an explicit
+  `Places::List` is honoured, and `Primary` pins like `Close` from the leader's place (documented divergence).
+  Not verified on a multi-node host.
+
 - **Behavior change for callers that are workers of another Rayon pool.** Such a caller of a plain token's `fork`,
   `fork_sized`, `fork_sized_slots` or `for_ranges`, or of any token's `external`, that enters the pool (more than one
   task; for `external`, a budget above one) no longer runs its own pool's jobs while it waits. Code whose

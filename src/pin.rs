@@ -32,16 +32,15 @@
 //!   [`widened`] (`TeamExec::external`) or drop the token first. `into_team` pins
 //!   nothing, so the creating thread keeps `S` for the vendor code that builds a
 //!   pool right there (threadteam-rs#52, tenferro-rs `PERFORMANCE_TIPS.md`).
-//! * **Member `k >= 1` pins itself onto `P[k]`**, the `k`-th CPU of the
-//!   placement order [`order`] gives `S` under the pool's [`PinStrategy`], so
-//!   the members take `n - 1` CPUs of `S` other than `S[0]`, one CPU each.
-//!   `P[0]` is always `S[0]`, the leader's home. Under
-//!   [`PinStrategy::Spread`] (the default) `P` deals the CPUs of `S`
-//!   round-robin over the NUMA nodes `S` spans, so a team narrower than `S` is
-//!   spread over every node it can reach (threadteam-rs#57); under
-//!   [`PinStrategy::Pack`] `P` is `S` in ascending order, the placement before
-//!   0.6 (`P[k] = S[k]`). A member saves its previous mask in its own slot and
-//!   restores it itself before it stops being reserved.
+//! * **Member `k >= 1` pins itself onto `P[k]`**, the first CPU of the place
+//!   that `places::assign` gives participant `k` over `S`, under the region's
+//!   `proc_bind` clause (else the pool's first entry) and the pool's first
+//!   `places` entry ([`PinPlan`]). `P[0]` is always `S[0]`, the leader's home.
+//!   With the default `[Auto, Close]` over one-CPU places a team that fits one
+//!   NUMA node stays on it (`Close`), a wider one is spread (`Spread`).
+//!   `Primary` pins like `Close` from the leader's place. A member saves its
+//!   previous mask in its own slot and restores it itself before it stops being
+//!   reserved.
 //! * **No wrapping.** When `S` has fewer CPUs than the team has participants
 //!   nothing is pinned (today's unpinned placement), the members of a persistent
 //!   team that an earlier scope pinned restore their own masks, and the skip is
@@ -53,9 +52,9 @@
 //! placement and there is no thread-id bookkeeping. Linux only: on other
 //! targets the option is accepted and does nothing. Nothing on a scope's path
 //! allocates: the masks are `cpu_set_t` values on the stack and the placement
-//! order is a stack array the leader computes once per root scope. The node
-//! topology is read from sysfs once per process, when the first pool that
-//! spreads is built ([`host_topology`]).
+//! order is a stack array the leader computes once per distinct mask (a cache
+//! miss allocates). The node map for the multi-node cost term is read from sysfs
+//! once per process ([`host_topology`]).
 //!
 //! **A mask is not a provider's thread count.** Widening the leader to `S`
 //! ([`widened`], `TeamExec::external`) only decides *where* a vendor library's
@@ -66,15 +65,19 @@
 //! one started from a one-CPU thread is confined to that CPU whatever its count
 //! is. Both knobs have to be right; see tenferro-rs `PERFORMANCE_TIPS.md`.
 //!
-//! **Which CPUs, and when they are decided.** The [`PinStrategy`] is fixed for
-//! a pool's life ([`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind))
-//! and the host's node topology for the process's ([`host_topology`]). The
-//! order `P` ([`order`]) is computed by the leader once per placing root scope
-//! ([`Placement::of`]); the sections inside a scope, and the sections a `Team`
-//! token dispatches without a scope, never recompute it: the members keep the
-//! CPUs that scope gave them. Under [`PinStrategy::Spread`] the NUMA effect is
-//! **not verified on this project's hosts**, which all have one NUMA node; on a
-//! one-node mask it places exactly as [`PinStrategy::Pack`].
+//! **Which CPUs, and when they are decided.** The places and the clause come
+//! from the pool ([`PoolBuilder::places`](crate::PoolBuilder::places),
+//! [`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind)) or from an
+//! [`Exec::proc_bind`](crate::Exec::proc_bind) clause, classified by the pool's
+//! [`Topology`](crate::Topology). The order `P` is computed by the leader once
+//! per placing root scope ([`PinPlan::placement`], memoised on the leader's
+//! mask); the sections inside a scope, and the sections a `Team` token
+//! dispatches without a scope, never recompute it: the members keep the CPUs
+//! that scope gave them. A coarser place than one CPU (`NumaDomains`, ...)
+//! gives its participants the place's first CPU, so more participants than
+//! places share CPUs; use one-CPU places or an explicit [`Places::List`](crate::Places::List)
+//! when members must not stack. The NUMA effect is **not verified on this
+//! project's hosts**, which all have one NUMA node.
 //!
 //! The same CPU set decides whether a root scope is *oversubscribed* (see
 //! [`available`]): a team of more participants than the caller's set has CPUs
@@ -299,15 +302,14 @@ pub(crate) fn spans_nodes(nodes: impl IntoIterator<Item = u16>) -> bool {
 }
 
 /// The host's NUMA topology, read once per process from
-/// `/sys/devices/system/node/node*/cpulist`. Empty (every CPU in one group,
-/// so [`PinStrategy::Spread`] places as [`PinStrategy::Pack`]) off Linux and
-/// when sysfs does not list the nodes.
+/// `/sys/devices/system/node/node*/cpulist`. Empty (no node is known) off Linux
+/// and when sysfs does not list the nodes. It only prices a team's nodes
+/// (`node_of`); the placement reads the pool's [`Topology`](crate::Topology).
 ///
 /// The first call allocates and reads files; `PoolBuilder::build` makes it for
-/// a spreading pool, so a root scope never does.
+/// a pool whose team row has a multi-node term, so a root scope never does.
 ///
-/// Tests may pin it ([`set_test_topology`]) to place on a synthetic machine; the
-/// placement rule then runs unchanged, only the node map is injected.
+/// Tests may pin it ([`set_test_topology`]) to price a synthetic machine.
 pub(crate) fn host_topology() -> &'static Topology {
     #[cfg(test)]
     if let Some(topology) = TEST_TOPOLOGY.with(std::cell::Cell::get) {
@@ -326,12 +328,12 @@ std::thread_local! {
 }
 
 /// Makes [`host_topology`] read `topology` on the calling thread instead of the
-/// host's node map, and [`PinStrategy::Spread`] place on it. `None` restores the
+/// host's node map (which prices a team's nodes). `None` restores the
 /// host. Test-only: production always reads the machine it runs on.
 ///
 /// The calling thread is the one that places a root scope
 /// (`exec::pin_scope`), so a test that sets this and then enters a team scope
-/// drives the real path from the pool's strategy to the members' CPUs.
+/// drives the real path from the pool's places to the members' CPUs.
 #[cfg(test)]
 #[cfg_attr(
     not(all(feature = "parallel", target_os = "linux")),

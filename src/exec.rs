@@ -596,10 +596,12 @@ impl<'p> Exec<'p> {
     /// scope the token opens. A [`reborrow`](Exec::reborrow) keeps the clause;
     /// the children of [`fork`](Exec::fork) do not.
     ///
-    /// The clause drives the place map ([`Exec::placed`]); the CPUs a root team
-    /// scope pins its members to still follow the pool's level-0 entry of
-    /// [`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind), not this clause
-    /// (threadteam-rs#88, open).
+    /// The clause drives the place map ([`Exec::placed`]) and the CPUs a root
+    /// team scope of this token pins its members to; it replaces the pool's
+    /// level-0 entry of
+    /// [`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind) for that scope
+    /// (`Unpinned` unpins the members, any other value pins them even on a
+    /// pool whose first entry is `Unpinned`).
     ///
     /// # Examples
     ///

@@ -669,13 +669,13 @@ four. So the row stays the single-node cost and a **multi-node term** goes on to
 (`WidthCosts::with_multi_node`). The term is zero in every built-in row; one host gives the shape, not a default.
 
 A team token is priced at the nodes its own placement spans: the root scope that pins the team records the node of
-each member's CPU (`PinStrategy::Spread` or `Pack`, inside the caller's mask), and the token counts the nodes of its
+each member's CPU (the place assignment of the pool's `places` and `proc_bind`, inside the caller's mask), and the token counts the nodes of its
 leader and members. A team this crate did not place (pinning off or skipped, no CPU sets, no node lists from the
 kernel) and a plain token are priced at one node. With no term installed nothing is recorded or read.
 
 The count is over the **whole token**, not over the participants a given section reaches, so a narrow section on a
 wide token can be priced above its real span, slope included. On four nodes `{0,1}`, `{2,3}`, `{4,5}`, `{6,7}` an
-8-wide Spread placement is `P = [0,2,4,6,1,3,5,7]`; `fork(2)` dispatches its two leaders on `P[0] = 0` and
+8-wide `Spread` placement over one-CPU places on the host's node map is `P = [0,2,4,6,1,3,5,7]`; `fork(2)` dispatches its two leaders on `P[0] = 0` and
 `P[4] = 1`, both on node 0, but the token's members span four nodes, so width 2 is charged the full term. With a
 1 us row, a 2 us step and 100 ns per participant that is 3.2 us instead of 1 us, and `pays(6 us, 1, 2)` is false
 instead of true. This is the intended coarse model; a count specific to the dispatch plan is not part of it.

@@ -105,7 +105,7 @@ pub struct Pool {
 }
 
 /// The per-level placement settings of a pool (threadteam-rs#88 §2, §3, §7).
-/// Stored and read back; placement does not read them yet.
+/// Read back, and read by a root scope's pin (`pin::PinPlan`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Levels {
     places: Box<[Places]>,
@@ -817,8 +817,8 @@ impl PoolBuilder {
     /// The machine this pool places on, instead of the host's
     /// ([`Topology::detect`], read on the first [`Pool::topology`] call).
     ///
-    /// Stored and returned by [`Pool::topology`]; placement does not read it
-    /// yet (threadteam-rs#88).
+    /// Returned by [`Pool::topology`]. Places, `Auto` and the domain map are
+    /// classified by it, and a root scope pins by the places it cuts.
     ///
     /// # Examples
     ///
@@ -877,9 +877,13 @@ impl PoolBuilder {
     /// team scope inside the calling thread's own mask `S`, never outside it:
     /// the leader on `S[0]`, one CPU of `S` per participant, nothing wraps (a
     /// set smaller than the team places nobody and counts in
-    /// [`Pool::pin_skips`]). [`ProcBind::Spread`] and [`ProcBind::Auto`] deal the
-    /// CPUs of `S` round-robin over the NUMA nodes `S` spans;
-    /// [`ProcBind::Close`] and [`ProcBind::Primary`] take `S` in ascending order.
+    /// [`Pool::pin_skips`]). The CPU order is the place assignment of the
+    /// clause over `S` and the first entry of [`PoolBuilder::places`]:
+    /// participant `k` takes the first CPU of the place it is assigned.
+    /// [`ProcBind::Primary`] pins like [`ProcBind::Close`] from the leader's
+    /// place (members keep one CPU each; see `docs/design/placement.md`,
+    /// "Divergences"). An [`Exec::proc_bind`](crate::Exec::proc_bind) clause
+    /// replaces this entry for its own root scope.
     ///
     /// # Errors
     ///
@@ -908,8 +912,8 @@ impl PoolBuilder {
     /// (one last-level-cache sharing set inside one NUMA node) does not change
     /// with it.
     ///
-    /// Stored and returned by [`Pool::auto_domain`]; nothing resolves `Auto`
-    /// yet (threadteam-rs#88).
+    /// Returned by [`Pool::auto_domain`]. `Auto` is resolved against it, both
+    /// in the place map and in the CPU order of a root scope.
     ///
     /// # Examples
     ///

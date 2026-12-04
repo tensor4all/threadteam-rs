@@ -661,7 +661,7 @@ exception the next subsection describes: it calls `home_pin`, which reads the
 mask, finds `{S[0]}` and declines, so it pays one `sched_getaffinity` and no
 write.
 Members keep one CPU of `S` each, `P[k]` for `k >= 1` (which CPUs is the
-`PinStrategy` below; `P[0]` is always `S[0]`). Arm B above is this rule for a
+place assignment below; `P[0]` is always `S[0]`). Arm B above is this rule for a
 scope.
 
 The crate used to do something cleverer: it placed the leader on `S[0]`
@@ -679,77 +679,59 @@ campaign is running there). The vendor-call half of the reason the nudge existed
 is answered by the widening call below; the drift half by the pin itself, held
 by the scope or, for a `Team`, by the section (see "A `Team`'s leader" below).
 
-#### Which CPUs the members take: `PinStrategy` (threadteam-rs#57)
+#### Which CPUs the members take: the place assignment (threadteam-rs#57, #88)
 
-Until 0.5.1 member `k` took `S[k]`, the `k`-th CPU of the caller's mask in
-ascending order, so a team narrower than `S` always sat on the lowest CPUs of
-`S` and, on a multi-socket host, on its first NUMA nodes. Work that writes a
-freshly allocated destination places its pages by first touch on the nodes of
-the threads that write it, so that write used only part of the machine's memory
-controllers.
+`PinStrategy` (0.6, `Spread` / `Pack`) is gone. The CPU order `P` of a root
+team scope is now the place assignment of v1 specification §3.2, over the
+leader's **actual** mask `S` (the mask the leader has when the scope opens):
 
-**The rule now: participant `k` takes `P[k]`, where `P` deals the CPUs of `S`
-round-robin over the NUMA nodes `S` spans** (`PinStrategy::Spread`, the
-default): the first CPU of each node (nodes in the order of their lowest CPU in
-`S`), then the second CPU of each node that has one, and so on, ascending within
-a node. Two nodes `{0, 1}` and `{2, 3}` give `P = 0, 2, 1, 3`. The old order is
-kept, named and reachable: `PoolBuilder::pin_strategy(PinStrategy::Pack)` gives
-`P[k] = S[k]`.
+1. `Places::resolve` cuts `S` into the places of the first entry of
+   `PoolBuilder::places`, classified by the pool's `Topology`; an explicit
+   `Places::List` is honoured as given (positions in `S`), not replaced by the
+   host topology.
+2. The clause is the region's own `Exec::proc_bind` if set, else the first
+   entry of `PoolBuilder::proc_bind`; `Auto` is resolved by `auto_domain`
+   against the partition (all of `S`'s places) and the width.
+3. `places::assign(policy, partition, parent, T, k)` gives participant `k` its
+   place, `parent` being the place holding `S[0]`; participant `k` takes **the
+   first CPU of that place**. So `P[0] = S[0]` always.
 
-Invariants, under both strategies:
+`Unpinned` (pool level 0, or the region's clause) pins nobody; a region clause
+that pins pins even on a pool whose first entry is `Unpinned`. The default
+`[Auto, Close]` over `Places::Threads` keeps a team that fits one NUMA node on
+that node and spreads a wider one, in place of the old always-spread default.
 
-* `P` is a permutation of `S`: a team never takes a CPU outside the caller's
-  mask, no two participants share a CPU, and nothing wraps (a set too small for
-  the team still places nobody, as before).
-* `P[0] = S[0]` (its node is first, and it is that node's first CPU), so the
-  leader's home, the `Team`'s recorded `pin::Home`, `home_pin` and the nested
-  placement of threadteam-rs#54/#55 are unchanged.
-* Under `Spread`, a team of `n` participants on a mask that spans `m` nodes
-  covers `min(n, m)` of them: it is never concentrated on fewer nodes than `S`
-  spans unless it is smaller than the node count allows.
+**Divergences from OpenMP.**
 
-How it is computed: `pin::order(mask, topology, strategy, out)` is a pure
-function of the mask (ascending CPU list), a node topology and the strategy,
-tested without the hardware on synthetic two- and four-node topologies (every
-mask of an 8-CPU machine, every team size) in `src/pin.rs`. At run time the
-leader computes the order once per placing root scope into a stack array
-(`pin::Placement`, no allocation, one sort of at most 1024 entries) and member
-`k` reads its entry in the pin section. The host topology is read once per
-process from `/sys/devices/system/node/node*/cpulist` when the first pool that
-spreads is built; when sysfs lists no nodes (or off Linux) every CPU is in one
-group and `Spread` places exactly as `Pack`. CPUs a partial topology does not
-name are one group of their own. SMT siblings are not treated specially: within
-a node the order is ascending CPU number, which on the usual Linux numbering
-fills physical cores before their siblings.
+* `Primary` pins like `Close` starting at the leader's place: members keep one
+  CPU each and re-binding per region is a non-goal, so `primary` (all `T`
+  participants on one place) cannot be expressed. The place map still reports
+  the parent's place for every participant (one domain, `domain_rank`
+  `0..width-1`). Pinned by `pin::tests::primary_gives_the_cpu_order_of_close`.
+* With places coarser than one CPU and more participants than places,
+  participants of one place share its first CPU. Use one-CPU places or an
+  explicit list when members must not stack.
 
-**The trade-off, and why `Spread` is the default.** The decision rests on the
-allocation pattern of the stack, not on a microbenchmark: tensor4all allocates a
-fresh destination for essentially every contraction, so first touch is the
-common case, while a warm destination is the one a caller has to arrange. The
-reporter of #57 priced both directions (their measurement, not repeated here:
-Xeon Platinum 9242, 2 × 48 cores, 4 NUMA nodes, a 96-thread pool, a strided
-permutation into a destination with 48 participants, ABBA ×6, median µs):
+Invariants kept: a team never takes a CPU outside `S`; `P[0] = S[0]` (the
+leader's home, the `Team`'s recorded `pin::Home`, `home_pin` and the nested
+placement of threadteam-rs#54/#55 are unchanged); a set smaller than the team
+places nobody and counts in `Pool::pin_skips`.
 
-| placement | fresh f64 destination | warm destination |
-| --- | --- | --- |
-| 0.4.0 default, members on `S[k]` (packed onto nodes 0-1) | 190 | **39** |
-| 0.4.0, `pin_participants(false)` | **121** | 52 |
+How it is computed: `pin::PinPlan::placement` runs the above once per placing
+root scope into a stack array (`pin::Placement`) and memoises the last result
+under `(mask, width, clause)`, so a scope on an unchanged mask neither allocates
+nor resolves again; a miss allocates (cold path). Member `k` reads its entry in
+the pin section.
 
-In the reporter's numbers the packed team was 1.57× slower than unpinned on the
-fresh destination and 1.33× faster on the warm one, which they attribute to the
-compact team sharing caches. Paying 1.57× on the common case to win 1.33× on the
-uncommon one is the wrong default for a library, so the default spreads; a
-caller that has measured warm destinations sets `Pack`. **What `Spread` may give
-up is that warm case**: whoever re-packs the default should see the 39 against
-52 µs first.
-
-**Not verified here.** The table compares packed against *unpinned*, not
-against `Spread`, and it is the reporter's measurement. No host in this fleet
-has more than one NUMA node (broccoli and primerose report one), so this change
-makes no performance claim: whether `Spread` recovers the fresh-destination time
-is unmeasured, and the node-coverage property is checked by the unit tests
-only. The re-measurement on a multi-node host is left to the reporter of #57 as
-the acceptance step.
+**History and the trade-off of #57.** Until 0.5.1 member `k` took `S[k]`; 0.6
+dealt `S` round-robin over the NUMA nodes (`Spread`) because first touch of a
+freshly allocated destination places pages on the writers' nodes. The
+reporter of #57 priced packed against unpinned (their measurement, not
+repeated here: Xeon Platinum 9242, 2 × 48 cores, 4 NUMA nodes, 48
+participants: fresh f64 destination 190 µs packed against 121 µs unpinned, warm
+39 against 52 µs). **Not verified here:** no host in this fleet has more than
+one NUMA node, so this change makes no performance claim; the placement rules
+are checked on synthetic topologies only.
 
 #### Widening the leader for a vendor call: `TeamExec::external`
 

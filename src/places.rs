@@ -36,8 +36,7 @@
 //! `Auto` is resolved to `Close` or `Spread` by [`ProcBind::resolve`] before
 //! placement, and `Unpinned` places nothing.
 
-// The pool consumes this module in the next phase of #88; until then only the
-// tests reach the crate-private part.
+// `assign_into` is reached by tests only.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::fmt;

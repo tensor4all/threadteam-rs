@@ -370,7 +370,7 @@ impl Pool {
     /// thread's CPU set had fewer CPUs than the team had participants.
     ///
     /// Such a scope runs with the scheduler's placement, as with
-    /// [`PoolBuilder::pin_participants`] off; members never wrap around the set
+    /// a level-0 `ProcBind::Unpinned`; members never wrap around the set
     /// (participants stacked on one CPU measured slower than one thread). A
     /// non-zero count means the caller asked for a wider team than its mask
     /// allows, which is the case to fix on the caller's side (a wider

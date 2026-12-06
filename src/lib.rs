@@ -70,6 +70,7 @@ mod topology;
 #[cfg(feature = "trace")]
 pub mod trace;
 mod track;
+mod workspace;
 
 pub use cost::{
     pays_at, width_for_by, width_for_split_by, width_profile_by, DispatchCosts, DispatchKind,
@@ -92,6 +93,12 @@ pub use pool::{spawned_workers, Pool, PoolBuilder};
 pub use reserve::{IntoTeamError, Team};
 pub use team::{Cancelled, Participant, TeamExec};
 pub use topology::{CoreId, Topology, TopologyError};
+#[cfg(loom)]
+#[doc(hidden)]
+pub use workspace::GrowModel;
+pub use workspace::{
+    DomainPanel, Workspace, WorkspaceError, WorkspaceReq, WorkspaceReservation, WorkspaceStats,
+};
 
 #[cfg(test)]
 mod tests;

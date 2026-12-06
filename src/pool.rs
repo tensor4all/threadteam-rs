@@ -101,6 +101,8 @@ pub struct Pool {
     /// The per-level placement settings (`places`, `proc_bind`,
     /// `auto_domain`). Boxed for the same reason as `topology`.
     levels: Box<Levels>,
+    /// `PoolBuilder::workspace_limit`.
+    workspace_limit: Option<usize>,
 }
 
 /// The per-level placement settings of a pool (threadteam-rs#88 §2, §3, §7).
@@ -211,6 +213,10 @@ impl Pool {
     /// ```
     pub fn dispatch_costs(&self) -> DispatchCosts {
         self.awake.dispatch_costs()
+    }
+
+    pub(crate) fn workspace_limit(&self) -> Option<usize> {
+        self.workspace_limit
     }
 
     /// The machine of this pool: the one given to [`PoolBuilder::topology`],
@@ -501,6 +507,7 @@ pub struct PoolBuilder {
     topology: Option<Topology>,
     cpus: Option<Vec<CoreId>>,
     levels: Levels,
+    workspace_limit: Option<usize>,
 }
 
 impl PoolBuilder {
@@ -518,7 +525,27 @@ impl PoolBuilder {
             levels: Levels::new(),
             topology: None,
             cpus: None,
+            workspace_limit: None,
         }
+    }
+
+    /// The cap in bytes of the workspace of a [`Team`](crate::Team) made from
+    /// this pool, instead of the topology-derived default
+    /// (`max(100 MiB, 2 × Σ L3 of the team's domains + 2 × width × L2)`).
+    /// [`Team::set_workspace_limit`](crate::Team::set_workspace_limit)
+    /// changes it later.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let pool = threadteam::Pool::builder().threads(1).workspace_limit(1 << 20).build()?;
+    /// let team = pool.into_team(1).expect("an idle pool");
+    /// assert_eq!(team.workspace_stats().limit, 1 << 20);
+    /// # Ok::<(), threadteam::Error>(())
+    /// ```
+    pub fn workspace_limit(mut self, bytes: usize) -> Self {
+        self.workspace_limit = Some(bytes);
+        self
     }
 
     /// Number of worker threads. Defaults to the available parallelism.
@@ -997,6 +1024,7 @@ impl PoolBuilder {
             )),
             topology: self.effective_topology().map(Box::new),
             levels: Box::new(self.levels),
+            workspace_limit: self.workspace_limit,
         })
     }
 
@@ -1067,6 +1095,7 @@ impl PoolBuilder {
             )),
             topology: self.effective_topology().map(Box::new),
             levels: Box::new(self.levels),
+            workspace_limit: self.workspace_limit,
         })
     }
 }

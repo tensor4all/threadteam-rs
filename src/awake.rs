@@ -547,6 +547,15 @@ impl Awake {
     /// (`Section::fanout`) only to its group heads, which publish it to the
     /// rest of their groups ([`publish_group`](Self::publish_group)). Members
     /// the section does not address are not touched.
+    /// Sections published to any slot so far (tests: "no extra dispatch").
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) fn generations(&self) -> usize {
+        self.slots
+            .iter()
+            .map(|s| s.gen.load(Ordering::SeqCst))
+            .sum()
+    }
+
     pub(crate) fn publish(&self, section: &Section) {
         if section.fanout == 0 {
             self.publish_to(section, 0..section.dispatched);

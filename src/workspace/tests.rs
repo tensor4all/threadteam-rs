@@ -1,0 +1,564 @@
+//! Workspace acceptance on one host (v1 specification §9): injected
+//! topologies and recording sections, never a timing.
+
+use super::*;
+use crate::places::tests::{epyc_nps1, xeon_llc_is_node, xeon_snc2};
+use crate::{CoreId, Exec, Pool, ProcBind, Team, TeamExec, Topology};
+use std::collections::HashMap;
+use std::sync::atomic::AtomicUsize;
+use std::sync::Mutex;
+use std::thread::ThreadId;
+use std::time::Duration;
+
+const MIB: usize = 1 << 20;
+const CPUS16: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+fn layout(size: usize) -> Layout {
+    Layout::from_size_align(size, 64).unwrap()
+}
+
+fn req(member: usize, domain: Option<usize>) -> WorkspaceReq {
+    WorkspaceReq {
+        per_member: layout(member),
+        per_domain: domain.map(layout),
+    }
+}
+
+fn team_with(width: usize, limit: Option<usize>) -> Team {
+    let mut b = Pool::builder()
+        .threads(width)
+        .topology(xeon_llc_is_node())
+        .acquire_timeout(Duration::from_secs(10));
+    if let Some(l) = limit {
+        b = b.workspace_limit(l);
+    }
+    b.build().unwrap().into_team(width).expect("an idle pool")
+}
+
+/// Runs `f` on the team's token scope placed over the synthetic 16-CPU Xeon.
+fn placed<R>(
+    team: &Team,
+    width: usize,
+    cpus: &[usize],
+    bind: ProcBind,
+    f: impl FnOnce(TeamExec<'_>) -> R,
+) -> R {
+    team.exec(width)
+        .team(|t| f(t.placed_on(cpus, bind)))
+        .unwrap()
+}
+
+fn grown(team: &Team) -> Vec<(ThreadId, usize)> {
+    team.workspace
+        .grown
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+#[test]
+fn a_plain_pool_token_has_no_workspace() {
+    // A generous acquisition timeout: a cold member may be slow to wake on a loaded runner.
+    let pool = Pool::builder()
+        .threads(2)
+        .acquire_timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    Exec::new(&pool, 2)
+        .unwrap()
+        .team(|mut t| {
+            assert_eq!(
+                t.reserve(&req(4096, None)).unwrap_err(),
+                WorkspaceError::NoWorkspace
+            );
+        })
+        .unwrap();
+}
+
+#[test]
+fn invalid_requests_are_refused_before_anything_is_held() {
+    let team = team_with(2, None);
+    placed(&team, 2, &CPUS16, ProcBind::Spread, |mut t| {
+        let mut bad =
+            |r: WorkspaceReq| matches!(t.reserve(&r), Err(WorkspaceError::InvalidRequest(_)));
+        assert!(bad(WorkspaceReq {
+            per_member: Layout::from_size_align(0, 1).unwrap(),
+            per_domain: None
+        }));
+        assert!(bad(WorkspaceReq {
+            per_member: Layout::from_size_align(8, 2 * page_size()).unwrap(),
+            per_domain: None
+        }));
+        assert!(bad(WorkspaceReq {
+            per_member: layout(8),
+            per_domain: Some(Layout::from_size_align(0, 1).unwrap())
+        }));
+    });
+    assert_eq!(team.workspace_stats().entries, 0);
+}
+
+#[test]
+fn cold_grow_is_once_on_each_users_own_thread_and_warm_calls_neither_grow_nor_dispatch_extra() {
+    let team = team_with(4, None);
+    let gens = || team.pool().awake.generations();
+    let r = req(MIB, Some(2 * MIB));
+    // (thread, scratch, panel, rank, domain) of every participant.
+    type Seen = (ThreadId, usize, usize, usize, DomainKey);
+    let run = |t: &mut TeamExec<'_>| -> (Vec<Seen>, usize, usize) {
+        let seen = Mutex::new(vec![None; 4]);
+        let before = gens();
+        let mut res = t.reserve(&r).unwrap();
+        // `reserve` dispatches nothing.
+        assert_eq!(gens(), before);
+        res.run_with(|p, ws| {
+            let place = ws.place();
+            let panel = ws.domain_panel();
+            let s = ws.member_scratch();
+            assert_eq!(s.len(), MIB);
+            assert_eq!(s.as_ptr() as usize % page_size(), 0);
+            assert!(panel.len() >= 2 * MIB);
+            // The consumer's first write decides placement.
+            s[0].write(p.index() as u8);
+            seen.lock().unwrap()[p.index()] = Some((
+                std::thread::current().id(),
+                s.as_ptr() as usize,
+                panel.as_ptr() as usize,
+                place.domain_rank,
+                place.domain,
+            ));
+        })
+        .unwrap();
+        // One dispatch for the whole call, grow phase included.
+        let dispatches = gens() - before;
+        let n = grown(&team).len();
+        (
+            seen.into_inner().unwrap().into_iter().flatten().collect(),
+            dispatches,
+            n,
+        )
+    };
+    let mut seen_cold = Vec::new();
+    team.exec(4)
+        .team(|t| {
+            let mut t = t.placed_on(&CPUS16, ProcBind::Spread);
+            let (seen, dispatches, entries) = run(&mut t);
+            assert_eq!(seen.len(), 4);
+            let domains: Vec<_> = {
+                let mut d: Vec<_> = seen.iter().map(|s| s.4).collect();
+                d.dedup();
+                d
+            };
+            // Four slots and one panel per domain, each grown once.
+            assert_eq!(entries, 4 + t.domains().len());
+            assert_eq!(dispatches, 3, "one section, three dispatched members");
+            let log: HashMap<usize, ThreadId> =
+                grown(&team).into_iter().map(|(t, p)| (p, t)).collect();
+            for (tid, scratch, panel, rank, _) in &seen {
+                assert_eq!(log[scratch], *tid, "a slot is grown by its own participant");
+                if *rank == 0 {
+                    assert_eq!(log[panel], *tid, "a panel by its domain's rank 0");
+                }
+            }
+            // Members of one domain share the panel; domains have their own.
+            for a in &seen {
+                for b in &seen {
+                    assert_eq!(a.2 == b.2, a.4 == b.4);
+                    assert!(a.1 == b.1 || a.1.abs_diff(b.1) >= MIB, "slots overlap");
+                    if a.1 != b.1 {
+                        assert!(a.1.abs_diff(b.1) >= MIB);
+                    }
+                }
+            }
+            assert!(!domains.is_empty());
+            seen_cold = seen;
+            // Warm: same scratch, no grow, one dispatch.
+            let (seen, dispatches, entries_now) = run(&mut t);
+            assert_eq!(entries_now, entries);
+            assert_eq!(dispatches, 3);
+            assert_eq!(
+                seen.iter().map(|s| (s.1, s.2)).collect::<Vec<_>>(),
+                seen_cold.iter().map(|s| (s.1, s.2)).collect::<Vec<_>>()
+            );
+        })
+        .unwrap();
+    let stats = team.workspace_stats();
+    assert_eq!(stats.entries, 4 + 2);
+    assert_eq!(stats.retained_bytes, 4 * MIB + 2 * 2 * MIB);
+}
+
+#[test]
+fn a_cap_check_is_exact_and_an_oversized_request_reports_all_three_numbers() {
+    // Two participants, 1 MiB each: exactly 2 MiB fits a 2 MiB cap.
+    let team = team_with(2, Some(2 * MIB));
+    placed(&team, 2, &CPUS16, ProcBind::Spread, |mut t| {
+        t.reserve(&req(MIB, None))
+            .unwrap()
+            .run_with(|_, _| {})
+            .unwrap();
+    });
+    assert_eq!(team.workspace_stats().retained_bytes, 2 * MIB);
+    // A request that alone needs 4 MiB: refused, nothing cleared, nothing grown.
+    let n = grown(&team).len();
+    placed(&team, 2, &CPUS16, ProcBind::Spread, |mut t| {
+        let err = t.reserve(&req(2 * MIB, None)).unwrap_err();
+        assert_eq!(
+            err,
+            WorkspaceError::ExceedsCap {
+                configured: 2 * MIB,
+                retained: 2 * MIB,
+                required: 4 * MIB
+            }
+        );
+    });
+    assert_eq!(grown(&team).len(), n);
+    assert_eq!(team.workspace_stats().retained_bytes, 2 * MIB);
+}
+
+#[test]
+fn node_switching_under_pressure_clears_idle_entries_and_succeeds() {
+    // The spec's example scaled down: a 100-unit cap, 64 units on each of two
+    // nodes in succession. Here 2 MiB cap, one participant of 1.5 MiB... use
+    // two participants of 1 MiB per node.
+    let team = team_with(2, Some(2 * MIB));
+    let r = req(MIB, None);
+    // Both participants on node 0 (mask 0..8), then both on node 1 (8..16).
+    placed(&team, 2, &CPUS16[..8], ProcBind::Close, |mut t| {
+        assert!(t.places().iter().all(|p| p.node == t.places()[0].node));
+        t.reserve(&r).unwrap().run_with(|_, _| {}).unwrap();
+    });
+    let first = team.workspace_stats();
+    assert_eq!((first.entries, first.retained_bytes), (2, 2 * MIB));
+    placed(&team, 2, &CPUS16[8..], ProcBind::Close, |mut t| {
+        assert!(t.places().iter().all(|p| p.node == t.places()[0].node));
+        t.reserve(&r).unwrap().run_with(|_, _| {}).unwrap();
+    });
+    let second = team.workspace_stats();
+    assert_eq!((second.entries, second.retained_bytes), (2, 2 * MIB));
+    // Back to node 0: the idle node-1 entries go, the call succeeds again.
+    placed(&team, 2, &CPUS16[..8], ProcBind::Close, |mut t| {
+        t.reserve(&r).unwrap().run_with(|_, _| {}).unwrap();
+    });
+    assert_eq!(team.workspace_stats().retained_bytes, 2 * MIB);
+}
+
+#[test]
+fn a_node_that_becomes_unknown_takes_other_entries() {
+    let team = team_with(2, None);
+    let r = req(MIB, None);
+    placed(&team, 2, &CPUS16, ProcBind::Close, |mut t| {
+        assert!(!t.places()[0].node.is_unknown());
+        t.reserve(&r).unwrap().run_with(|_, _| {}).unwrap();
+    });
+    assert_eq!(team.workspace_stats().entries, 2);
+    // CPUs the topology does not list: the map is unknown.
+    placed(&team, 2, &[100, 101], ProcBind::Close, |mut t| {
+        assert!(t.places().iter().all(|p| p.node.is_unknown()));
+        t.reserve(&r).unwrap().run_with(|_, _| {}).unwrap();
+    });
+    assert_eq!(team.workspace_stats().entries, 4);
+}
+
+#[test]
+fn an_allocation_failure_returns_before_consumer_code_and_the_retry_completes() {
+    let team = team_with(4, None);
+    let ran = AtomicUsize::new(0);
+    team.fail_workspace_alloc_after(Some(1));
+    placed(&team, 4, &CPUS16, ProcBind::Spread, |mut t| {
+        let mut res = t.reserve(&req(MIB, None)).unwrap();
+        let err = res.run_with(|_, _| {
+            ran.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(err, Err(WorkspaceError::Alloc { bytes: MIB }));
+        assert_eq!(ran.load(Ordering::SeqCst), 0, "the output is untouched");
+        team.fail_workspace_alloc_after(None);
+        // The same reservation completes: only the missing entries grow.
+        res.run_with(|_, _| {
+            ran.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+    });
+    assert_eq!(ran.load(Ordering::SeqCst), 4);
+    let s = team.workspace_stats();
+    assert_eq!((s.entries, s.retained_bytes), (4, 4 * MIB));
+}
+
+#[test]
+fn nested_children_get_entries_disjoint_from_the_live_parent_and_from_each_other() {
+    let team = team_with(4, None);
+    let r = req(MIB, Some(MIB));
+    let ranges: Mutex<Vec<(&'static str, usize, usize)>> = Mutex::new(Vec::new());
+    placed(&team, 4, &CPUS16, ProcBind::Spread, |mut t| {
+        let mut parent = t.reserve(&r).unwrap();
+        parent
+            .run_with(|p, ws| {
+                let s = ws.member_scratch();
+                let ptr = s.as_ptr() as usize;
+                s.iter_mut().take(8).for_each(|b| {
+                    b.write(0xA0 + p.index() as u8);
+                });
+                ranges.lock().unwrap().push(("parent", ptr, MIB));
+                if ws.place().domain_rank == 0 {
+                    ranges.lock().unwrap().push((
+                        "parent-panel",
+                        ws.domain_panel().as_ptr() as usize,
+                        MIB,
+                    ));
+                }
+            })
+            .unwrap();
+        parent
+            .split(&[2, 2], |c, mut child| {
+                let mut res = child.reserve(&r).unwrap();
+                res.run_with(|p, ws| {
+                    let s = ws.member_scratch();
+                    s.iter_mut().take(8).for_each(|b| {
+                        b.write(0xC0 + 16 * c as u8 + p.index() as u8);
+                    });
+                    ranges
+                        .lock()
+                        .unwrap()
+                        .push(("child", s.as_ptr() as usize, MIB));
+                    if ws.place().domain_rank == 0 {
+                        ranges.lock().unwrap().push((
+                            "child-panel",
+                            ws.domain_panel().as_ptr() as usize,
+                            MIB,
+                        ));
+                    }
+                })
+                .unwrap();
+            })
+            .unwrap();
+    });
+    let all = ranges.into_inner().unwrap();
+    assert!(all.iter().any(|r| r.0 == "child") && all.iter().any(|r| r.0 == "parent"));
+    for (i, a) in all.iter().enumerate() {
+        for b in &all[i + 1..] {
+            assert!(
+                a.1 + a.2 <= b.1 || b.1 + b.2 <= a.1,
+                "{} and {} overlap",
+                a.0,
+                b.0
+            );
+        }
+    }
+    // The parent's live data survived its children: its slots were not
+    // cleared, regrown or handed on (idle now, still there).
+    placed(&team, 4, &CPUS16, ProcBind::Spread, |mut t| {
+        t.reserve(&r)
+            .unwrap()
+            .run_with(|p, ws| {
+                let s = ws.member_scratch();
+                for b in &s[..8] {
+                    assert_eq!(unsafe { b.assume_init() }, 0xA0 + p.index() as u8);
+                }
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn limits_clear_and_stats_follow_the_spec() {
+    let mut team = team_with(2, Some(8 * MIB));
+    assert_eq!(team.workspace_stats().limit, 8 * MIB);
+    placed(&team, 2, &CPUS16, ProcBind::Spread, |mut t| {
+        t.reserve(&req(MIB, Some(MIB)))
+            .unwrap()
+            .run_with(|_, _| {})
+            .unwrap();
+    });
+    let s = team.workspace_stats();
+    assert!(s.entries >= 3 && s.retained_bytes == s.entries * MIB);
+    // A limit above the retained bytes keeps the entries.
+    team.set_workspace_limit(4 * MIB);
+    assert_eq!(team.workspace_stats().entries, s.entries);
+    // A limit below them clears the idle ones first.
+    team.set_workspace_limit(MIB / 2);
+    let s = team.workspace_stats();
+    assert_eq!((s.entries, s.retained_bytes, s.limit), (0, 0, MIB / 2));
+    // `clear` keeps the configured limit.
+    team.set_workspace_limit(3 * MIB);
+    placed(&team, 2, &CPUS16, ProcBind::Spread, |mut t| {
+        t.reserve(&req(MIB, None))
+            .unwrap()
+            .run_with(|_, _| {})
+            .unwrap();
+    });
+    assert_eq!(team.workspace_stats().entries, 2);
+    team.clear_workspace();
+    let s = team.workspace_stats();
+    assert_eq!((s.entries, s.retained_bytes, s.limit), (0, 0, 3 * MIB));
+}
+
+#[test]
+fn an_entry_held_by_a_live_reservation_is_never_cleared_by_pressure() {
+    // Cap 3 MiB: the parent holds 2 MiB (2 slots); a child needing 2 MiB more
+    // cannot clear them and gets `ExceedsCap` with the live bytes as retained.
+    let team = team_with(2, Some(3 * MIB));
+    let r = req(MIB, None);
+    placed(&team, 2, &CPUS16, ProcBind::Spread, |mut t| {
+        let mut parent = t.reserve(&r).unwrap();
+        parent.run_with(|_, _| {}).unwrap();
+        parent.fork(1, |_, mut child| {
+            let err = child.reserve(&r).unwrap_err();
+            assert_eq!(
+                err,
+                WorkspaceError::ExceedsCap {
+                    configured: 3 * MIB,
+                    retained: 2 * MIB,
+                    required: 2 * MIB
+                }
+            );
+        });
+    });
+}
+
+fn with_sizes(mut t: Topology, l3: usize, l2: usize) -> Topology {
+    let cpus: Vec<CoreId> = t.cpus().iter().map(|&c| CoreId::new(c)).collect();
+    let l3s: Vec<(CoreId, usize)> = cpus.iter().map(|&c| (c, l3)).collect();
+    t = t
+        .with_l2_bytes(&l3s.iter().map(|&(c, _)| (c, l2)).collect::<Vec<_>>())
+        .unwrap();
+    t.with_llc_bytes_everywhere(l3)
+}
+
+#[test]
+fn the_default_cap_follows_the_topology_with_a_floor() {
+    let keys = |n: usize| -> Vec<DomainKey> { (0..n).map(DomainKey::from_index).collect() };
+    // Xeon, one L3 per socket (36 MiB), 1 MiB L2: two domains, 16 participants.
+    let xeon = with_sizes(xeon_llc_is_node(), 36 * MIB, MIB);
+    assert_eq!(default_limit(&xeon, &keys(2), 16), (2 * 72 + 2 * 16) * MIB);
+    // The floor holds for a small team, and for unknown domains and sizes.
+    assert_eq!(default_limit(&xeon, &keys(2), 1), (2 * 72 + 2) * MIB);
+    assert_eq!(default_limit(&xeon, &[DomainKey::UNKNOWN], 4), CAP_FLOOR);
+    assert_eq!(default_limit(&xeon_llc_is_node(), &keys(2), 16), CAP_FLOOR);
+    // SNC2: four domains (the L3 is cut at the node boundary).
+    let snc2 = with_sizes(xeon_snc2(), 36 * MIB, MIB);
+    assert_eq!(snc2.domain_count(), 4);
+    assert_eq!(
+        default_limit(&snc2, &keys(4), 16),
+        (2 * 4 * 36 + 2 * 16) * MIB
+    );
+    // EPYC NPS1: four CCX domains of 32 MiB, 512 KiB L2, 64 participants.
+    let epyc = with_sizes(epyc_nps1(), 32 * MIB, MIB / 2);
+    assert_eq!(epyc.domain_count(), 4);
+    assert_eq!(default_limit(&epyc, &keys(4), 64), (2 * 4 * 32 + 64) * MIB);
+    // Fewer domains in the team: only those count.
+    assert_eq!(default_limit(&epyc, &keys(1), 8), CAP_FLOOR);
+    assert_eq!(default_limit(&epyc, &keys(2), 64), (2 * 2 * 32 + 64) * MIB);
+}
+
+#[test]
+fn a_team_reports_the_floor_without_cache_sizes_and_the_override_otherwise() {
+    let team = team_with(2, None);
+    assert_eq!(team.workspace_stats().limit, CAP_FLOOR);
+    let team = team_with(2, Some(123));
+    assert_eq!(team.workspace_stats().limit, 123);
+}
+
+#[test]
+fn the_default_cap_of_a_team_sums_every_domain_of_the_pool_topology() {
+    let snc2 = with_sizes(xeon_snc2(), 36 * MIB, MIB);
+    assert_eq!(snc2.domain_count(), 4);
+    let team = Pool::builder()
+        .threads(2)
+        .topology(snc2)
+        .acquire_timeout(Duration::from_secs(10))
+        .build()
+        .unwrap()
+        .into_team(2)
+        .expect("an idle pool");
+    assert_eq!(
+        team.workspace_stats().limit,
+        (2 * 4 * 36 + 2 * 2) * MIB,
+        "all four domains of the pool's topology, whatever the token's placement"
+    );
+}
+
+#[test]
+fn a_panel_failure_reports_the_panel_size_and_the_first_failure_wins() {
+    let team = team_with(1, None);
+    let ran = AtomicUsize::new(0);
+    // The slot (first) succeeds, the panel (second) is refused.
+    team.fail_workspace_alloc_after(Some(1));
+    team.exec(1)
+        .team(|mut t| {
+            let mut res = t.reserve(&req(MIB, Some(4 * MIB))).unwrap();
+            let err = res.run_with(|_, _| {
+                ran.fetch_add(1, Ordering::SeqCst);
+            });
+            assert_eq!(err, Err(WorkspaceError::Alloc { bytes: 4 * MIB }));
+            assert_eq!(ran.load(Ordering::SeqCst), 0);
+            team.fail_workspace_alloc_after(None);
+            res.run_with(|_, _| {
+                ran.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+        })
+        .unwrap();
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+}
+
+/// A warm reservation never yields a scratch shorter than requested or a null
+/// panel, whatever the previous requests left in the entries: larger, smaller
+/// and differently split sizes, with and without a panel.
+#[test]
+fn a_warm_reservation_never_yields_a_short_scratch_or_a_null_panel() {
+    let team = team_with(2, None);
+    let ran = AtomicUsize::new(0);
+    let sizes = [
+        (4096, Some(8192)),
+        (8192, Some(4096)),
+        (4096, None),
+        (MIB, Some(4096)),
+        (4096, Some(MIB)),
+        (4096, Some(MIB)),
+        (MIB, Some(MIB)),
+    ];
+    team.exec(2)
+        .team(|mut t| {
+            for (member, domain) in sizes {
+                let mut r = t.reserve(&req(member, domain)).unwrap();
+                for _ in 0..2 {
+                    r.run_with(|_, ws| {
+                        assert_eq!(ws.member_scratch().len(), member);
+                        let panel = ws.domain_panel();
+                        match domain {
+                            Some(d) => {
+                                assert!(!panel.as_ptr().is_null());
+                                assert!(panel.len() >= d);
+                                assert_eq!(panel.as_ptr() as usize % page_size(), 0);
+                            }
+                            None => assert!(panel.is_empty()),
+                        }
+                        ran.fetch_add(1, Ordering::SeqCst);
+                    })
+                    .unwrap();
+                }
+            }
+        })
+        .unwrap();
+    assert_eq!(ran.load(Ordering::SeqCst), sizes.len() * 2 * 2);
+}
+
+/// The panel is there on the first section of a reservation whose slots were
+/// already big enough (only the panel is cold).
+#[test]
+fn a_cold_panel_over_warm_slots_is_grown_and_visible() {
+    let team = team_with(2, None);
+    team.exec(2)
+        .team(|mut t| {
+            t.reserve(&req(MIB, None))
+                .unwrap()
+                .run_with(|_, _| {})
+                .unwrap();
+            t.reserve(&req(4096, Some(MIB)))
+                .unwrap()
+                .run_with(|_, ws| {
+                    assert!(!ws.domain_panel().as_ptr().is_null());
+                    assert!(ws.domain_panel().len() >= MIB);
+                })
+                .unwrap();
+        })
+        .unwrap();
+}

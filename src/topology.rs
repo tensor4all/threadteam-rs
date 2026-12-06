@@ -136,6 +136,9 @@ pub struct Topology {
     /// `(cpu, bytes)` of the last-level cache each CPU reaches, ascending by
     /// CPU. Empty unless the caller gave sizes.
     cache_bytes: Box<[(usize, usize)]>,
+    /// `(cpu, bytes)` of the L2 cache each CPU reaches, ascending by CPU.
+    /// Empty unless the caller or sysfs gave sizes.
+    l2_bytes: Box<[(usize, usize)]>,
 }
 
 /// Why a [`Topology`] could not be built ([`Topology::from_sysfs`],
@@ -209,12 +212,20 @@ impl Topology {
         let mut all_packages = true;
         let mut all_cores = true;
         let mut all_caches = true;
+        let mut llc_sizes: Vec<(usize, usize)> = Vec::new();
+        let mut l2_sizes: Vec<(usize, usize)> = Vec::new();
         for (cpu, dir) in &cpu_dirs {
             let topo = dir.join("topology");
             if !topo.is_dir() {
                 continue;
             }
             cpus.push(*cpu);
+            if let Some(bytes) = last_level_cache_bytes(dir) {
+                llc_sizes.push((*cpu, bytes));
+            }
+            if let Some(bytes) = l2_cache_bytes(dir) {
+                l2_sizes.push((*cpu, bytes));
+            }
             match read_trimmed(&topo.join("physical_package_id")).and_then(|s| s.parse().ok()) {
                 Some(package) => packages.push((package, *cpu)),
                 None => all_packages = false,
@@ -267,13 +278,25 @@ impl Topology {
                 })
                 .collect()
         });
-        Topology::assemble(
+        let mut topology = Topology::assemble(
             cpus,
             sockets,
             (!nodes.is_empty()).then_some(nodes),
             all_caches.then_some(caches),
             all_cores.then_some(cores),
-        )
+        )?;
+        // Sizes only for CPUs the levels kept (`cpus` may have been replaced
+        // by the nodes' lists above); `cpu_dirs` is ascending, so both are
+        // sorted by CPU.
+        let kept = |sizes: Vec<(usize, usize)>| -> Box<[(usize, usize)]> {
+            sizes
+                .into_iter()
+                .filter(|(c, _)| topology.cpus.binary_search(c).is_ok())
+                .collect()
+        };
+        topology.cache_bytes = kept(llc_sizes);
+        topology.l2_bytes = kept(l2_sizes);
+        Ok(topology)
     }
 
     /// A topology from its sets directly, for tests that inject a machine:
@@ -422,14 +445,99 @@ impl Topology {
     }
 
     /// The size in bytes of the last-level cache `cpu` reaches, when this
-    /// topology was built with sizes ([`from_cpu_sets`](Self::from_cpu_sets));
-    /// `None` for a CPU without one, always for a topology read from sysfs or
-    /// detected.
+    /// topology was built with sizes ([`from_cpu_sets`](Self::from_cpu_sets))
+    /// or read them from sysfs ([`detect`](Self::detect),
+    /// [`from_sysfs`](Self::from_sysfs)); `None` for a CPU without one.
     pub fn cache_bytes(&self, cpu: CoreId) -> Option<usize> {
         self.cache_bytes
             .binary_search_by_key(&cpu.get(), |&(c, _)| c)
             .ok()
             .map(|i| self.cache_bytes[i].1)
+    }
+
+    /// This topology with the L2 sizes `l2_bytes` (`(cpu, bytes)`, at most one
+    /// entry per CPU), read back with [`l2_bytes`](Self::l2_bytes). A topology
+    /// from [`from_cpu_sets`](Self::from_cpu_sets) has none until given here;
+    /// the workspace cap of a [`Team`](crate::Team) uses them
+    /// ([`Team::workspace_stats`](crate::Team::workspace_stats)).
+    ///
+    /// # Errors
+    ///
+    /// A [`TopologyError`] when an entry names a CPU this topology does not
+    /// list, is repeated or is zero.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use threadteam::{CoreId, Topology};
+    /// let c = CoreId::new;
+    /// let t = Topology::from_cpu_sets(&[&[c(0), c(1)]], &[&[c(0), c(1)]], &[&[c(0), c(1)]], &[&[c(0)], &[c(1)]], &[])?
+    ///     .with_l2_bytes(&[(c(0), 1 << 20)])?;
+    /// assert_eq!(t.l2_bytes(c(0)), Some(1 << 20));
+    /// assert_eq!(t.l2_bytes(c(1)), None);
+    /// # Ok::<(), threadteam::TopologyError>(())
+    /// ```
+    pub fn with_l2_bytes(
+        mut self,
+        l2_bytes: &[(CoreId, usize)],
+    ) -> Result<Topology, TopologyError> {
+        let mut bytes: Vec<(usize, usize)> = Vec::with_capacity(l2_bytes.len());
+        for &(cpu, size) in l2_bytes {
+            if size == 0 {
+                return Err(TopologyError::new(format!(
+                    "CPU {} has a zero L2 size",
+                    cpu.get()
+                )));
+            }
+            if self.cpus.binary_search(&cpu.get()).is_err() {
+                return Err(TopologyError::new(format!(
+                    "an L2 size names CPU {}, which is in no set",
+                    cpu.get()
+                )));
+            }
+            bytes.push((cpu.get(), size));
+        }
+        bytes.sort_unstable();
+        if let Some(w) = bytes.windows(2).find(|w| w[0].0 == w[1].0) {
+            return Err(TopologyError::new(format!(
+                "CPU {} has two L2 sizes",
+                w[0].0
+            )));
+        }
+        self.l2_bytes = bytes.into();
+        Ok(self)
+    }
+
+    /// The size in bytes of the L2 cache `cpu` reaches: read from sysfs by
+    /// [`detect`](Self::detect), or given to
+    /// [`with_l2_bytes`](Self::with_l2_bytes); `None` when unknown.
+    pub fn l2_bytes(&self, cpu: CoreId) -> Option<usize> {
+        self.l2_bytes
+            .binary_search_by_key(&cpu.get(), |&(c, _)| c)
+            .ok()
+            .map(|i| self.l2_bytes[i].1)
+    }
+
+    /// The last-level cache bytes of domain `i` (the `i`-th
+    /// [`DomainKey`](crate::DomainKey)): the size of any of its CPUs, `0`
+    /// when unknown.
+    pub(crate) fn domain_llc_bytes(&self, i: usize) -> usize {
+        self.caches
+            .get(i)
+            .and_then(|d| d.cpus.iter().find_map(|&c| self.cache_bytes(CoreId(c))))
+            .unwrap_or(0)
+    }
+
+    /// Test support: the last-level cache size of every CPU.
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) fn with_llc_bytes_everywhere(mut self, bytes: usize) -> Topology {
+        self.cache_bytes = self.cpus.iter().map(|&c| (c, bytes)).collect();
+        self
+    }
+
+    /// The largest L2 size of any CPU, `0` when unknown.
+    pub(crate) fn max_l2_bytes(&self) -> usize {
+        self.l2_bytes.iter().map(|&(_, b)| b).max().unwrap_or(0)
     }
 
     /// One socket, one NUMA domain (node 0) and one cache domain over `cpus`,
@@ -450,6 +558,7 @@ impl Topology {
             }]),
             cores: cpus.iter().map(|&c| Box::from([c])).collect(),
             cache_bytes: Box::default(),
+            l2_bytes: Box::default(),
             cpus,
         }
     }
@@ -539,6 +648,7 @@ impl Topology {
             caches: caches.into(),
             cores: cores.into(),
             cache_bytes: Box::default(),
+            l2_bytes: Box::default(),
         })
     }
 
@@ -638,6 +748,12 @@ impl Topology {
             .copied()
             .filter(|(c, _)| cpus.binary_search(c).is_ok())
             .collect();
+        let l2_bytes: Box<[(usize, usize)]> = self
+            .l2_bytes
+            .iter()
+            .copied()
+            .filter(|(c, _)| cpus.binary_search(c).is_ok())
+            .collect();
         Topology::assemble(
             cpus,
             Some(nonempty(self.sockets.iter().map(|s| keep(s)).collect())),
@@ -649,6 +765,7 @@ impl Topology {
         )
         .map(|mut t| {
             t.cache_bytes = cache_bytes;
+            t.l2_bytes = l2_bytes;
             t
         })
         .unwrap_or_else(|_| Topology::single(allowed.to_vec()))
@@ -784,6 +901,66 @@ fn last_level_cache(dir: &Path) -> Option<Vec<usize>> {
         })
         .max_by_key(|&(level, _)| level)
         .map(|(_, shared)| shared)
+}
+
+/// Parses a sysfs cache `size` (`"32768K"`, `"36M"`, `"512"`) into bytes.
+fn parse_cache_size(s: &str) -> Option<usize> {
+    let s = s.trim();
+    let (digits, unit) = match s.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
+        Some((i, _)) => s.split_at(i),
+        None => (s, ""),
+    };
+    let n: usize = digits.parse().ok()?;
+    let mult = match unit.trim() {
+        "" => 1,
+        "K" | "k" => 1 << 10,
+        "M" | "m" => 1 << 20,
+        "G" | "g" => 1 << 30,
+        "T" | "t" => 1 << 40,
+        _ => return None,
+    };
+    n.checked_mul(mult).filter(|&b| b > 0)
+}
+
+/// The size of the last-level unified cache of the CPU at `dir`.
+fn last_level_cache_bytes(dir: &Path) -> Option<usize> {
+    numbered(&dir.join("cache"), "index")
+        .into_iter()
+        .filter_map(|(_, index)| {
+            if read_trimmed(&index.join("type"))? != "Unified" {
+                return None;
+            }
+            let level: u32 = read_trimmed(&index.join("level"))?.parse().ok()?;
+            Some((
+                level,
+                parse_cache_size(&read_trimmed(&index.join("size"))?)?,
+            ))
+        })
+        .max_by_key(|&(level, _)| level)
+        .map(|(_, bytes)| bytes)
+}
+
+/// The size of the level-2 cache of the CPU at `dir`: the `Unified` one when
+/// the CPU exposes it, else the `Data` one, whatever the index order.
+fn l2_cache_bytes(dir: &Path) -> Option<usize> {
+    numbered(&dir.join("cache"), "index")
+        .into_iter()
+        .filter_map(|(_, index)| {
+            let preference = match read_trimmed(&index.join("type"))?.as_str() {
+                "Unified" => 1,
+                "Data" => 0,
+                _ => return None,
+            };
+            if read_trimmed(&index.join("level"))?.parse::<u32>().ok()? != 2 {
+                return None;
+            }
+            Some((
+                preference,
+                parse_cache_size(&read_trimmed(&index.join("size"))?)?,
+            ))
+        })
+        .max_by_key(|&(preference, _)| preference)
+        .map(|(_, bytes)| bytes)
 }
 
 /// The entries `<prefix><n>` of `dir`, by ascending `n`.

@@ -46,6 +46,12 @@ macro_rules! opaque_key {
                 $name(i as u32)
             }
 
+            /// The index of the key among its level's items, `None` for
+            /// [`Self::UNKNOWN`].
+            pub(crate) fn index(self) -> Option<usize> {
+                (!self.is_unknown()).then_some(self.0 as usize)
+            }
+
             /// Whether this is [`Self::UNKNOWN`].
             pub fn is_unknown(self) -> bool {
                 self == Self::UNKNOWN

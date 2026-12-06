@@ -12,7 +12,7 @@
 use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use loom::sync::Arc;
 use loom::thread;
-use threadteam::Parker;
+use threadteam::{GrowModel, Parker};
 
 const IDLE: usize = 1;
 const RESERVED: usize = 3;
@@ -235,6 +235,93 @@ fn a_cancellation_wakes_a_participant_asleep_in_a_barrier() {
         cancelled.store(true, Ordering::SeqCst);
         sync.wake();
         assert!(!waiter.join().unwrap());
+    });
+}
+
+/// The grow phase of a reserved section (threadteam-rs#103), on the real
+/// code: `GrowModel::section` is `WorkspaceReservation::run_with`'s per-
+/// participant handshake (`Entry::grow` on the real entries, the failure
+/// record, the early return, the per-entry check before the consumer's view),
+/// closed by the real `Barrier`. One leader and one member sharing a domain;
+/// the leader grows the panel. Each must see the whole phase: a barrier that
+/// did not order the entry stores shows up as a short scratch or a null
+/// panel; a lost wake-up deadlocks.
+fn run_sections(
+    model: &Arc<GrowModel>,
+    barrier: &Arc<Barrier>,
+    cancelled: &Arc<AtomicBool>,
+    sync: &Arc<Parker>,
+) -> (Option<(usize, usize)>, Option<(usize, usize)>) {
+    let peer = {
+        let (model, barrier, cancelled, sync) = (
+            model.clone(),
+            barrier.clone(),
+            cancelled.clone(),
+            sync.clone(),
+        );
+        thread::spawn(move || {
+            model.section(1, || {
+                barrier.arrive(&cancelled, Some(&sync), &mut Waiter::new(0))
+            })
+        })
+    };
+    let mine = model.section(0, || {
+        barrier.arrive(cancelled, Some(sync), &mut Waiter::new(0))
+    });
+    (mine, peer.join().unwrap())
+}
+
+#[test]
+fn the_grow_handshake_publishes_every_entry_before_consumer_code() {
+    model(|| {
+        let m = Arc::new(GrowModel::new(4096, 8192));
+        let barrier = Arc::new(Barrier::new(2));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let sync = Arc::new(Parker::new());
+        let (a, b) = run_sections(&m, &barrier, &cancelled, &sync);
+        assert_eq!(a, Some((4096, 8192)));
+        assert_eq!(b, Some((4096, 8192)));
+        assert_eq!(m.failed(), 0);
+    });
+}
+
+/// The OS refuses one entry: neither participant reaches the consumer, and
+/// the refused size is recorded.
+#[test]
+fn a_failed_grow_in_the_real_handshake_is_seen_by_every_participant() {
+    model(|| {
+        let m = Arc::new(GrowModel::new(4096, 8192));
+        m.refuse_next_alloc();
+        let barrier = Arc::new(Barrier::new(2));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let sync = Arc::new(Parker::new());
+        let (a, b) = run_sections(&m, &barrier, &cancelled, &sync);
+        assert_eq!((a, b), (None, None));
+        assert_ne!(m.failed(), 0);
+    });
+}
+
+/// A participant cancelled out of the barrier (a peer panicked) returns before
+/// the consumer's view, and the member asleep in the barrier is woken.
+#[test]
+fn a_cancelled_grow_barrier_skips_the_consumer_and_wakes_the_member() {
+    model(|| {
+        let m = Arc::new(GrowModel::new(4096, 8192));
+        let barrier = Arc::new(Barrier::new(3));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let sync = Arc::new(Parker::new());
+        let member = {
+            let (m, barrier, cancelled, sync) =
+                (m.clone(), barrier.clone(), cancelled.clone(), sync.clone());
+            thread::spawn(move || {
+                m.section(1, || {
+                    barrier.arrive(&cancelled, Some(&sync), &mut Waiter::new(0))
+                })
+            })
+        };
+        cancelled.store(true, Ordering::SeqCst);
+        sync.wake();
+        assert_eq!(member.join().unwrap(), None);
     });
 }
 

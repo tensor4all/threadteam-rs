@@ -204,6 +204,12 @@ fn fake_sysfs(name: &str, with_core_cpus_list: bool, with_cache: bool) -> TempTr
                 tree.write(&format!("{idx}/level"), &format!("{level}\n"));
                 tree.write(&format!("{idx}/type"), &format!("{ty}\n"));
                 tree.write(&format!("{idx}/shared_cpu_list"), &format!("{shared}\n"));
+                let size = match (level, ty) {
+                    (1, _) => "32K",
+                    (2, _) => "1024K",
+                    _ => "36M",
+                };
+                tree.write(&format!("{idx}/size"), &format!("{size}\n"));
             }
         }
     }
@@ -223,6 +229,85 @@ fn from_sysfs_reads_a_fake_tree() {
         sets(t.cores()),
         vec![vec![0, 2], vec![1, 3], vec![4, 6], vec![5, 7]]
     );
+}
+
+#[test]
+fn from_sysfs_reads_the_l2_and_last_level_sizes() {
+    let tree = fake_sysfs("sizes", true, true);
+    let t = Topology::from_sysfs(&tree.0).unwrap();
+    for cpu in 0..8 {
+        assert_eq!(t.l2_bytes(CoreId::new(cpu)), Some(1 << 20));
+        assert_eq!(t.cache_bytes(CoreId::new(cpu)), Some(36 << 20));
+    }
+    assert_eq!(t.domain_llc_bytes(0), 36 << 20);
+    assert_eq!(t.domain_llc_bytes(2), 0, "no such domain");
+    assert_eq!(t.max_l2_bytes(), 1 << 20);
+    // A restricted topology keeps the sizes of its CPUs.
+    let sub = t.restricted(&[4, 5]);
+    assert_eq!(sub.l2_bytes(CoreId::new(4)), Some(1 << 20));
+    assert_eq!(sub.l2_bytes(CoreId::new(0)), None);
+    // Without cache directories there are no sizes.
+    let tree = fake_sysfs("nosizes", true, false);
+    let t = Topology::from_sysfs(&tree.0).unwrap();
+    assert_eq!(
+        (t.l2_bytes(CoreId::new(0)), t.cache_bytes(CoreId::new(0))),
+        (None, None)
+    );
+}
+
+/// A CPU's cache directory with the given `(type, size)` at levels 2, in
+/// index order.
+fn l2_dir(name: &str, caches: &[(&str, &str)]) -> TempTree {
+    let tree = TempTree::new(name);
+    for (i, (ty, size)) in caches.iter().enumerate() {
+        tree.write(&format!("cache/index{i}/level"), "2\n");
+        tree.write(&format!("cache/index{i}/type"), &format!("{ty}\n"));
+        tree.write(&format!("cache/index{i}/size"), &format!("{size}\n"));
+    }
+    tree
+}
+
+#[test]
+fn the_l2_prefers_the_unified_cache_whatever_the_index_order() {
+    let a = l2_dir("l2-data-first", &[("Data", "256K"), ("Unified", "2048K")]);
+    assert_eq!(l2_cache_bytes(&a.0), Some(2 << 20));
+    let b = l2_dir(
+        "l2-unified-first",
+        &[("Unified", "2048K"), ("Data", "256K")],
+    );
+    assert_eq!(l2_cache_bytes(&b.0), Some(2 << 20));
+    let c = l2_dir("l2-data-only", &[("Instruction", "64K"), ("Data", "256K")]);
+    assert_eq!(l2_cache_bytes(&c.0), Some(256 << 10));
+}
+
+#[test]
+fn cache_sizes_parse_the_sysfs_units() {
+    assert_eq!(parse_cache_size("32768K"), Some(32 << 20));
+    assert_eq!(parse_cache_size("36M\n"), Some(36 << 20));
+    assert_eq!(parse_cache_size("512"), Some(512));
+    assert_eq!(parse_cache_size("1G"), Some(1 << 30));
+    assert_eq!(parse_cache_size("0K"), None);
+    assert_eq!(parse_cache_size("K"), None);
+    assert_eq!(parse_cache_size("3T"), Some(3 << 40));
+    assert_eq!(parse_cache_size("3P"), None);
+}
+
+#[test]
+fn with_l2_bytes_checks_its_entries() {
+    let c = CoreId::new;
+    let t = Topology::from_cpu_sets(
+        &[&[c(0), c(1)]],
+        &[&[c(0), c(1)]],
+        &[&[c(0), c(1)]],
+        &[&[c(0)], &[c(1)]],
+        &[],
+    )
+    .unwrap();
+    assert!(t.clone().with_l2_bytes(&[(c(0), 0)]).is_err());
+    assert!(t.clone().with_l2_bytes(&[(c(5), 1)]).is_err());
+    assert!(t.clone().with_l2_bytes(&[(c(0), 1), (c(0), 2)]).is_err());
+    let t = t.with_l2_bytes(&[(c(1), 7)]).unwrap();
+    assert_eq!((t.l2_bytes(c(0)), t.l2_bytes(c(1))), (None, Some(7)));
 }
 
 #[test]

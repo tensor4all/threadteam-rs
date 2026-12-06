@@ -180,6 +180,8 @@ where 0.4.0 left its mask whole. Three things to change:
   section dispatched without a scope, pins the leader under the mask the calling
   thread has, and keeps it there until the token that entered it ends.
 
+**From 0.6.x:** 0.7.0 removes `PinStrategy`, `pin_strategy`, `pin_participants` (use `proc_bind`; see `CHANGELOG.md`), makes `Topology::detect` report cache sizes, and adds the team workspace (`TeamExec::reserve`). A `Team` retains workspace pages only after a `reserve`, up to its cap.
+
 **From 0.5.0 and 0.5.1:** both pinned the thread that calls `Pool::into_team` onto
 `S[0]` until the `Team` was dropped (`pin::TeamPin`, still in 0.5.1), so a vendor thread pool
 built there (MKL, OpenBLAS), a plain `std::thread::spawn` and a second `Pool` all

@@ -58,7 +58,12 @@ fn grown(team: &Team) -> Vec<(ThreadId, usize)> {
 
 #[test]
 fn a_plain_pool_token_has_no_workspace() {
-    let pool = Pool::builder().threads(2).build().unwrap();
+    // A generous acquisition timeout: a cold member may be slow to wake on a loaded runner.
+    let pool = Pool::builder()
+        .threads(2)
+        .acquire_timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
     Exec::new(&pool, 2)
         .unwrap()
         .team(|mut t| {

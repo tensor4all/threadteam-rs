@@ -82,7 +82,6 @@ This is a minor release of a 0.x crate: it removes `PinStrategy`, `PoolBuilder::
   reservations of `TeamExec::reserve`, up to the default cap `max(100 MiB, 2 × Σ L3 of the team's domains + 2 × width × L2)`
   (`PoolBuilder::workspace_limit`, `Team::set_workspace_limit`), until `Team::clear_workspace` or the team drops. A
   program that never calls `reserve` retains nothing. A plain `Pool` token has no workspace (`WorkspaceError::NoWorkspace`).
-- `WorkspaceError` is `#[non_exhaustive]`-style new API: match it with a wildcard arm.
 
 - **Breaking: `PinStrategy`, `PoolBuilder::pin_strategy` and `Pool::pin_strategy` are removed** (#88). The CPU
   order of a root team scope is now the place assignment over the leader's mask: participant `k` takes a CPU of
@@ -347,3 +346,20 @@ The minor bump is for the surface below.
   [`docs/design/placement.md`](docs/design/placement.md).
 - Documentation only: #40 and #41 state what the placement and waiting code
   does.
+
+## Verification
+
+Checks behind the 0.7.0 entry:
+
+- `Cargo.toml` and `Cargo.lock` both say `0.7.0`.
+- This entry is documentation only; no Rust code changed in this commit.
+- The pre-push checklist in `AGENTS.md` is the gate for the code.
+- Not verified: pinning on a multi-node host (see **Changed**), and no `v0.6.1` or `v0.7.0` tag exists yet, so the
+  compare links below resolve once the release is tagged.
+
+[Unreleased]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/tensor4all/threadteam-rs/compare/v0.6.1...v0.7.0
+[0.6.1]: https://github.com/tensor4all/threadteam-rs/compare/v0.6.0...v0.6.1
+[0.6.0]: https://github.com/tensor4all/threadteam-rs/compare/v0.5.1...v0.6.0
+[0.5.1]: https://github.com/tensor4all/threadteam-rs/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/tensor4all/threadteam-rs/releases/tag/v0.5.0

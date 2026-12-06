@@ -7,6 +7,12 @@ All notable changes to `threadteam` are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-07
+
+This is a minor release of a 0.x crate: it removes `PinStrategy`, `PoolBuilder::pin_strategy`,
+`PoolBuilder::pin_participants` and their readers (#88), and changes pinning and Team behavior (#111, see
+**Changed**). A `threadteam = "0.6"` pin does not take it; move to `"0.7"`.
+
 ### Added
 
 - Team workspace (#103; a section never hands out a short scratch or a null panel, `Alloc` reports the first refused size, the default cap sums every domain of the pool's topology, v1 specification §4 of tensor4all-meta `numa-workspace-v1.md`): `TeamExec::reserve(&WorkspaceReq)`
@@ -67,6 +73,15 @@ All notable changes to `threadteam` are recorded here. The format follows
     assignment left them, and are placed by the pool's entry for the next level (they re-bind no thread).
 
 ### Changed
+
+- **Breaking (behavior): `Topology::detect` and `Topology::from_sysfs` now report cache sizes** (#111). `cache_bytes`
+  was always `None` for a detected topology and now holds the last-level cache size of each CPU; `l2_bytes` is new.
+  Code that treated `None` from a detected topology as "unknown" must handle `Some`. A CPU without a readable
+  `cache/index*/size` still reports `None`.
+- **Breaking (behavior): a `Team` now owns a workspace store** (#111). It retains fresh OS pages (`mmap`) for the
+  reservations of `TeamExec::reserve`, up to the default cap `max(100 MiB, 2 × Σ L3 of the team's domains + 2 × width × L2)`
+  (`PoolBuilder::workspace_limit`, `Team::set_workspace_limit`), until `Team::clear_workspace` or the team drops. A
+  program that never calls `reserve` retains nothing. A plain `Pool` token has no workspace (`WorkspaceError::NoWorkspace`).
 
 - **Breaking: `PinStrategy`, `PoolBuilder::pin_strategy` and `Pool::pin_strategy` are removed** (#88). The CPU
   order of a root team scope is now the place assignment over the leader's mask: participant `k` takes a CPU of
@@ -331,3 +346,20 @@ The minor bump is for the surface below.
   [`docs/design/placement.md`](docs/design/placement.md).
 - Documentation only: #40 and #41 state what the placement and waiting code
   does.
+
+## Verification
+
+Checks behind the 0.7.0 entry:
+
+- `Cargo.toml` and `Cargo.lock` both say `0.7.0`.
+- This entry is documentation only; no Rust code changed in this commit.
+- The pre-push checklist in `AGENTS.md` is the gate for the code.
+- Not verified: pinning on a multi-node host (see **Changed**), and no `v0.6.1` or `v0.7.0` tag exists yet, so the
+  compare links below resolve once the release is tagged.
+
+[Unreleased]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/tensor4all/threadteam-rs/compare/v0.6.1...v0.7.0
+[0.6.1]: https://github.com/tensor4all/threadteam-rs/compare/v0.6.0...v0.6.1
+[0.6.0]: https://github.com/tensor4all/threadteam-rs/compare/v0.5.1...v0.6.0
+[0.5.1]: https://github.com/tensor4all/threadteam-rs/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/tensor4all/threadteam-rs/releases/tag/v0.5.0

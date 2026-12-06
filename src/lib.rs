@@ -93,6 +93,9 @@ pub use pool::{spawned_workers, Pool, PoolBuilder};
 pub use reserve::{IntoTeamError, Team};
 pub use team::{Cancelled, Participant, TeamExec};
 pub use topology::{CoreId, Topology, TopologyError};
+#[cfg(loom)]
+#[doc(hidden)]
+pub use workspace::GrowModel;
 pub use workspace::{
     DomainPanel, Workspace, WorkspaceError, WorkspaceReq, WorkspaceReservation, WorkspaceStats,
 };

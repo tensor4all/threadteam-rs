@@ -916,6 +916,7 @@ fn parse_cache_size(s: &str) -> Option<usize> {
         "K" | "k" => 1 << 10,
         "M" | "m" => 1 << 20,
         "G" | "g" => 1 << 30,
+        "T" | "t" => 1 << 40,
         _ => return None,
     };
     n.checked_mul(mult).filter(|&b| b > 0)
@@ -939,20 +940,27 @@ fn last_level_cache_bytes(dir: &Path) -> Option<usize> {
         .map(|(_, bytes)| bytes)
 }
 
-/// The size of the level-2 cache of the CPU at `dir` (unified, or data).
+/// The size of the level-2 cache of the CPU at `dir`: the `Unified` one when
+/// the CPU exposes it, else the `Data` one, whatever the index order.
 fn l2_cache_bytes(dir: &Path) -> Option<usize> {
     numbered(&dir.join("cache"), "index")
         .into_iter()
-        .find_map(|(_, index)| {
-            let kind = read_trimmed(&index.join("type"))?;
-            if kind != "Unified" && kind != "Data" {
-                return None;
-            }
+        .filter_map(|(_, index)| {
+            let preference = match read_trimmed(&index.join("type"))?.as_str() {
+                "Unified" => 1,
+                "Data" => 0,
+                _ => return None,
+            };
             if read_trimmed(&index.join("level"))?.parse::<u32>().ok()? != 2 {
                 return None;
             }
-            parse_cache_size(&read_trimmed(&index.join("size"))?)
+            Some((
+                preference,
+                parse_cache_size(&read_trimmed(&index.join("size"))?)?,
+            ))
         })
+        .max_by_key(|&(preference, _)| preference)
+        .map(|(_, bytes)| bytes)
 }
 
 /// The entries `<prefix><n>` of `dir`, by ascending `n`.

@@ -450,3 +450,110 @@ fn a_team_reports_the_floor_without_cache_sizes_and_the_override_otherwise() {
     let team = team_with(2, Some(123));
     assert_eq!(team.workspace_stats().limit, 123);
 }
+
+#[test]
+fn the_default_cap_of_a_team_sums_every_domain_of_the_pool_topology() {
+    let snc2 = with_sizes(xeon_snc2(), 36 * MIB, MIB);
+    assert_eq!(snc2.domain_count(), 4);
+    let team = Pool::builder()
+        .threads(2)
+        .topology(snc2)
+        .acquire_timeout(Duration::from_secs(10))
+        .build()
+        .unwrap()
+        .into_team(2)
+        .expect("an idle pool");
+    assert_eq!(
+        team.workspace_stats().limit,
+        (2 * 4 * 36 + 2 * 2) * MIB,
+        "all four domains of the pool's topology, whatever the token's placement"
+    );
+}
+
+#[test]
+fn a_panel_failure_reports_the_panel_size_and_the_first_failure_wins() {
+    let team = team_with(1, None);
+    let ran = AtomicUsize::new(0);
+    // The slot (first) succeeds, the panel (second) is refused.
+    team.fail_workspace_alloc_after(Some(1));
+    team.exec(1)
+        .team(|mut t| {
+            let mut res = t.reserve(&req(MIB, Some(4 * MIB))).unwrap();
+            let err = res.run_with(|_, _| {
+                ran.fetch_add(1, Ordering::SeqCst);
+            });
+            assert_eq!(err, Err(WorkspaceError::Alloc { bytes: 4 * MIB }));
+            assert_eq!(ran.load(Ordering::SeqCst), 0);
+            team.fail_workspace_alloc_after(None);
+            res.run_with(|_, _| {
+                ran.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+        })
+        .unwrap();
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+}
+
+/// A warm reservation never yields a scratch shorter than requested or a null
+/// panel, whatever the previous requests left in the entries: larger, smaller
+/// and differently split sizes, with and without a panel.
+#[test]
+fn a_warm_reservation_never_yields_a_short_scratch_or_a_null_panel() {
+    let team = team_with(2, None);
+    let ran = AtomicUsize::new(0);
+    let sizes = [
+        (4096, Some(8192)),
+        (8192, Some(4096)),
+        (4096, None),
+        (MIB, Some(4096)),
+        (4096, Some(MIB)),
+        (4096, Some(MIB)),
+        (MIB, Some(MIB)),
+    ];
+    team.exec(2)
+        .team(|mut t| {
+            for (member, domain) in sizes {
+                let mut r = t.reserve(&req(member, domain)).unwrap();
+                for _ in 0..2 {
+                    r.run_with(|_, ws| {
+                        assert_eq!(ws.member_scratch().len(), member);
+                        let panel = ws.domain_panel();
+                        match domain {
+                            Some(d) => {
+                                assert!(!panel.as_ptr().is_null());
+                                assert!(panel.len() >= d);
+                                assert_eq!(panel.as_ptr() as usize % page_size(), 0);
+                            }
+                            None => assert!(panel.is_empty()),
+                        }
+                        ran.fetch_add(1, Ordering::SeqCst);
+                    })
+                    .unwrap();
+                }
+            }
+        })
+        .unwrap();
+    assert_eq!(ran.load(Ordering::SeqCst), sizes.len() * 2 * 2);
+}
+
+/// The panel is there on the first section of a reservation whose slots were
+/// already big enough (only the panel is cold).
+#[test]
+fn a_cold_panel_over_warm_slots_is_grown_and_visible() {
+    let team = team_with(2, None);
+    team.exec(2)
+        .team(|mut t| {
+            t.reserve(&req(MIB, None))
+                .unwrap()
+                .run_with(|_, _| {})
+                .unwrap();
+            t.reserve(&req(4096, Some(MIB)))
+                .unwrap()
+                .run_with(|_, ws| {
+                    assert!(!ws.domain_panel().as_ptr().is_null());
+                    assert!(ws.domain_panel().len() >= MIB);
+                })
+                .unwrap();
+        })
+        .unwrap();
+}

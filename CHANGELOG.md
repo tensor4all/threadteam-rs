@@ -9,7 +9,7 @@ All notable changes to `threadteam` are recorded here. The format follows
 
 ### Added
 
-- Team workspace (#103, v1 specification §4 of tensor4all-meta `numa-workspace-v1.md`): `TeamExec::reserve(&WorkspaceReq)`
+- Team workspace (#103; a section never hands out a short scratch or a null panel, `Alloc` reports the first refused size, the default cap sums every domain of the pool's topology, v1 specification §4 of tensor4all-meta `numa-workspace-v1.md`): `TeamExec::reserve(&WorkspaceReq)`
   -> `WorkspaceReservation` (`run_with(|participant, workspace| ..)`, `split`, `fork`), `Workspace::{member_scratch, place,
   domain_panel}`, `DomainPanel`, `WorkspaceError::{NoWorkspace, ExceedsCap, Alloc, InvalidRequest}`, `Team::{workspace_stats,
   set_workspace_limit, clear_workspace}`, `WorkspaceStats` and `PoolBuilder::workspace_limit`. A `Team` retains per-member

@@ -255,6 +255,31 @@ fn from_sysfs_reads_the_l2_and_last_level_sizes() {
     );
 }
 
+/// A CPU's cache directory with the given `(type, size)` at levels 2, in
+/// index order.
+fn l2_dir(name: &str, caches: &[(&str, &str)]) -> TempTree {
+    let tree = TempTree::new(name);
+    for (i, (ty, size)) in caches.iter().enumerate() {
+        tree.write(&format!("cache/index{i}/level"), "2\n");
+        tree.write(&format!("cache/index{i}/type"), &format!("{ty}\n"));
+        tree.write(&format!("cache/index{i}/size"), &format!("{size}\n"));
+    }
+    tree
+}
+
+#[test]
+fn the_l2_prefers_the_unified_cache_whatever_the_index_order() {
+    let a = l2_dir("l2-data-first", &[("Data", "256K"), ("Unified", "2048K")]);
+    assert_eq!(l2_cache_bytes(&a.0), Some(2 << 20));
+    let b = l2_dir(
+        "l2-unified-first",
+        &[("Unified", "2048K"), ("Data", "256K")],
+    );
+    assert_eq!(l2_cache_bytes(&b.0), Some(2 << 20));
+    let c = l2_dir("l2-data-only", &[("Instruction", "64K"), ("Data", "256K")]);
+    assert_eq!(l2_cache_bytes(&c.0), Some(256 << 10));
+}
+
 #[test]
 fn cache_sizes_parse_the_sysfs_units() {
     assert_eq!(parse_cache_size("32768K"), Some(32 << 20));
@@ -263,7 +288,8 @@ fn cache_sizes_parse_the_sysfs_units() {
     assert_eq!(parse_cache_size("1G"), Some(1 << 30));
     assert_eq!(parse_cache_size("0K"), None);
     assert_eq!(parse_cache_size("K"), None);
-    assert_eq!(parse_cache_size("3T"), None);
+    assert_eq!(parse_cache_size("3T"), Some(3 << 40));
+    assert_eq!(parse_cache_size("3P"), None);
 }
 
 #[test]

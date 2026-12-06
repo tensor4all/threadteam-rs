@@ -24,13 +24,13 @@
 //!   differ.
 
 use crate::domain_map::{DomainKey, NodeKey, ParticipantPlace};
+use crate::sync::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use crate::team::{Participant, TeamExec};
 use core::alloc::Layout;
 use core::fmt;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// The floor of the default cap: 100 MiB.
@@ -57,6 +57,9 @@ pub(crate) fn page_size() -> usize {
 
 /// `bytes` fresh pages from the OS (`bytes` a multiple of the page size).
 fn os_alloc(bytes: usize) -> Option<NonNull<u8>> {
+    if bytes == 0 {
+        return None;
+    }
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     {
         // SAFETY: an anonymous private mapping with no address hint.
@@ -79,7 +82,7 @@ fn os_alloc(bytes: usize) -> Option<NonNull<u8>> {
     #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
     {
         let layout = Layout::from_size_align(bytes, page_size()).ok()?;
-        // SAFETY: `bytes` is non-zero (the callers grow to a positive size).
+        // SAFETY: `bytes` is non-zero (checked at the top of the function).
         NonNull::new(unsafe { std::alloc::alloc(layout) })
     }
 }
@@ -162,7 +165,8 @@ pub enum WorkspaceError {
     /// The OS refused the pages of an entry.
     #[error("the OS refused {bytes} bytes of workspace pages")]
     Alloc {
-        /// The size that was refused.
+        /// The size of the first refused entry (page-rounded): the slot's or
+        /// the panel's, whichever participant recorded its refusal first.
         bytes: usize,
     },
     /// Zero size, an alignment above the page size, a nesting too deep, or an
@@ -219,7 +223,14 @@ impl Entry {
     }
 
     /// Grows to at least `need` bytes with fresh pages, on the calling thread.
-    /// The old pages (uninitialised scratch) are given back first.
+    /// The new pages are installed first and the old ones (uninitialised
+    /// scratch) given back after, so `bytes` is the mapped length of `ptr` (or
+    /// both are zero) at every point.
+    ///
+    /// Only the one owner of a held (`busy`) entry calls this. `free_idle`
+    /// skips held entries and runs only under `&mut Team` (`set_limit`,
+    /// `clear_workspace`, drop) or in `acquire` under the store lock, where the
+    /// caller's own entries are already claimed; an idle entry is never grown.
     fn grow(&self, need: usize, store: &WorkspaceStore) -> Result<(), usize> {
         let old = self.bytes();
         if old >= need {
@@ -231,13 +242,14 @@ impl Entry {
         let Some(new) = os_alloc(need) else {
             return Err(need);
         };
-        if let Some(prev) = NonNull::new(self.ptr.load(Ordering::Acquire)) {
+        let prev = NonNull::new(self.ptr.swap(new.as_ptr(), Ordering::AcqRel));
+        self.bytes.store(need, Ordering::Release);
+        if let Some(prev) = prev {
             // SAFETY: `prev` was mapped for `old` bytes by an earlier grow of
-            // this entry, which only its one owner (this participant) calls.
+            // this entry, which only its one owner (this participant) calls;
+            // the entry now names `new`, so nothing refers to `prev`.
             unsafe { os_free(prev, old) };
         }
-        self.ptr.store(new.as_ptr(), Ordering::Release);
-        self.bytes.store(need, Ordering::Release);
         store.retained.fetch_add(need - old, Ordering::AcqRel);
         if old == 0 {
             store.entries.fetch_add(1, Ordering::AcqRel);
@@ -265,8 +277,8 @@ impl Entry {
 
 impl Drop for Entry {
     fn drop(&mut self) {
-        let bytes = *self.bytes.get_mut();
-        if let Some(p) = NonNull::new(*self.ptr.get_mut()) {
+        let bytes = self.bytes.load(Ordering::Acquire);
+        if let Some(p) = NonNull::new(self.ptr.load(Ordering::Acquire)) {
             // SAFETY: as `free`; `&mut self` makes this the only user.
             unsafe { os_free(p, bytes) };
         }
@@ -308,10 +320,24 @@ impl WorkspaceStore {
         topology: &crate::Topology,
         limit_override: Option<usize>,
     ) -> WorkspaceStore {
+        Self::with_shape(
+            workers,
+            topology.node_count(),
+            topology.domain_count(),
+            limit_override,
+        )
+    }
+
+    fn with_shape(
+        workers: usize,
+        nodes: usize,
+        domains: usize,
+        limit_override: Option<usize>,
+    ) -> WorkspaceStore {
         WorkspaceStore {
             uids: workers + 1,
-            nodes: topology.node_count() + 1,
-            domains: topology.domain_count() + 1,
+            nodes: nodes + 1,
+            domains: domains + 1,
             levels: [const { OnceLock::new() }; MAX_DEPTH],
             retained: AtomicUsize::new(0),
             entries: AtomicUsize::new(0),
@@ -352,9 +378,15 @@ impl WorkspaceStore {
 
     /// Frees every idle entry.
     pub(crate) fn clear(&self) {
+        // `Team::clear_workspace` takes `&mut Team`: every entry is idle.
         self.free_idle();
     }
 
+    /// Frees every entry no live reservation holds. Callers: `clear`/`set_limit`
+    /// (`&mut Team` or `&mut self`: no reservation can exist), and `acquire`
+    /// under `self.lock` after it has claimed its own entries. A reservation
+    /// claims (`busy`) its entries under that same lock before any grow, and
+    /// only a claimed entry is grown, so an idle entry is never racing a grow.
     fn free_idle(&self) {
         for level in self.levels.iter().filter_map(OnceLock::get) {
             for e in level.slots.iter().chain(level.panels.iter()) {
@@ -366,7 +398,7 @@ impl WorkspaceStore {
     }
 
     /// Test support: fail the OS allocation after `n` more successful ones.
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(any(test, loom, feature = "test-hooks"))]
     pub(crate) fn fail_after(&self, n: Option<usize>) {
         self.allow_allocs
             .store(n.unwrap_or(usize::MAX), Ordering::SeqCst);
@@ -495,6 +527,167 @@ impl Geometry<'_> {
     }
 }
 
+/// What one participant takes part with: its slot and, when the request has a
+/// panel, its domain's entry (`grows_panel`: this participant is the one that
+/// grows it).
+struct Mine<'e> {
+    slot: &'e Entry,
+    /// Page-rounded slot bytes.
+    member: usize,
+    /// The slot bytes the consumer asked for.
+    member_size: usize,
+    /// The domain's panel entry and its page-rounded bytes.
+    panel: Option<(&'e Entry, usize)>,
+    grows_panel: bool,
+}
+
+/// Keeps the first refused size.
+fn record_failure(failed: &AtomicUsize, bytes: usize) {
+    let _ = failed.compare_exchange(0, bytes, Ordering::SeqCst, Ordering::SeqCst);
+}
+
+/// One participant's side of a section of a reservation: the grow phase (when
+/// `grow`), then the guarantee the consumer's view rests on, **per entry**:
+/// the slot holds at least `member_size` bytes and, when a panel was
+/// requested, the domain's entry is non-null with at least its rounded size.
+/// Returns `None`, with the refused size recorded in `failed`, when the grow
+/// phase failed anywhere, the barrier was cancelled, or an entry does not
+/// meet the guarantee: the consumer then runs nowhere.
+///
+/// `barrier` is the one barrier that closes the grow phase (`false`: cancelled).
+fn participant_view<'a>(
+    store: &WorkspaceStore,
+    mine: &Mine<'_>,
+    grow: bool,
+    failed: &AtomicUsize,
+    barrier: impl FnOnce() -> bool,
+) -> Option<(&'a mut [MaybeUninit<u8>], DomainPanel<'a>)> {
+    if grow {
+        if mine.slot.grow(mine.member, store).is_err() {
+            record_failure(failed, mine.member);
+        }
+        if let (Some((e, d)), true) = (mine.panel, mine.grows_panel) {
+            if e.grow(d, store).is_err() {
+                record_failure(failed, d);
+            }
+        }
+        if !barrier() || failed.load(Ordering::SeqCst) != 0 {
+            return None;
+        }
+    }
+    let ptr = mine.slot.ptr.load(Ordering::Acquire);
+    if ptr.is_null() || mine.slot.bytes() < mine.member_size {
+        record_failure(failed, mine.member);
+        return None;
+    }
+    let panel = match mine.panel {
+        Some((e, d)) => {
+            let ptr = e.ptr.load(Ordering::Acquire);
+            let len = e.bytes();
+            if ptr.is_null() || len < d {
+                record_failure(failed, d);
+                return None;
+            }
+            DomainPanel {
+                ptr,
+                len,
+                _borrow: PhantomData,
+            }
+        }
+        None => DomainPanel {
+            ptr: NonNull::dangling().as_ptr(),
+            len: 0,
+            _borrow: PhantomData,
+        },
+    };
+    // SAFETY: the slot is held by this reservation (busy) for exactly this
+    // participant, is non-null and at least `member_size` bytes (checked just
+    // above, per entry) and is never handed to another participant or
+    // reservation meanwhile.
+    let scratch =
+        unsafe { core::slice::from_raw_parts_mut(ptr.cast::<MaybeUninit<u8>>(), mine.member_size) };
+    Some((scratch, panel))
+}
+
+/// Model-checking hook (`--cfg loom`): the real grow handshake of
+/// [`WorkspaceReservation::run_with`] (`participant_view`: `Entry::grow`, the
+/// failure record, the early return, the per-entry check) on the real
+/// entries, with the caller supplying the barrier. Two participants share one
+/// domain; participant 0 grows the panel.
+#[cfg(loom)]
+#[doc(hidden)]
+pub struct GrowModel {
+    store: WorkspaceStore,
+    failed: AtomicUsize,
+    member: usize,
+    domain: usize,
+}
+
+#[cfg(loom)]
+impl GrowModel {
+    /// A model of a cold reservation of `member` and `domain` bytes (page
+    /// multiples); the entries are held, as `reserve` leaves them.
+    pub fn new(member: usize, domain: usize) -> GrowModel {
+        let m = GrowModel {
+            store: WorkspaceStore::with_shape(2, 1, 1, None),
+            failed: AtomicUsize::new(0),
+            member,
+            domain,
+        };
+        m.mine(0, |_| ());
+        m.mine(1, |_| ());
+        m
+    }
+
+    fn entries(&self, me: usize) -> (&Entry, &Entry) {
+        let level = self.store.level(0).expect("depth 0");
+        let slot = self.store.slot(level, me, NodeKey::from_index(0));
+        let panel = self.store.panel(level, 0, DomainKey::from_index(0));
+        (slot, panel)
+    }
+
+    fn mine<R>(&self, me: usize, f: impl FnOnce(&Mine<'_>) -> R) -> R {
+        let (slot, panel) = self.entries(me);
+        slot.busy.store(true, Ordering::Release);
+        panel.busy.store(true, Ordering::Release);
+        f(&Mine {
+            slot,
+            member: self.member,
+            member_size: self.member,
+            panel: Some((panel, self.domain)),
+            grows_panel: me == 0,
+        })
+    }
+
+    /// Fail the next OS allocation (the next entry to grow is refused).
+    pub fn refuse_next_alloc(&self) {
+        self.store.fail_after(Some(0));
+    }
+
+    /// One participant's section: the grow phase closed by `barrier`, then the
+    /// consumer's view. `Some((scratch bytes, panel bytes))` when the consumer
+    /// would run, `None` when it would not. Writes the first byte of the
+    /// scratch, as a consumer does.
+    pub fn section(&self, me: usize, barrier: impl FnOnce() -> bool) -> Option<(usize, usize)> {
+        let (slot, panel) = self.entries(me);
+        let mine = Mine {
+            slot,
+            member: self.member,
+            member_size: self.member,
+            panel: Some((panel, self.domain)),
+            grows_panel: me == 0,
+        };
+        let (scratch, panel) = participant_view(&self.store, &mine, true, &self.failed, barrier)?;
+        scratch[0].write(1);
+        Some((scratch.len(), panel.len()))
+    }
+
+    /// The refused size recorded by the sections so far (`0`: none).
+    pub fn failed(&self) -> usize {
+        self.failed.load(Ordering::SeqCst)
+    }
+}
+
 /// A raw region of one domain's storage, shared by every member of the domain
 /// (§4.3, D7).
 ///
@@ -537,14 +730,18 @@ unsafe impl Sync for DomainPanel<'_> {}
 unsafe impl Send for DomainPanel<'_> {}
 
 impl DomainPanel<'_> {
-    /// The start of the region: page-aligned, uninitialised. Dangling when
-    /// [`len`](Self::len) is zero.
+    /// The start of the region: page-aligned, uninitialised. When the request
+    /// had a `per_domain` layout it is non-null and valid for
+    /// [`len`](Self::len) bytes in every section of a reservation, grown or
+    /// warm (a section that could not guarantee that returns an error before
+    /// the consumer runs). Dangling, and `len` zero, only when the request
+    /// had no panel.
     pub fn as_ptr(&self) -> *mut u8 {
         self.ptr
     }
 
-    /// The bytes of the region: at least the request's `per_domain.size()`,
-    /// or zero when the request had no panel.
+    /// The bytes of the region: at least the request's `per_domain.size()`
+    /// whenever it had a panel (also on a warm section), zero when it had none.
     pub fn len(&self) -> usize {
         self.len
     }
@@ -685,52 +882,30 @@ impl<'a> WorkspaceReservation<'a> {
         let failed = AtomicUsize::new(0);
         let body = |p: &Participant<'_>| {
             let me = p.index();
-            if grow {
-                if geo.slot(me).grow(member, ws.store).is_err() {
-                    failed.fetch_max(member, Ordering::SeqCst);
-                }
-                if let (Some(d), 0) = (domain, geo.places[me].domain_rank) {
-                    if geo.panel(me).grow(d, ws.store).is_err() {
-                        failed.fetch_max(d, Ordering::SeqCst);
-                    }
-                }
+            let slot = geo.slot(me);
+            let panel = domain.map(|d| (geo.panel(me), d));
+            let grows_panel = geo.places[me].domain_rank == 0;
+            let Some((scratch, panel)) = participant_view(
+                ws.store,
+                &Mine {
+                    slot,
+                    member,
+                    member_size,
+                    panel,
+                    grows_panel,
+                },
+                grow,
+                &failed,
                 // One barrier, internal to the grow phase: every entry is
                 // there (or the failure is recorded) before any consumer code.
-                if p.barrier().is_err() {
-                    return;
-                }
-                if failed.load(Ordering::SeqCst) != 0 {
-                    return;
-                }
-            }
-            let slot = geo.slot(me);
+                || p.barrier().is_ok(),
+            ) else {
+                return;
+            };
             let mut w = Workspace {
-                // SAFETY: the slot is held by this reservation (busy) for
-                // exactly this participant, is at least `member_size` bytes
-                // (grown, or already big enough at `reserve`) and is never
-                // handed to another participant or reservation meanwhile.
-                scratch: unsafe {
-                    core::slice::from_raw_parts_mut(
-                        slot.ptr.load(Ordering::Acquire).cast::<MaybeUninit<u8>>(),
-                        member_size,
-                    )
-                },
+                scratch,
                 place: geo.places[me],
-                panel: match domain {
-                    Some(_) => {
-                        let e = geo.panel(me);
-                        DomainPanel {
-                            ptr: e.ptr.load(Ordering::Acquire),
-                            len: e.bytes(),
-                            _borrow: PhantomData,
-                        }
-                    }
-                    None => DomainPanel {
-                        ptr: NonNull::dangling().as_ptr(),
-                        len: 0,
-                        _borrow: PhantomData,
-                    },
-                },
+                panel,
             };
             f(p, &mut w);
         };
@@ -867,9 +1042,11 @@ impl WorkspaceStore {
     ) -> Result<bool, WorkspaceError> {
         let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         let limit = self.limit();
-        let (mut required, mut delta, mut held) = (0usize, 0usize, false);
+        let (mut required, mut delta, mut held, mut short) = (0usize, 0usize, false, false);
         geo.each(member, domain, |e, need| {
             held |= e.busy();
+            // Per entry: any entry below its need makes the section grow.
+            short |= e.bytes() < need;
             required = required.saturating_add(need);
             delta = delta.saturating_add(need.saturating_sub(e.bytes()));
         });
@@ -908,10 +1085,10 @@ impl WorkspaceStore {
                         required,
                     });
                 }
-                delta = required;
+                short = true;
             }
         }
-        Ok(delta > 0)
+        Ok(short)
     }
 }
 

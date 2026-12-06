@@ -1117,9 +1117,13 @@ specification wins. A `Team` owns a `WorkspaceStore` (`src/workspace.rs`).
 * **Grow.** The first section of a reservation whose entries are too small runs, inside the same dispatch and before any
   consumer code, a grow phase: each participant grows its own slot on its own thread, the participant with
   `domain_rank == 0` grows its domain's panel, one `Participant::barrier` closes the phase, and a recorded failure
-  returns `WorkspaceError::Alloc` from `run_with` with nobody having run the consumer's closure. The model of that
-  barrier is in `tests/loom_park.rs`.
-* **Cap.** `max(100 MiB, 2 × Σ over the team's domains of L3 bytes + 2 × width × L2 bytes)`, from the pool's `Topology`
+  returns `WorkspaceError::Alloc` (the first refused entry's size) from `run_with` with nobody having run the consumer's
+  closure. Whether to grow is decided per entry (`reserve` grows when any entry is below its need), and every section,
+  grown or warm, checks per entry before the consumer's view that the slot holds `member_size` bytes and a requested panel
+  is non-null and at least its size; otherwise it returns `Alloc` and the consumer does not run. The loom models in
+  `tests/loom_park.rs` run that handshake itself (`participant_view`, through the hidden `GrowModel`) with the real
+  `Barrier`.
+* **Cap.** `max(100 MiB, 2 × Σ over the domains of the pool's `Topology` of L3 bytes + 2 × width × L2 bytes)`, from the pool's `Topology`
   (sysfs `cache/index*/size`, or `Topology::from_cpu_sets` plus `with_l2_bytes`); an unknown size counts as zero. Under SNC
   a domain is the L3 cut at the node boundary and each cut reports the whole L3 size, so the sum counts such an L3 once per
   domain, which only raises the cap.

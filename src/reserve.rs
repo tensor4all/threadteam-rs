@@ -263,12 +263,14 @@ impl Pool {
             let mut token = team.exec(width);
             let _ = token.team(|mut t| t.acknowledge());
         }
-        // The default cap follows the topology of the team's placement (D9).
-        team.workspace.set_default_limit(default_limit(
-            team.pool.topology(),
-            team.exec(width).domains(),
-            width,
-        ));
+        // The default cap follows the pool's topology (D9): every domain of
+        // it, not the domains of any one token's placement.
+        let topology = team.pool.topology();
+        let domains: Vec<crate::DomainKey> = (0..topology.domain_count())
+            .map(crate::DomainKey::from_index)
+            .collect();
+        team.workspace
+            .set_default_limit(default_limit(topology, &domains, width));
         Ok(team)
     }
 }

@@ -113,17 +113,28 @@ the token to kernels by value. Kernels never store a token and never mint one.
   worker of another pool submits the work (one allocated job, besides the
   amortized blocks of Rayon's job queue) and blocks without running its own
   pool's jobs until the work has finished, so its stack does not grow with that
-  pool's pending jobs; a plain token's `broadcast` from such a worker instead waits inside the
-  scheduler, which runs the caller's own pool's jobs meanwhile. **Work
-  submitted from a worker of another pool must not wait, directly or through
-  another thread (`join`/`scope`/channel), for a job of the caller's own
-  pool:** the caller runs none of them while it waits, so such a job runs only
-  once another worker of that pool is free, and if none becomes free the call
-  never returns; a job queued for the waiting worker itself (one of a
-  `broadcast`'s) never runs while the call waits, even with other workers free. The same
-  holds across pools: while every worker of a pool waits in such calls, that
-  pool runs none of its jobs, so pools whose workers all enter each other at
-  once (pool A's into B while B's into A) never return. The crate keeps no ambient thread-local state: the
+  pool's pending jobs; a plain token's `broadcast` (budget above one) is **not**
+  covered by that non-stealing wait — it keeps Rayon's stealing wait, which runs
+  the caller's own pool's jobs on its stack meanwhile (a `Team` token's
+  `broadcast` dispatches on its reserved members instead). **Work submitted from
+  a worker of another pool — including via a plain token's `broadcast` — must
+  not wait, directly or through another thread (`join`/`scope`/channel), for a
+  job of the caller's own pool:** for `fork`, `for_ranges` and `external`, the
+  caller runs none of them while it waits, so such a job runs only once another
+  worker of that pool is free, and if none becomes free the call never returns;
+  a job queued for the waiting worker itself (one of a `broadcast`'s) never runs
+  while the call waits, even with other workers free. The same holds across
+  pools: while every worker of a pool waits in such calls, that pool runs none
+  of its jobs, so pools whose workers all enter each other at once (pool A's
+  into B while B's into A) never return. For a plain token's `broadcast`,
+  callers on a foreign-pool worker must obey the same precondition and must not
+  drive `broadcast`s from queued jobs of another Rayon pool. `PoolBuilder::build`
+  on cached (default-settings) workers also runs one internal Rayon `broadcast`
+  per build (on Linux, to apply the caller's CPU set): its affinity-reset
+  closure never waits on a job of the caller's pool (exempt from the
+  callback-deadlock rule), but it still keeps Rayon's stealing wait on a
+  foreign-pool worker and is not a steady-state entry, so avoid building default
+  pools repeatedly inside another pool's jobs. The crate keeps no ambient thread-local state: the
   one value it stores per thread is the placement record (`pin::PLACED`, a
   non-allocating `Cell`), and nothing else is inherited by work that runs on the
   calling thread.

@@ -254,19 +254,37 @@ thread run one of its children, which is one of the tasks already counted.
   `sched::submit_wait` erases the borrow to a raw pointer for `spawn`, and
   `spawn` boxes the job: one allocation per entry, besides the amortized
   blocks of Rayon's job queue.
-  `broadcast` keeps Rayon's wait, which still runs the caller's own pool's jobs
-  (https://github.com/tensor4all/threadteam-rs/issues/90).
-  **Work submitted from a worker of another pool must not wait, directly or
-  through another thread (`join`/`scope`/channel), for a job of the caller's
-  own pool.** Such a job runs only once another worker of that pool is free,
-  and if none becomes free the call never returns; a job queued for the
-  waiting worker itself (one of a `broadcast`'s) never runs while the call
-  waits, even with other workers free. A waiting `install` would run such
+  A plain token's `broadcast` (budget above one) is **not** covered by that
+  non-stealing wait: it intentionally keeps Rayon's stealing wait
+  (`ThreadPool::broadcast`), which runs the caller's own pool's jobs on the
+  caller's stack while it waits
+  (https://github.com/tensor4all/threadteam-rs/issues/90). A gate on
+  `broadcast` would deadlock a foreign-pool caller that steals a second
+  broadcast into the same pool onto its own stack while waiting
+  (`src/sched.rs`), and a `Team` token's `broadcast` already dispatches on its
+  reserved members without entering Rayon.
+  **Work submitted from a worker of another pool — including via a plain
+  token's `broadcast` — must not wait, directly or through another thread
+  (`join`/`scope`/channel), for a job of the caller's own pool.** For `fork`,
+  `for_ranges` and `external`, such a job runs only once another worker of that
+  pool is free, and if none becomes free the call never returns; a job queued
+  for the waiting worker itself (one of a `broadcast`'s) never runs while the
+  call waits, even with other workers free. A waiting `install` would run such
   jobs, at the cost of the nesting above. The same holds across pools: while
   every worker of a pool waits in such calls, that pool runs none of its jobs,
   so pools whose workers all enter each other at once (pool A's into B while
-  B's into A) never return. No public rayon-core API names the current thread's registry, so the
-  rule cannot be checked at the entry.
+  B's into A) never return. For a plain token's `broadcast`, callers on a
+  foreign-pool worker must obey the same precondition and must not drive
+  plain-token `broadcast`s from queued jobs of another Rayon pool (because its
+  stealing wait nests them on the stack). No public rayon-core API names the
+  current thread's registry, so the rule cannot be checked at the entry.
+  `PoolBuilder::build` on cached (default-settings) workers also calls
+  `ThreadPool::broadcast` once per build (on Linux, to apply the building
+  thread's CPU set to each reused worker). Its internal affinity-reset closure
+  never waits on a job of the caller's pool (exempt from the callback-deadlock
+  rule above), but it still keeps Rayon's stealing wait when called from a
+  foreign-pool worker; `build` is not a steady-state entry, so default pools
+  must not be built repeatedly from queued jobs of another Rayon pool.
 - Scheduler and budget state are not inherited through thread-local storage
   by work that runs on a waiting thread. The crate's only thread-local
   is the placement record (`pin::PLACED`), which says *where this thread was
@@ -303,7 +321,7 @@ thread run one of its children, which is one of the tasks already counted.
 | Serial runs on the calling thread | `std::thread::current().id()` test |
 | Same-pool re-entry does not install | entry counter (test-only) |
 | Cross-pool runs on the target pool | thread identity test from a foreign pool |
-| A worker of another pool waiting in `fork` / `for_ranges` / `external` runs none of its own pool's jobs (not `broadcast`) | `tests/foreign_pool.rs`: nesting depth 1 over 20 000 outer `par_iter` items per entry |
+| A worker of another pool waiting in `fork` / `for_ranges` / `external` (and a `Team` token's `broadcast`) runs none of its own pool's jobs; plain-token `broadcast` and cached-worker `PoolBuilder::build` keep Rayon's stealing wait (#90) | `tests/foreign_pool.rs`: nesting depth 1 over outer `par_iter` items per entry (and `tests/parallel.rs` for same-pool `broadcast`) |
 | Budget clamped once | constructor test; no other clamp sites exist (follows from rule 1) |
 | No Rayon type is public | `cargo public-api` for `threadteam`, `tcontract-exec`, `tenferro-cpu` in CI; output must not contain `rayon::` |
 

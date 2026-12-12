@@ -208,19 +208,24 @@ impl Drop for AbortOnUnwind {
     }
 }
 
-/// Runs `f(i)` for every worker index `i < budget` at once, or reports that the
-/// caller already is a worker of `pool`.
+/// Runs `f(i)` for every worker index `i < budget` at once.
 ///
-/// The wait is Rayon's own: a caller that is a worker of another pool runs its
-/// own pool's jobs while it waits
+/// The caller must already have passed `Exec::refusal` (in particular, it is
+/// not a worker of `pool`).
+///
+/// Unlike [`enter`] / [`submit_wait`], `broadcast` intentionally keeps Rayon's
+/// own stealing wait (`ThreadPool::broadcast`), so the #89 non-stealing wait
+/// does not cover it: a caller that is a worker of another Rayon pool runs its
+/// own pool's jobs on its stack while it waits, and the foreign-pool
+/// precondition on [`Exec`](crate::Exec)'s `# Placement` applies here as well
 /// (https://github.com/tensor4all/threadteam-rs/issues/90).
 #[cfg(feature = "parallel")]
 pub(crate) fn broadcast(pool: &Pool, track: &Track, budget: usize, f: impl Fn(usize) + Sync) {
     // No gate is needed: rayon pushes the per-worker jobs of one broadcast
     // under a single lock, so every worker sees concurrent broadcasts in the
     // same order and two of them cannot each hold part of the workers. A gate
-    // would deadlock a foreign-pool caller that steals a second broadcast onto
-    // its own stack while waiting.
+    // would deadlock a foreign-pool caller that steals a second broadcast into
+    // the same pool onto its own stack while waiting.
     track.note_install();
     pool.inner().broadcast(|ctx| {
         let i = ctx.index();

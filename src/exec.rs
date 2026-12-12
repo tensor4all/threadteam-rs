@@ -60,23 +60,40 @@ mod calibrate;
 /// The caller is a worker of a different pool: it submits the work, which runs
 /// on the target pool, and blocks without running its own pool's jobs until the
 /// work has finished; this submission allocates one job, besides the amortized
-/// blocks of Rayon's job queue. A plain token's [`broadcast`] is the
-/// exception: it waits inside the scheduler, which runs the caller's own pool's
-/// jobs meanwhile.
+/// blocks of Rayon's job queue. A plain token's [`broadcast`] (with budget
+/// above one) is **not** covered by that non-stealing wait: it keeps Rayon's
+/// stealing wait, so a caller that is a worker of another Rayon pool runs its
+/// own pool's jobs on its stack while it waits, and repeated `broadcast`s from
+/// pending jobs of that pool can nest until the stack overflows. (A
+/// [`Team`](crate::Team) token's `broadcast` dispatches on its reserved members
+/// instead and does not enter Rayon.)
 ///
-/// **Work submitted from a worker of another pool must not wait, directly or
-/// through another thread (`join`/`scope`/channel), for a job of the caller's
-/// own pool.** The caller runs none of its own pool's jobs while it waits, so
-/// such a job runs only once another worker of that pool is free, and if none
-/// becomes free, the call never returns. A job queued for the waiting worker
-/// itself (one of a `broadcast`'s) never runs while the call waits, even with
-/// other workers free. The same holds across pools: while
-/// every worker of a pool waits in such calls, that pool runs none of its
-/// jobs, so pools whose workers all enter each other at once (pool A's into B
-/// while B's into A) never return. This is the price of a bounded stack:
-/// waiting inside the scheduler instead runs the caller's own pool's jobs on
-/// its stack, and when those jobs enter a pool themselves (an outer `par_iter`
-/// whose items each make such a call), they nest until the stack overflows.
+/// **Work submitted from a worker of another pool — including via a plain
+/// token's [`broadcast`] — must not wait, directly or through another thread
+/// (`join`/`scope`/channel), for a job of the caller's own pool.** For
+/// `fork`, `for_ranges`, and `external`, the caller runs none of its own pool's
+/// jobs while it waits, so such a job runs only once another worker of that
+/// pool is free, and if none becomes free, the call never returns; a job queued
+/// for the waiting worker itself (one of a `broadcast`'s) never runs while the
+/// call waits, even with other workers free. The same holds across pools: while
+/// every worker of a pool waits in such calls, that pool runs none of its jobs,
+/// so pools whose workers all enter each other at once (pool A's into B while
+/// B's into A) never return. This is the price of a bounded stack: waiting
+/// inside the scheduler instead runs the caller's own pool's jobs on its stack,
+/// and when those jobs enter a pool themselves (an outer `par_iter` whose items
+/// each make such a call), they nest until the stack overflows. Because a plain
+/// token's [`broadcast`] keeps that stealing wait, callers on a foreign-pool
+/// worker must obey the same precondition and must not drive plain-token
+/// `broadcast`s from queued jobs of another Rayon pool.
+///
+/// [`PoolBuilder::build`](crate::PoolBuilder::build) on cached
+/// (default-settings) workers also calls Rayon's `broadcast` once per build (on
+/// Linux, to give each reused worker the building thread's CPU set). Its
+/// internal affinity-reset closure never waits on a job of the caller's pool,
+/// so it is exempted from the callback-deadlock rule above; however, it still
+/// keeps Rayon's stealing wait when called from a foreign-pool worker, and
+/// `build` is not a steady-state entry, so do not build default-settings pools
+/// repeatedly inside queued jobs of another Rayon pool.
 ///
 /// [`broadcast`]: Exec::broadcast
 ///
@@ -1151,6 +1168,20 @@ impl<'p> Exec<'p> {
     /// are the pool's workers `0..budget`; if unrelated tasks that never finish
     /// occupy those workers, the broadcast waits for them. Keep barrier kernels on a pool whose workers are not held
     /// by blocking work of another token.
+    ///
+    /// On a plain token with budget above one, `broadcast` keeps Rayon's
+    /// stealing wait (unlike [`fork`](Exec::fork),
+    /// [`for_ranges`](Exec::for_ranges), and [`external`](Exec::external),
+    /// which park a foreign-pool caller without stealing): when called from a
+    /// worker of another Rayon pool, that worker runs its own pool's jobs on
+    /// its stack while it waits. The foreign-pool precondition in
+    /// [`Exec`'s `# Placement`](Exec#placement) applies here too: work run by
+    /// `broadcast` from a foreign-pool worker must not wait, directly or
+    /// through another thread, for a job of the caller's own pool, and callers
+    /// must not drive plain-token `broadcast`s from queued jobs of another
+    /// Rayon pool (which would nest on the stack). A [`Team`](crate::Team)
+    /// token's `broadcast` dispatches on its reserved members instead and does
+    /// not enter Rayon.
     ///
     /// # Examples
     ///

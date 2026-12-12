@@ -947,6 +947,17 @@ impl PoolBuilder {
     /// Without the `parallel` feature no thread is started and the pool has
     /// width 1.
     ///
+    /// When reusing cached workers (default thread settings, on Linux), `build`
+    /// runs one internal Rayon `broadcast` to give each reused worker the
+    /// calling thread's CPU set. That call keeps Rayon's stealing wait, so
+    /// calling `build` from a worker of another Rayon pool lets that worker
+    /// run pending jobs of its own pool while it waits; its internal affinity
+    /// update never waits on a job of the caller's pool (exempting its own
+    /// closure from the foreign-pool callback-deadlock precondition on
+    /// [`Exec`](crate::Exec)), and `build` is not a steady-state entry, so
+    /// avoid building default-settings pools repeatedly inside queued jobs of
+    /// another Rayon pool.
+    ///
     /// # Errors
     ///
     /// [`Error::ZeroThreads`] when `threads(0)` was requested,
@@ -997,7 +1008,10 @@ impl PoolBuilder {
         let workers = match shared.then(|| cache::take(n)).flatten() {
             Some(workers) => {
                 // A reused worker takes the caller's CPU set, as a thread the
-                // caller spawned would.
+                // caller spawned would. This uses Rayon's stealing wait
+                // (threadteam-rs#90): its closure only sets affinity (never
+                // waits on the caller's pool), and `build` is not a
+                // steady-state entry.
                 if let Some(mask) = crate::pin::read_here() {
                     workers.inner.broadcast(|_| {
                         crate::pin::set_here(&mask);

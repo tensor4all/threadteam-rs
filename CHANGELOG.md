@@ -7,6 +7,16 @@ All notable changes to `threadteam` are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Documented foreign-pool precondition extended to `Exec::broadcast` and cached-worker `PoolBuilder::build` (#90).**
+  Plain-token `Exec::broadcast` (budget above one) intentionally keeps Rayon's stealing wait (not covered by the #89
+  non-stealing submit-and-wait path for `fork` / `for_ranges` / `external`). `Exec`'s `# Placement`, `Exec::broadcast`,
+  `PoolBuilder::build`, `README.md`, and `docs/design/placement.md` now state plainly that `broadcast` keeps the
+  stealing wait, extend the foreign-pool precondition to `broadcast`, and document the cached-worker
+  `PoolBuilder::build` affinity `broadcast` (its internal closure never waits on a job of the caller's pool, but it
+  still uses Rayon's stealing wait and is not a steady-state entry). No runtime behavior change.
+
 ## [0.7.0] - 2026-12-07
 
 This is a minor release of a 0.x crate: it removes `PinStrategy`, `PoolBuilder::pin_strategy`,

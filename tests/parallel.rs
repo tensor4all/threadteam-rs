@@ -100,6 +100,11 @@ fn concurrent_broadcasts_on_one_pool_do_not_deadlock() {
     });
 }
 
+/// Plain-token `broadcast` from a foreign pool worker keeps Rayon's stealing
+/// wait (tensor4all/threadteam-rs#90). This test obeys the #90 precondition:
+/// the broadcast body does not wait on a job of pool `a`, and there is no outer
+/// queue of repeated broadcasts that could nest on the waiting worker's stack
+/// (so we do not test non-nesting for plain-token `broadcast` here).
 #[test]
 fn broadcast_from_a_foreign_pool_worker_runs_on_the_target_pool() {
     let a = named("src", 2);
@@ -143,6 +148,35 @@ fn broadcast_refuses_fork_children_and_in_pool_callers() {
             Err(Refused::CallerInPool)
         );
     });
+}
+
+#[test]
+fn same_pool_worker_broadcast_refuses_wide_and_runs_unit_inline() {
+    let pool = named("same-bc", 3);
+    let unit_runs = AtomicUsize::new(0);
+    Exec::new(&pool, 3).unwrap().fork(3, |_, _| {
+        let caller = std::thread::current().id();
+        assert!(current_name().starts_with("same-bc-"));
+
+        // Budget above one: refused before entering Rayon; closure never runs.
+        let wide = Exec::new(&pool, 2).unwrap();
+        assert!(!wide.can_broadcast());
+        assert_eq!(
+            wide.broadcast(|_| unreachable!("wide same-pool broadcast must be refused")),
+            Err(Refused::CallerInPool)
+        );
+
+        // Budget one: runs inline on the calling worker thread.
+        let unit = Exec::new(&pool, 1).unwrap();
+        assert!(unit.can_broadcast());
+        unit.broadcast(|i| {
+            assert_eq!(i, 0);
+            assert_eq!(std::thread::current().id(), caller);
+            unit_runs.fetch_add(1, Ordering::Relaxed);
+        })
+        .unwrap();
+    });
+    assert_eq!(unit_runs.into_inner(), 3);
 }
 
 #[test]

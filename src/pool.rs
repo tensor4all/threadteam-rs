@@ -357,14 +357,9 @@ impl Drop for Pool {
             if self.shared && workers.inner.current_thread_index().is_none() {
                 // No member loop of this pool may run on the threads when the
                 // next pool takes them.
-                let mut spins = 0u32;
+                let mut nap = crate::awake::Nap::new(self.awake.waits.spin_polls);
                 while self.awake.resident() > 0 {
-                    if spins < 64 {
-                        spins += 1;
-                        std::thread::yield_now();
-                    } else {
-                        std::thread::sleep(Duration::from_micros(50));
-                    }
+                    nap.poll();
                 }
                 cache::put(workers);
             }

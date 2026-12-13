@@ -9,14 +9,24 @@ use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 use threadteam::{Cancelled, Error, Exec, Pool, Refused, WaitOverride};
 
+/// One test at a time. The wait throttle counts the participants of every
+/// live team in the process (threadteam-rs#9): teams of concurrent tests would
+/// outnumber a small host's CPUs and cut the idle spin these tests time.
+static SERIAL: Mutex<()> = Mutex::new(());
+
 /// A hang is a failure: abort the whole process if the test body stalls.
+/// Also holds [`SERIAL`] for the test body.
 fn watchdog() -> impl Drop {
-    struct Stop(std::sync::mpsc::Sender<()>);
+    struct Stop(
+        std::sync::mpsc::Sender<()>,
+        #[allow(dead_code)] std::sync::MutexGuard<'static, ()>,
+    );
     impl Drop for Stop {
         fn drop(&mut self) {
             let _ = self.0.send(());
         }
     }
+    let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     std::thread::spawn(move || {
         if rx.recv_timeout(Duration::from_secs(45)).is_err() {
@@ -24,7 +34,7 @@ fn watchdog() -> impl Drop {
             std::process::exit(101);
         }
     });
-    Stop(tx)
+    Stop(tx, serial)
 }
 
 fn pool(n: usize) -> Pool {

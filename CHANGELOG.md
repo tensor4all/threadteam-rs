@@ -9,6 +9,13 @@ All notable changes to `threadteam` are recorded here. The format follows
 
 ### Changed
 
+- **Every team wait is staged, and the waits throttle when the process is oversubscribed (#9, #13).** An idle member
+  no longer yields on every poll after 2^14 PAUSEs: it spins the pool's `spin_polls`, yields 16 times, then returns to
+  Rayon. The waits nobody wakes (`acquire` over yielding members, the cold claim, a member loop leaving a state,
+  `Pool` drop) spin and yield the same way, then nap 50 µs per poll. While the participants of all live reservations
+  in the process outnumber the CPUs, every wait episode spins at most 100 polls (libgomp's throttled count), also when
+  each team fits its own CPU set. No public API change. `benches/fork_latency.rs` measures it.
+
 - **Documented foreign-pool precondition extended to `Exec::broadcast` and cached-worker `PoolBuilder::build` (#90).**
   Plain-token `Exec::broadcast` (budget above one) intentionally keeps Rayon's stealing wait (not covered by the #89
   non-stealing submit-and-wait path for `fork` / `for_ranges` / `external`). `Exec`'s `# Placement`, `Exec::broadcast`,

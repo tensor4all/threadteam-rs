@@ -409,13 +409,16 @@ mod inheritance {
         let kids = seen(exec, Some(&[3, 1]));
         let parts: Vec<_> = kids.iter().map(|k| k.1.unwrap().1).collect();
         assert_eq!(parts, vec![part(0, 12), part(12, 4)]);
-        // The three-participant child spans nodes 0..=2 but its three
-        // threads fit the four CPUs of its leader's node, so `Auto` closes
-        // them there; the one-participant child fits too.
+        // The three-participant child inherits its members' actual nodes
+        // (nodes 0, 1 and 2 — children re-bind no thread), rather than
+        // collapsing them onto node 0; the one-participant child sits on
+        // node 3.
         assert_eq!(kids[0].2.len(), 3);
         assert_eq!(kids[1].2.len(), 1);
-        assert!(kids[0].2.iter().all(|d| *d == kids[0].2[0]));
-        assert_ne!(kids[0].2[0], kids[1].2[0]);
+        assert_ne!(kids[0].2[0], kids[0].2[1]);
+        assert_ne!(kids[0].2[1], kids[0].2[2]);
+        assert_ne!(kids[0].2[0], kids[0].2[2]);
+        assert!(!kids[0].2.contains(&kids[1].2[0]));
     }
 
     #[test]
@@ -477,5 +480,100 @@ mod inheritance {
                 assert_eq!(child.domains(), &[DomainKey::UNKNOWN]);
                 assert!(child.inherited().is_none());
             });
+    }
+
+    /// Regression for threadteam-rs#116 through `Exec::fork_sized`, `Exec::limit`,
+    /// `TeamExec::split` and nested splits: default `[Auto, Close]` with a root
+    /// wider than one node resolves `Auto` to `Spread`, and children (plus
+    /// grandchildren and `limit`-narrowed children) must report the actual
+    /// inherited domains instead of re-placing with `Close`.
+    #[test]
+    fn spread_children_limit_and_nested_splits_report_inherited_places() {
+        use core::num::NonZeroUsize;
+        // 4 nodes x 4 CPUs = 16 CPUs; default `[Threads]` and `[Auto, Close]`.
+        let pool = Pool::builder()
+            .threads(8)
+            .acquire_timeout(std::time::Duration::from_secs(10))
+            .topology(xeon_snc2())
+            .build()
+            .unwrap();
+        assert_eq!(pool.places(), &[Places::Threads]);
+        assert_eq!(pool.proc_bind(), &[ProcBind::Auto, ProcBind::Close]);
+
+        // Root of 8 on 16 CPUs (4 nodes x 4): 8 > 4 -> Auto resolves to Spread
+        // (stride 2, 2 participants per node across all 4 nodes).
+        let exec = Exec::new(&pool, 8).unwrap().placed_on(&CPUS16);
+        assert_eq!(exec.domains().len(), 4);
+        assert!(exec.places().iter().all(|p| p.domain_width == 2));
+
+        // 4-member split through `fork_sized`: leading child sits on 2 nodes
+        // (2 + 2, domain_width = 2), NOT 4 on node 0.
+        exec.fork_sized(&[4, 4], |c, child| {
+            assert_eq!(child.domains().len(), 2, "child {c} spans 2 nodes");
+            assert!(
+                child.places().iter().all(|p| p.domain_width == 2),
+                "child {c} domain_width"
+            );
+            assert_ne!(child.places()[0].node, child.places()[2].node);
+
+            if c == 0 {
+                // `limit(3)` on a child keeps its inherited prefix (2 on node 0,
+                // 1 on node 1) instead of re-placing 3 onto node 0.
+                let mut child = child;
+                let lim = child.reborrow().limit(NonZeroUsize::new(3).unwrap());
+                assert_eq!(lim.domains().len(), 2);
+                assert_eq!(lim.places()[0].domain_width, 2);
+                assert_eq!(lim.places()[2].domain_width, 1);
+                assert_eq!(lim.places()[2].domain_rank, 0);
+                drop(lim);
+
+                // Nested split `[1, 2, 1]`: middle grandchild straddles node 0
+                // (participant 1) and node 1 (participant 2).
+                child
+                    .fork_sized(&[1, 2, 1], |gc, grand| match gc {
+                        0 => {
+                            assert_eq!(grand.domains().len(), 1);
+                            assert_eq!(grand.places()[0].domain_width, 1);
+                        }
+                        1 => {
+                            assert_eq!(grand.domains().len(), 2);
+                            assert_eq!(grand.places()[0].domain_width, 1);
+                            assert_eq!(grand.places()[1].domain_width, 1);
+                            assert_ne!(grand.places()[0].node, grand.places()[1].node);
+                        }
+                        2 => {
+                            assert_eq!(grand.domains().len(), 1);
+                            assert_eq!(grand.places()[0].domain_width, 1);
+                        }
+                        _ => unreachable!(),
+                    })
+                    .unwrap();
+            }
+        })
+        .unwrap();
+
+        // Same check through `TeamExec::split` and nested `TeamExec::split`.
+        let mut exec = Exec::new(&pool, 8).unwrap();
+        exec.team(|team| {
+            let team = team.placed_on(&CPUS16, ProcBind::Auto);
+            assert_eq!(team.domains().len(), 4);
+            team.split(&[4, 4], |c, child| {
+                assert_eq!(child.domains().len(), 2, "team child {c}");
+                assert!(child.places().iter().all(|p| p.domain_width == 2));
+                if c == 0 {
+                    child
+                        .split(&[1, 2, 1], |gc, grand| {
+                            if gc == 1 {
+                                assert_eq!(grand.domains().len(), 2);
+                                assert_eq!(grand.places()[0].domain_width, 1);
+                                assert_eq!(grand.places()[1].domain_width, 1);
+                            }
+                        })
+                        .unwrap();
+                }
+            })
+            .unwrap();
+        })
+        .unwrap();
     }
 }

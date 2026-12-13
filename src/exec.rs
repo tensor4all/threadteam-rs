@@ -611,12 +611,12 @@ impl<'p> Exec<'p> {
     ///   pins (its `fork` and `for_ranges` tasks run on pool workers it does
     ///   not pin).
     /// * The children of [`fork`](Exec::fork) and
-    ///   [`fork_sized`](Exec::fork_sized) report the place their parent's
-    ///   placement gives them: led by the parent's participant at their first
-    ///   slot, placed by the pool's next-level entry inside the partition the
-    ///   parent's assignment left those participants (under `Spread` their
-    ///   domains, under `Close` the whole partition). A child re-binds no
-    ///   thread.
+    ///   [`fork_sized`](Exec::fork_sized) report the places their members
+    ///   actually inherited from the parent (with `domains()`, `domain_rank`
+    ///   and `domain_width` computed over the child's own participants), and
+    ///   [`limit`](Exec::limit) narrows that to its leading prefix: a child
+    ///   re-binds no thread. An explicit [`Exec::proc_bind`] clause on a child
+    ///   places it inside the partition its participants inherited.
     /// * A region placed nowhere (pinning off, a mask or a place with fewer
     ///   CPUs than participants, one participant at the outermost level, a
     ///   serial token, off Linux) reports one domain,
@@ -702,12 +702,8 @@ impl<'p> Exec<'p> {
         if let Some(o) = &self.origin {
             let base = placer.child(&o.parent, o.start, o.share);
             return match self.proc_bind {
-                None if width == o.share => base,
-                clause => placer.rebind(
-                    &base,
-                    clause.unwrap_or_else(|| placer.bind(base.depth())),
-                    width,
-                ),
+                None => placer.prefix(&base, width),
+                Some(clause) => placer.rebind(&base, clause, width),
             };
         }
         if let Some(home) = self.team.and_then(|t| t.placement) {

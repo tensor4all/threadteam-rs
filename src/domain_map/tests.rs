@@ -227,3 +227,131 @@ fn a_region_of_one_without_a_set_is_not_placed() {
     assert_eq!(r.pin(), &Pin::Unpinned);
     assert!(r.places()[0].node.is_unknown());
 }
+
+/// Regression for threadteam-rs#116: a child's `places()`, `domains()` and
+/// `domain_index()` report its members' actual inherited CPUs, not a
+/// re-placement with the next level's binding (`Close` by default). Nested
+/// splits (grandchildren and deeper) also inherit from the actual set.
+#[test]
+fn split_child_reports_inherited_cpus_not_replacement() {
+    // 4 NUMA nodes x 24 CPUs (96 CPUs), default `[Places::Threads]` and
+    // `[ProcBind::Auto, ProcBind::Close]` with `DomainLevel::NumaDomain`.
+    let nodes: Vec<(usize, Vec<usize>)> = (0..4)
+        .map(|n| (n, (n * 24..(n + 1) * 24).collect()))
+        .collect();
+    let t = Topology::from_sets(None, Some(nodes), None, None).unwrap();
+    let all: Vec<usize> = (0..96).collect();
+    let placer = Placer::new(
+        t.clone(),
+        &[Places::Threads],
+        &[ProcBind::Auto, ProcBind::Close],
+        DomainLevel::NumaDomain,
+    );
+
+    // Root team of 48: 48 > 24 so `Auto` resolves to `Spread` (stride 2 ->
+    // 12 participants per node across all 4 nodes).
+    let root = placer.root_on(&all, ProcBind::Auto, 48);
+    assert_eq!(root.domains().len(), 4);
+    for (k, pp) in root.places().iter().enumerate() {
+        let expected_node = NodeKey::from_index(k / 12);
+        let expected_domain = DomainKey::from_index(k / 12);
+        assert_eq!(pp.node, expected_node, "root participant {k}");
+        assert_eq!(pp.domain, expected_domain, "root participant {k}");
+        assert_eq!(pp.domain_rank, k % 12, "root participant {k}");
+        assert_eq!(pp.domain_width, 12, "root participant {k}");
+    }
+
+    // 24-member split: leading child holds participants 0..24 (12 on node 0,
+    // 12 on node 1), NOT 24 re-placed onto node 0.
+    let leading = placer.child(&root, 0, 24);
+    assert_eq!(leading.pin(), &Pin::Unpinned);
+    assert_eq!(leading.places().len(), 24);
+    assert_eq!(
+        leading.domains(),
+        &[DomainKey::from_index(0), DomainKey::from_index(1)],
+        "leading child must span nodes 0 and 1, not collapse into node 0"
+    );
+    assert_eq!(
+        leading.places()[0].domain_width,
+        12,
+        "leading child domain_width must be 12 (was 24 before #116)"
+    );
+    for k in 0..24 {
+        let pp = leading.places()[k];
+        let expected_node = NodeKey::from_index(k / 12);
+        let expected_domain = DomainKey::from_index(k / 12);
+        assert_eq!(pp.node, expected_node, "leading participant {k}");
+        assert_eq!(pp.domain, expected_domain, "leading participant {k}");
+        assert_eq!(pp.domain_rank, k % 12, "leading participant {k}");
+        assert_eq!(pp.domain_width, 12, "leading participant {k}");
+        assert_eq!(leading.domain_index(k), Some(k / 12));
+    }
+
+    // Trailing child holds participants 24..48 (12 on node 2, 12 on node 3),
+    // with domains in order of first appearance (node 2 then node 3).
+    let trailing = placer.child(&root, 24, 24);
+    assert_eq!(
+        trailing.domains(),
+        &[DomainKey::from_index(2), DomainKey::from_index(3)]
+    );
+    for k in 0..24 {
+        let pp = trailing.places()[k];
+        assert_eq!(pp.node, NodeKey::from_index(2 + k / 12));
+        assert_eq!(pp.domain, DomainKey::from_index(2 + k / 12));
+        assert_eq!(pp.domain_rank, k % 12);
+        assert_eq!(pp.domain_width, 12);
+        assert_eq!(trailing.domain_index(k), Some(k / 12));
+    }
+
+    // Nested splits (grandchildren) inherit from the child's actual set, not
+    // from a re-placement:
+    // - participants 12..24 of `leading` sit entirely on node 1 (not node 0).
+    let gc_node1 = placer.child(&leading, 12, 12);
+    assert_eq!(gc_node1.domains(), &[DomainKey::from_index(1)]);
+    for (k, pp) in gc_node1.places().iter().enumerate() {
+        assert_eq!(pp.node, NodeKey::from_index(1));
+        assert_eq!(pp.domain, DomainKey::from_index(1));
+        assert_eq!(pp.domain_rank, k);
+        assert_eq!(pp.domain_width, 12);
+        assert_eq!(gc_node1.domain_index(k), Some(0));
+    }
+
+    // - participants 6..18 of `leading` straddle node 0 (6) and node 1 (6).
+    let gc_straddle = placer.child(&leading, 6, 12);
+    assert_eq!(
+        gc_straddle.domains(),
+        &[DomainKey::from_index(0), DomainKey::from_index(1)]
+    );
+    for k in 0..12 {
+        let pp = gc_straddle.places()[k];
+        assert_eq!(pp.node, NodeKey::from_index(k / 6));
+        assert_eq!(pp.domain, DomainKey::from_index(k / 6));
+        assert_eq!(pp.domain_rank, k % 6);
+        assert_eq!(pp.domain_width, 6);
+        assert_eq!(gc_straddle.domain_index(k), Some(k / 6));
+    }
+
+    // - great-grandchild 3..9 of `gc_straddle` (3 on node 0, 3 on node 1).
+    let ggc = placer.child(&gc_straddle, 3, 6);
+    assert_eq!(
+        ggc.domains(),
+        &[DomainKey::from_index(0), DomainKey::from_index(1)]
+    );
+    for k in 0..6 {
+        let pp = ggc.places()[k];
+        assert_eq!(pp.node, NodeKey::from_index(k / 3));
+        assert_eq!(pp.domain_rank, k % 3);
+        assert_eq!(pp.domain_width, 3);
+    }
+
+    // Prefix on a child (`limit`): first 18 of `leading` are 12 on node 0 and
+    // 6 on node 1.
+    let narrowed = placer.prefix(&leading, 18);
+    assert_eq!(
+        narrowed.domains(),
+        &[DomainKey::from_index(0), DomainKey::from_index(1)]
+    );
+    assert_eq!(narrowed.places()[0].domain_width, 12);
+    assert_eq!(narrowed.places()[12].domain_width, 6);
+    assert_eq!(narrowed.places()[12].domain_rank, 0);
+}

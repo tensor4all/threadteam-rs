@@ -1908,3 +1908,183 @@ fn the_default_placement_keeps_the_leader_and_member_invariants() {
         })
         .expect("a root token from a plain thread");
 }
+
+/// Regression for threadteam-rs#116 on real Linux CPU sets: a split child (and
+/// its nested grandchildren / `limit` prefix) must report the actual nodes and
+/// domains where its members are pinned by the root scope, not a `Close`
+/// re-placement. Skips cleanly when fewer than 4 allowed CPUs are available or
+/// `sched_setaffinity` refuses the restriction.
+#[test]
+fn split_children_and_grandchildren_report_actual_pinned_cpus() {
+    use threadteam::{CoreId, Topology};
+
+    let _w = watchdog();
+    let set = own_cpus();
+    if set.len() < 4 {
+        eprintln!(
+            "skipped: need at least 4 allowed CPUs for multi-node split test, have {}",
+            set.len()
+        );
+        return;
+    }
+
+    // Helper: which synthetic node index holds `cpu`.
+    let node_of = |nodes: &[Vec<CoreId>], cpu: usize| -> usize {
+        nodes
+            .iter()
+            .position(|n| n.iter().any(|c| c.get() == cpu))
+            .expect("pinned CPU must lie in the restricted synthetic topology")
+    };
+
+    // Part 1 (4 CPUs): 2 synthetic nodes x 2 CPUs, root team of 3 with default
+    // `[Auto, Close]` -> `Auto` resolves to `Spread` (1 on node 0, 2 on node 1).
+    // A `[2, 1]` split's leading child sits on nodes 0 and 1 (`domain_width` 1,
+    // 2 domains — was `domain_width` 2 in 1 domain before #116).
+    {
+        let cpus4 = &set[..4];
+        let Some(_restrict) = Restrict::to(cpus4) else {
+            eprintln!("skipped: cannot restrict calling thread to 4 CPUs");
+            return;
+        };
+        let nodes: Vec<Vec<CoreId>> = vec![
+            vec![CoreId::new(cpus4[0]), CoreId::new(cpus4[1])],
+            vec![CoreId::new(cpus4[2]), CoreId::new(cpus4[3])],
+        ];
+        let node_refs: Vec<&[CoreId]> = nodes.iter().map(Vec::as_slice).collect();
+        let all_cores: Vec<CoreId> = cpus4.iter().map(|&c| CoreId::new(c)).collect();
+        let cores: Vec<[CoreId; 1]> = all_cores.iter().map(|&c| [c]).collect();
+        let core_refs: Vec<&[CoreId]> = cores.iter().map(AsRef::as_ref).collect();
+        let topo = Topology::from_cpu_sets(&[&all_cores], &node_refs, &node_refs, &core_refs, &[])
+            .unwrap();
+
+        let pool = Pool::builder()
+            .threads(3)
+            .topology(topo)
+            .idle_spin(Duration::from_millis(1))
+            .acquire_timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        assert_eq!(pool.proc_bind(), &[ProcBind::Auto, ProcBind::Close]);
+
+        let mut exec = Exec::new(&pool, 3).unwrap();
+        exec.team(|team| {
+            let root_places = team.places().to_vec();
+            assert_eq!(team.domains().len(), 2);
+            team.split(&[2, 1], |c, mut child| {
+                if c == 0 {
+                    assert_eq!(child.domains().len(), 2, "leading child spans 2 nodes");
+                    assert_eq!(child.places()[0].domain_width, 1);
+                    assert_eq!(child.places()[1].domain_width, 1);
+                    assert_eq!(child.places()[0].node, root_places[0].node);
+                    assert_eq!(child.places()[1].node, root_places[1].node);
+
+                    // Check actual OS CPU affinity masks match the reported nodes.
+                    let seen = Seen::default();
+                    child.reborrow().run_with(|p| seen.record(p.index()));
+                    let masks = seen.take();
+                    assert_eq!(masks.len(), 2);
+                    assert_eq!(masks[0].1, vec![cpus4[0]]);
+                    assert_eq!(masks[1].1, vec![cpus4[2]]);
+                    assert_eq!(node_of(&nodes, masks[0].1[0]), 0);
+                    assert_eq!(node_of(&nodes, masks[1].1[0]), 1);
+
+                    // Nested split `[1, 1]`: grandchildren inherit their member's
+                    // actual node (0 and 1 respectively), not a re-placement.
+                    child
+                        .split(&[1, 1], |gc, grand| {
+                            assert_eq!(grand.domains().len(), 1);
+                            assert_eq!(grand.places()[0].domain_width, 1);
+                            assert_eq!(grand.places()[0].node, root_places[gc].node);
+                            let gc_seen = Seen::default();
+                            grand.run_with(|p| gc_seen.record(p.index()));
+                            let gc_masks = gc_seen.take();
+                            assert_eq!(node_of(&nodes, gc_masks[0].1[0]), gc);
+                        })
+                        .unwrap();
+                } else {
+                    assert_eq!(child.domains().len(), 1);
+                    assert_eq!(child.places()[0].node, root_places[2].node);
+                }
+            })
+            .unwrap();
+        })
+        .expect("an idle pool");
+    }
+
+    // Part 2 (8+ CPUs): 4 synthetic nodes x 2 CPUs, persistent `Team` of 4 with
+    // default `[Auto, Close]` -> `Spread` (1 per node across all 4 nodes).
+    // `fork_sized(&[2, 2])` leading child sits on 2 nodes (`domain_width` 1),
+    // nested `fork(2)` inherits actual nodes, and `child.limit(2)` on a 3-member
+    // child stays on 2 nodes.
+    if set.len() < 8 {
+        return;
+    }
+    let cpus8 = &set[..8];
+    let Some(_restrict) = Restrict::to(cpus8) else {
+        return;
+    };
+    let nodes: Vec<Vec<CoreId>> = (0..4)
+        .map(|n| vec![CoreId::new(cpus8[2 * n]), CoreId::new(cpus8[2 * n + 1])])
+        .collect();
+    let node_refs: Vec<&[CoreId]> = nodes.iter().map(Vec::as_slice).collect();
+    let all_cores: Vec<CoreId> = cpus8.iter().map(|&c| CoreId::new(c)).collect();
+    let cores: Vec<[CoreId; 1]> = all_cores.iter().map(|&c| [c]).collect();
+    let core_refs: Vec<&[CoreId]> = cores.iter().map(AsRef::as_ref).collect();
+    let topo =
+        Topology::from_cpu_sets(&[&all_cores], &node_refs, &node_refs, &core_refs, &[]).unwrap();
+
+    let pool = Pool::builder()
+        .threads(4)
+        .topology(topo)
+        .idle_spin(Duration::from_millis(1))
+        .acquire_timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let team = pool.into_team(4).expect("an idle pool");
+    let mut exec = team.exec(4);
+    let root_places = exec.places().to_vec();
+    assert_eq!(exec.domains().len(), 4);
+
+    exec.reborrow()
+        .fork_sized(&[2, 2], |c, mut child| {
+            assert_eq!(child.domains().len(), 2, "child {c} spans 2 nodes");
+            assert_eq!(child.places()[0].domain_width, 1);
+            assert_eq!(child.places()[1].domain_width, 1);
+            assert_eq!(child.places()[0].node, root_places[2 * c].node);
+            assert_eq!(child.places()[1].node, root_places[2 * c + 1].node);
+
+            if c == 0 {
+                let seen = Seen::default();
+                child
+                    .reborrow()
+                    .team(|t| t.run_with(|p| seen.record(p.index())))
+                    .expect("carried sub-team");
+                let masks = seen.take();
+                assert_eq!(masks[0].1, vec![cpus8[0]]);
+                assert_eq!(masks[1].1, vec![cpus8[2]]);
+                assert_eq!(node_of(&nodes, masks[0].1[0]), 0);
+                assert_eq!(node_of(&nodes, masks[1].1[0]), 1);
+
+                child.fork(2, |gc, grand| {
+                    assert_eq!(grand.domains().len(), 1);
+                    assert_eq!(grand.places()[0].node, root_places[gc].node);
+                });
+            }
+        })
+        .unwrap();
+
+    // `limit(2)` on a 3-member child reports its actual 2 inherited nodes, not
+    // a `Close` re-placement onto node 0.
+    exec.fork_sized(&[3, 1], |c, child| {
+        if c == 0 {
+            assert_eq!(child.domains().len(), 3);
+            let lim = child.limit(NonZeroUsize::new(2).unwrap());
+            assert_eq!(lim.domains().len(), 2);
+            assert_eq!(lim.places()[0].domain_width, 1);
+            assert_eq!(lim.places()[1].domain_width, 1);
+            assert_eq!(lim.places()[0].node, root_places[0].node);
+            assert_eq!(lim.places()[1].node, root_places[1].node);
+        }
+    })
+    .unwrap();
+}

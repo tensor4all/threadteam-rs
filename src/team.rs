@@ -679,8 +679,8 @@ impl<'team> TeamExec<'team> {
     /// [`DomainKey::UNKNOWN`] domain. A scope that runs on a
     /// [`Team`](crate::Team)'s existing placement (a narrower or reborrowed
     /// scope) reports the team's, as its token does. The children of
-    /// [`split`](Self::split) and [`fork`](Self::fork) report the place the
-    /// parent's placement gives them, as the children of
+    /// [`split`](Self::split) and [`fork`](Self::fork) report the places their
+    /// members inherited from the parent, as the children of
     /// [`Exec::fork`](crate::Exec::fork) do.
     ///
     /// The map is resolved when the scope opens (a child: on its first read)

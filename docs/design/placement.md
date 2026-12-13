@@ -768,9 +768,8 @@ appearance in participant order) and `domain_index(p)`:
 * a `Team` token, and a scope that runs on a team's existing placement,
   reports where the team's last whole-team scope pinned the members (its
   first `budget` participants);
-* the children of `fork`, `fork_sized` and `split` report the place their
-  parent's assignment gives them at the next level (they select members, they
-  re-bind none).
+* the children of `fork`, `fork_sized` and `split` report the places their
+  members inherited from the parent (they select members, they re-bind none).
 
 `dispatch_cost` is **not yet** priced from this map (#88 §6, deferred): a team
 token is priced at its team's last placement, a plain token at one node.

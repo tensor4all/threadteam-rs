@@ -210,11 +210,6 @@ impl Resolved {
         &self.pin
     }
 
-    /// The nesting level of the region.
-    pub(crate) fn depth(&self) -> usize {
-        self.key.depth
-    }
-
     /// The nesting level, partition and parent place this region inherited
     /// from its parent; `None` at the outermost level and for a region whose
     /// parent was placed nowhere.
@@ -424,24 +419,10 @@ impl Placer {
         self.root(None, ProcBind::Unpinned, width)
     }
 
-    /// The region `base` stands for (same leader mask, level and inherited
-    /// partition), placed by `bind` with `width` participants: a child after
-    /// [`Exec::proc_bind`](crate::Exec::proc_bind) or a narrowing `limit`.
-    pub(crate) fn rebind(&self, base: &Resolved, bind: ProcBind, width: usize) -> Arc<Resolved> {
-        if base.key.mask == MaskKey::EMPTY {
-            return self.unknown(width);
-        }
-        self.resolve(Key {
-            bind,
-            width,
-            ..base.key
-        })
-    }
-
     /// The child region of `parent` that takes participants
-    /// `start..start + share`: led by participant `start`, on its place,
-    /// inside the hull of the partitions those participants inherited, cut in
-    /// the places of the next level and placed by that level's entry.
+    /// `start..start + share`: its members stay on the CPUs `parent` placed
+    /// them on (children select the members their parent placed and re-bind
+    /// nobody), and it inherits the hull of their partitions at the next level.
     pub(crate) fn child(&self, parent: &Resolved, start: usize, share: usize) -> Arc<Resolved> {
         parent.derive(Derive::Child { start, share }, || {
             let depth = parent.key.depth + 1;
@@ -458,33 +439,45 @@ impl Placer {
                     Pin::Unpinned,
                 )
             };
-            let (Some(assigns), Some(list)) = (&parent.assigns, &parent.list) else {
+            let Some(end) = start.checked_add(share) else {
                 return nowhere();
             };
-            let Some(members) = assigns.get(start..start + share).filter(|m| !m.is_empty()) else {
+            let Some(slice) = parent.places.get(start..end).filter(|s| !s.is_empty()) else {
                 return nowhere();
             };
-            let Some(next) = self.list(depth, &parent.key.mask) else {
+            let Some(members) = parent.assigns.as_ref().and_then(|a| a.get(start..end)) else {
                 return nowhere();
             };
-            let Some(origin) = inherit_partition(
-                list,
-                &next,
-                members.iter().map(|a| a.partition),
-                members[0].place,
-            ) else {
-                return nowhere();
-            };
+            let origin = parent
+                .list
+                .as_ref()
+                .zip(self.list(depth, &parent.key.mask))
+                .and_then(|(list, next)| {
+                    inherit_partition(
+                        list,
+                        &next,
+                        members.iter().map(|a| a.partition),
+                        members[0].place,
+                    )
+                });
+            let keys: Vec<(NodeKey, DomainKey)> =
+                slice.iter().map(|p| (p.node, p.domain)).collect();
             let key = Key {
                 mask: parent.key.mask,
                 depth,
-                origin: Some(origin),
+                origin,
                 bind: self.bind(depth),
                 width: share,
             };
             // Kept by the parent (`derive`), so a fork of a placed region
             // finds its children without a key search.
-            self.compute(key)
+            Resolved::from_keys(
+                key,
+                parent.list.clone(),
+                &keys,
+                Some(members.into()),
+                Pin::Unpinned,
+            )
         })
     }
 

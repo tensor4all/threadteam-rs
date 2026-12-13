@@ -406,16 +406,15 @@ mod inheritance {
             .unwrap()
             .proc_bind(ProcBind::Spread)
             .placed_on(&CPUS16);
+        let root_domains: Vec<DomainKey> = exec.places().iter().map(|p| p.domain).collect();
         let kids = seen(exec, Some(&[3, 1]));
         let parts: Vec<_> = kids.iter().map(|k| k.1.unwrap().1).collect();
         assert_eq!(parts, vec![part(0, 12), part(12, 4)]);
-        // The three-participant child spans nodes 0..=2 but its three
-        // threads fit the four CPUs of its leader's node, so `Auto` closes
-        // them there; the one-participant child fits too.
-        assert_eq!(kids[0].2.len(), 3);
-        assert_eq!(kids[1].2.len(), 1);
-        assert!(kids[0].2.iter().all(|d| *d == kids[0].2[0]));
-        assert_ne!(kids[0].2[0], kids[1].2[0]);
+        // The three-participant child inherits participants 0..3 across nodes
+        // 0..=2 (children re-bind nobody), and the one-participant child
+        // inherits participant 3 on node 3.
+        assert_eq!(kids[0].2, root_domains[0..3]);
+        assert_eq!(kids[1].2, root_domains[3..4]);
     }
 
     #[test]
@@ -477,5 +476,66 @@ mod inheritance {
                 assert_eq!(child.domains(), &[DomainKey::UNKNOWN]);
                 assert!(child.inherited().is_none());
             });
+    }
+
+    #[test]
+    fn fork_limit_and_split_children_report_inherited_domains_under_auto_spread() {
+        // 4 NUMA nodes x 4 CPUs, default [Threads] and [Auto, Close].
+        let pool = Pool::builder()
+            .threads(8)
+            .acquire_timeout(std::time::Duration::from_secs(10))
+            .topology(xeon_snc2())
+            .build()
+            .unwrap();
+        // Width 8 > 4 CPUs per node: Auto resolves to Spread (2 per node).
+        let exec = Exec::new(&pool, 8).unwrap().placed_on(&CPUS16);
+        let root_domains = exec.domains().to_vec();
+        assert_eq!(root_domains.len(), 4);
+
+        // `Exec::fork` and `Exec::limit` on a child keep the inherited CPUs.
+        let forked = Mutex::new(Vec::new());
+        exec.fork(2, |i, child| {
+            let doms = child.domains().to_vec();
+            let widths: Vec<usize> = child.places().iter().map(|p| p.domain_width).collect();
+            let limited = child.limit(core::num::NonZeroUsize::new(3).unwrap());
+            let lim_doms = limited.domains().to_vec();
+            let lim_widths: Vec<usize> = limited.places().iter().map(|p| p.domain_width).collect();
+            forked
+                .lock()
+                .unwrap()
+                .push((i, doms, widths, lim_doms, lim_widths));
+        });
+        let mut forked = forked.into_inner().unwrap();
+        forked.sort_by_key(|x| x.0);
+        assert_eq!(forked[0].1, root_domains[0..2]);
+        assert_eq!(forked[0].2, vec![2, 2, 2, 2]);
+        assert_eq!(forked[0].3, root_domains[0..2]);
+        assert_eq!(forked[0].4, vec![2, 2, 1]);
+        assert_eq!(forked[1].1, root_domains[2..4]);
+        assert_eq!(forked[1].2, vec![2, 2, 2, 2]);
+        assert_eq!(forked[1].3, root_domains[2..4]);
+        assert_eq!(forked[1].4, vec![2, 2, 1]);
+
+        // `TeamExec::split` reports the same inherited domains and widths.
+        let split = Mutex::new(Vec::new());
+        Exec::new(&pool, 8)
+            .unwrap()
+            .team(|team| {
+                let team = team.placed_on(&CPUS16, ProcBind::Auto);
+                team.split(&[4, 4], |i, child| {
+                    let doms = child.domains().to_vec();
+                    let widths: Vec<usize> =
+                        child.places().iter().map(|p| p.domain_width).collect();
+                    split.lock().unwrap().push((i, doms, widths));
+                })
+                .unwrap();
+            })
+            .unwrap();
+        let mut split = split.into_inner().unwrap();
+        split.sort_by_key(|x| x.0);
+        assert_eq!(split[0].1, root_domains[0..2]);
+        assert_eq!(split[0].2, vec![2, 2, 2, 2]);
+        assert_eq!(split[1].1, root_domains[2..4]);
+        assert_eq!(split[1].2, vec![2, 2, 2, 2]);
     }
 }

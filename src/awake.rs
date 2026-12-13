@@ -57,21 +57,103 @@ const IDLE: usize = 1;
 const YIELD: usize = 2;
 const RESERVED: usize = 3;
 
-/// Pure spin for a while, then yield the CPU between polls.
-///
-/// Used where progress needs cooperation with other threads on the same CPUs:
-/// `acquire`, the cold claim, and the loops that are not reserved dispatch
-/// polls (`IDLE`, and the states a loop is leaving). Reserved members, and a
-/// leader or participant waiting on a section, wait in staged episodes instead
-/// ([`crate::park::Waiter`]).
-#[inline]
+/// Sleep of one poll in the sleep phase of a wait that has no waker
+/// ([`Nap`]): the cold claim, `acquire`'s retry over yielding members, the
+/// states a member loop is leaving, and a pool's drop waiting for its member
+/// loops. Long enough to leave the CPU idle so the scheduler can move a
+/// stacked thread there, short against the acquisition timeout.
+pub(crate) const NAP: Duration = Duration::from_micros(50);
+
+/// A staged wait for a condition that nobody wakes: the same spin of polls and
+/// yields as a [`crate::park::Waiter`], then a [`NAP`] per poll instead of a
+/// sleep on a `Parker` (`docs/design/waiting.md`).
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
-pub(crate) fn backoff(spins: &mut u32) {
-    if *spins < (1 << 14) {
-        *spins += 1;
-        std::hint::spin_loop();
+pub(crate) struct Nap(crate::park::Waiter);
+
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+impl Nap {
+    /// A wait with a spin of `budget` polls, throttled under process pressure
+    /// ([`throttle`]).
+    pub(crate) fn new(budget: u32) -> Self {
+        Nap(crate::park::Waiter::new(throttle(budget)))
+    }
+
+    /// One poll: a PAUSE, a yield, or a nap once both are spent.
+    #[inline]
+    pub(crate) fn poll(&mut self) {
+        if self.0.step() == crate::park::Step::Sleep {
+            std::thread::sleep(NAP);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Process pressure (threadteam-rs#9): the participants of every live
+// reservation in the process against the CPUs they run on. Two teams that each
+// fit their CPU set can together outnumber it; every wait episode then starts
+// with the throttled budget, as libgomp's do when its own threads outnumber the
+// available CPUs.
+
+/// Leaders and reserved members of every live [`Reservation`] in the process.
+static PARTICIPANTS: AtomicUsize = AtomicUsize::new(0);
+/// The widest CPU set a reservation was taken from ([`crate::pin::available`]
+/// of the acquiring thread): the CPUs the process's teams may use.
+static PROCESS_CPUS: AtomicUsize = AtomicUsize::new(0);
+/// `PARTICIPANTS > PROCESS_CPUS`; read once per wait episode.
+static PROCESS_OVER: AtomicBool = AtomicBool::new(false);
+
+/// Recomputes [`PROCESS_OVER`] until it agrees with the counts it was read
+/// from, so a racing enlist and delist cannot leave it stale. Stores only on a
+/// change: every waiter of the process reads the flag's line.
+fn update_pressure() {
+    loop {
+        let over = PARTICIPANTS.load(Ordering::SeqCst) > PROCESS_CPUS.load(Ordering::SeqCst);
+        if PROCESS_OVER.load(Ordering::SeqCst) != over {
+            PROCESS_OVER.store(over, Ordering::SeqCst);
+        }
+        let again = PARTICIPANTS.load(Ordering::SeqCst) > PROCESS_CPUS.load(Ordering::SeqCst);
+        if again == over {
+            return;
+        }
+    }
+}
+
+/// `n` participants joined the process's teams, from the calling thread.
+fn enlist(n: usize) {
+    PROCESS_CPUS.fetch_max(crate::pin::available(), Ordering::SeqCst);
+    PARTICIPANTS.fetch_add(n, Ordering::SeqCst);
+    update_pressure();
+}
+
+/// `n` participants left the process's teams.
+fn delist(n: usize) {
+    PARTICIPANTS.fetch_sub(n, Ordering::SeqCst);
+    update_pressure();
+}
+
+#[cfg(test)]
+pub(crate) fn enlist_for_test(n: usize) {
+    enlist(n);
+}
+
+#[cfg(test)]
+pub(crate) fn delist_for_test(n: usize) {
+    delist(n);
+}
+
+/// Whether the process's team participants outnumber its CPUs.
+pub(crate) fn process_oversubscribed() -> bool {
+    PROCESS_OVER.load(Ordering::Relaxed)
+}
+
+/// The spin budget of one wait episode: `budget`, or
+/// [`crate::park::THROTTLED_POLLS`] when the process is oversubscribed.
+#[inline]
+pub(crate) fn throttle(budget: u32) -> u32 {
+    if process_oversubscribed() {
+        budget.min(crate::park::THROTTLED_POLLS)
     } else {
-        std::thread::yield_now();
+        budget
     }
 }
 
@@ -626,6 +708,7 @@ impl Awake {
         // polling unless it found a job; retry for at most the timeout while
         // such members exist, instead of treating them as busy at once.
         let started = std::time::Instant::now();
+        let mut nap = Nap::new(self.waits.spin_polls);
         loop {
             let mut yielding = false;
             for (i, s) in self.slots.iter().enumerate() {
@@ -644,7 +727,7 @@ impl Awake {
             if ids.len() == need || !yielding || started.elapsed() >= self.acquire_timeout {
                 break;
             }
-            std::hint::spin_loop();
+            nap.poll();
         }
         let missing = need - ids.len();
         if missing > 0 {
@@ -655,6 +738,7 @@ impl Awake {
             }
         }
         self.set_spin_budget(&ids, spin_budget);
+        enlist(ids.len() + 1);
         Ok(Reservation {
             awake: std::sync::Arc::clone(self),
             ids,
@@ -677,20 +761,20 @@ impl Awake {
             pool.inner().spawn(move || claim_job(&aw, &a));
         }
         let deadline = Instant::now() + self.acquire_timeout;
-        let mut spins = 0;
+        let mut nap = Nap::new(self.waits.spin_polls);
         while acq.joined() < missing && Instant::now() < deadline {
-            backoff(&mut spins);
+            nap.poll();
         }
         let n = acq.close();
         for slot in acq.ids.iter().take(n) {
-            let mut spins = 0;
+            let mut nap = Nap::new(self.waits.spin_polls);
             loop {
                 let id = slot.load(Ordering::Acquire);
                 if id != usize::MAX {
                     ids.push(id);
                     break;
                 }
-                backoff(&mut spins);
+                nap.poll();
             }
         }
     }
@@ -717,6 +801,7 @@ impl Drop for Reservation {
         // Every section was joined before its entry returned, so nothing is
         // outstanding here.
         self.awake.release(&self.ids, self.policy);
+        delist(self.ids.len() + 1);
     }
 }
 
@@ -814,20 +899,23 @@ fn claim_job(aw: &std::sync::Arc<Awake>, acq: &std::sync::Arc<Acq>) {
 /// it waits for its CPU.
 ///
 /// An unreserved (`IDLE`) member returns to Rayon after the policy's
-/// `idle_spin` of wall time or after the pool's spin budget of polls, whichever
-/// comes first, so a team released between calls does not keep every CPU busy
-/// for the whole `idle_spin`.
+/// `idle_spin` of wall time or after an episode of the pool's spin budget and
+/// the yields, whichever comes first, so a team released between calls does
+/// not keep every CPU busy for the whole `idle_spin`. Every episode's budget is
+/// throttled while the process is oversubscribed ([`throttle`]).
 #[cfg(feature = "parallel")]
 fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
     use crate::park::{Step, Waiter};
     use std::time::Instant;
     let slot = &aw.slots[id];
-    let mut idle_since: Option<Instant> = None;
-    let mut idle_polls = 0u64;
+    // An `IDLE` episode: when it began, and its staged wait (spin, yields, then
+    // the member leaves for Rayon instead of sleeping).
+    let mut idle_since: Option<(Instant, Waiter)> = None;
     let mut waiter: Option<Waiter> = None;
+    // A wait in a state the loop is leaving (no waker: it naps).
+    let mut transient: Option<Nap> = None;
     let mut was_lent = false;
     let mut reserved = true;
-    let mut spins = 0u32;
     trace!(aw, Some(id), Enter);
     loop {
         let state = slot.state.load(Ordering::Acquire);
@@ -840,6 +928,15 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
             reserved = false;
             slot.saved.restore();
         }
+        if !matches!(state, RESERVED | IDLE) {
+            idle_since = None;
+            waiter = None;
+            transient
+                .get_or_insert_with(|| Nap::new(aw.waits.spin_polls))
+                .poll();
+            continue;
+        }
+        transient = None;
         match state {
             RESERVED if slot.lent.load(Ordering::Acquire) => {
                 if !was_lent {
@@ -866,7 +963,7 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
                 let g = slot.gen.load(Ordering::Acquire);
                 if g == seen {
                     let w = waiter.get_or_insert_with(|| {
-                        Waiter::new(slot.spin_budget.load(Ordering::Relaxed))
+                        Waiter::new(throttle(slot.spin_budget.load(Ordering::Relaxed)))
                     });
                     if w.step() == Step::Sleep {
                         aw.waits.member_parks.fetch_add(1, Ordering::Relaxed);
@@ -895,17 +992,19 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
                     trace!(aw, Some(id), SectionEnd);
                 }
             }
-            IDLE => {
+            _ => {
+                // IDLE: claimable, until the episode's staged wait is spent,
+                // `idle_spin` of wall time elapsed, the pool released its idle
+                // members or shut down; then the thread returns to Rayon, whose
+                // idle worker sleeps.
                 waiter = None;
-                if idle_since.is_none() {
-                    idle_polls = 0;
-                }
-                let since = *idle_since.get_or_insert_with(Instant::now);
-                idle_polls += 1;
+                let (since, w) = idle_since.get_or_insert_with(|| {
+                    (Instant::now(), Waiter::new(throttle(aw.waits.spin_polls)))
+                });
                 let spin_ns = slot.idle_spin_ns.load(Ordering::Relaxed);
                 let leave = aw.shutdown.load(Ordering::Relaxed)
                     || aw.release_epoch.load(Ordering::Relaxed) != epoch
-                    || idle_polls > u64::from(aw.waits.spin_polls)
+                    || w.slept()
                     || since.elapsed().as_nanos() >= u128::from(spin_ns);
                 if leave {
                     if slot
@@ -932,11 +1031,10 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
                             std::hint::spin_loop();
                         }
                     }
-                } else {
-                    backoff(&mut spins);
                 }
+                // One poll of the episode; its sleep phase is the exit above.
+                let _ = w.step();
             }
-            _ => backoff(&mut spins),
         }
     }
 }
@@ -1111,7 +1209,7 @@ impl Section {
             Some(w) => crate::park::Waiter::new(if self.over {
                 crate::park::THROTTLED_POLLS.min(w.spin_polls)
             } else {
-                w.spin_polls
+                throttle(w.spin_polls)
             }),
             None => crate::park::Waiter::new(u32::MAX),
         }

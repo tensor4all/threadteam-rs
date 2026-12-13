@@ -227,3 +227,68 @@ fn a_region_of_one_without_a_set_is_not_placed() {
     assert_eq!(r.pin(), &Pin::Unpinned);
     assert!(r.places()[0].node.is_unknown());
 }
+
+/// A split child's map reports the CPUs its members inherited from the parent,
+/// not a re-placement under the next level's `proc_bind` (threadteam-rs#116).
+#[test]
+fn child_reports_inherited_member_places_not_re_placement() {
+    // 4 NUMA nodes x 24 CPUs, default [Threads] and [Auto, Close].
+    let nodes: Vec<(usize, Vec<usize>)> = (0..4)
+        .map(|n| (n, (n * 24..(n + 1) * 24).collect()))
+        .collect();
+    let t = Topology::from_sets(None, Some(nodes), None, None).unwrap();
+    let placer = Placer::new(
+        t.clone(),
+        &[Places::Threads],
+        &[ProcBind::Auto, ProcBind::Close],
+        DomainLevel::NumaDomain,
+    );
+    // 48 > 24: Auto resolves to Spread (12 participants per node).
+    let root = placer.root_on(t.cpus(), ProcBind::Auto, 48);
+    assert_eq!(root.domains().len(), 4);
+    assert!(root.places().iter().all(|p| p.domain_width == 12));
+
+    // Leading child of 24 inherits 12 on node 0 and 12 on node 1 (not 24 on node 0).
+    let kid0 = placer.child(&root, 0, 24);
+    assert_eq!(kid0.places().len(), 24);
+    assert_eq!(kid0.domains(), &root.domains()[0..2]);
+    assert_eq!(kid0.pin(), &Pin::Unpinned);
+    for i in 0..24 {
+        let p = kid0.places()[i];
+        let parent_p = root.places()[i];
+        assert_eq!((p.node, p.domain), (parent_p.node, parent_p.domain));
+        assert_eq!(p.domain_width, 12);
+        assert_eq!(p.domain_rank, i % 12);
+        assert_eq!(kid0.domain_index(i), Some(i / 12));
+    }
+    assert_eq!(kid0.domain_index(24), None);
+
+    // Second child of 24 inherits 12 on node 2 and 12 on node 3, in first-appearance order.
+    let kid1 = placer.child(&root, 24, 24);
+    assert_eq!(kid1.domains(), &root.domains()[2..4]);
+    for i in 0..24 {
+        let p = kid1.places()[i];
+        let parent_p = root.places()[24 + i];
+        assert_eq!((p.node, p.domain), (parent_p.node, parent_p.domain));
+        assert_eq!(p.domain_width, 12);
+        assert_eq!(p.domain_rank, i % 12);
+        assert_eq!(kid1.domain_index(i), Some(i / 12));
+    }
+
+    // Grandchild straddling the boundary inherits 6 on node 0 and 6 on node 1.
+    let grand = placer.child(&kid0, 6, 12);
+    assert_eq!(grand.domains(), &root.domains()[0..2]);
+    for i in 0..12 {
+        let p = grand.places()[i];
+        let parent_p = root.places()[6 + i];
+        assert_eq!((p.node, p.domain), (parent_p.node, parent_p.domain));
+        assert_eq!(p.domain_width, 6);
+        assert_eq!(p.domain_rank, i % 6);
+        assert_eq!(grand.domain_index(i), Some(i / 6));
+    }
+
+    // Grandchild wholly inside node 0 reports one domain of width 12.
+    let inside = placer.child(&kid0, 0, 12);
+    assert_eq!(inside.domains(), &[root.domains()[0]]);
+    assert!(inside.places().iter().all(|p| p.domain_width == 12));
+}

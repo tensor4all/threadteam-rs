@@ -75,14 +75,27 @@ impl Nap {
     /// A wait with a spin of `budget` polls, throttled under process pressure
     /// ([`throttle`]).
     pub(crate) fn new(budget: u32) -> Self {
-        Nap(crate::park::Waiter::new(throttle(budget)))
+        Self::with_pressure(budget, &PROCESS_PRESSURE)
+    }
+
+    /// A wait with a spin of `budget` polls, throttled under `pressure`.
+    pub(crate) fn with_pressure(budget: u32, pressure: &Pressure) -> Self {
+        Nap(crate::park::Waiter::new(pressure.throttle(budget)))
     }
 
     /// One poll: a PAUSE, a yield, or a nap once both are spent.
     #[inline]
     pub(crate) fn poll(&mut self) {
+        self.poll_with(std::thread::sleep);
+    }
+
+    /// One poll, invoking `sleep` with [`NAP`] once the spin and yields are
+    /// spent. Separated from [`poll`](Self::poll) so tests can assert the
+    /// exact poll and sleep schedule without reading a clock.
+    #[inline]
+    pub(crate) fn poll_with(&mut self, mut sleep: impl FnMut(Duration)) {
         if self.0.step() == crate::park::Step::Sleep {
-            std::thread::sleep(NAP);
+            sleep(NAP);
         }
     }
 }
@@ -94,67 +107,92 @@ impl Nap {
 // with the throttled budget, as libgomp's do when its own threads outnumber the
 // available CPUs.
 
-/// Leaders and reserved members of every live [`Reservation`] in the process.
-static PARTICIPANTS: AtomicUsize = AtomicUsize::new(0);
-/// The widest CPU set a reservation was taken from ([`crate::pin::available`]
-/// of the acquiring thread): the CPUs the process's teams may use.
-static PROCESS_CPUS: AtomicUsize = AtomicUsize::new(0);
-/// `PARTICIPANTS > PROCESS_CPUS`; read once per wait episode.
-static PROCESS_OVER: AtomicBool = AtomicBool::new(false);
+/// Live participants against the widest CPU set a reservation was taken from.
+pub(crate) struct Pressure {
+    /// Leaders and reserved members of every live [`Reservation`].
+    participants: AtomicUsize,
+    /// Widest CPU set a reservation was taken from ([`crate::pin::available`]
+    /// of the acquiring thread): the CPUs the process's teams may use.
+    cpus: AtomicUsize,
+    /// `participants > cpus`; read once per wait episode.
+    over: AtomicBool,
+}
 
-/// Recomputes [`PROCESS_OVER`] until it agrees with the counts it was read
-/// from, so a racing enlist and delist cannot leave it stale. Stores only on a
-/// change: every waiter of the process reads the flag's line.
-fn update_pressure() {
-    loop {
-        let over = PARTICIPANTS.load(Ordering::SeqCst) > PROCESS_CPUS.load(Ordering::SeqCst);
-        if PROCESS_OVER.load(Ordering::SeqCst) != over {
-            PROCESS_OVER.store(over, Ordering::SeqCst);
+impl Pressure {
+    /// An empty tracker with zero participants and zero CPUs.
+    pub(crate) const fn new() -> Self {
+        Pressure {
+            participants: AtomicUsize::new(0),
+            cpus: AtomicUsize::new(0),
+            over: AtomicBool::new(false),
         }
-        let again = PARTICIPANTS.load(Ordering::SeqCst) > PROCESS_CPUS.load(Ordering::SeqCst);
-        if again == over {
-            return;
+    }
+
+    /// Recomputes `over` until it agrees with the counts it was read from, so
+    /// a racing enlist and delist cannot leave it stale. Stores only on a
+    /// change: every waiter reads the flag's line.
+    fn update(&self) {
+        loop {
+            let over = self.participants.load(Ordering::SeqCst) > self.cpus.load(Ordering::SeqCst);
+            if self.over.load(Ordering::SeqCst) != over {
+                self.over.store(over, Ordering::SeqCst);
+            }
+            let again = self.participants.load(Ordering::SeqCst) > self.cpus.load(Ordering::SeqCst);
+            if again == over {
+                return;
+            }
+        }
+    }
+
+    /// `n` participants joined from a thread with `available_cpus` CPUs.
+    pub(crate) fn enlist_with(&self, n: usize, available_cpus: usize) {
+        self.cpus.fetch_max(available_cpus, Ordering::SeqCst);
+        self.participants.fetch_add(n, Ordering::SeqCst);
+        self.update();
+    }
+
+    /// `n` participants left.
+    pub(crate) fn delist(&self, n: usize) {
+        self.participants.fetch_sub(n, Ordering::SeqCst);
+        self.update();
+    }
+
+    /// Whether participants outnumber `cpus`.
+    #[inline]
+    pub(crate) fn is_oversubscribed(&self) -> bool {
+        self.over.load(Ordering::Relaxed)
+    }
+
+    /// The spin budget of one wait episode: `budget`, or
+    /// [`crate::park::THROTTLED_POLLS`] when oversubscribed.
+    #[inline]
+    pub(crate) fn throttle(&self, budget: u32) -> u32 {
+        if self.is_oversubscribed() {
+            budget.min(crate::park::THROTTLED_POLLS)
+        } else {
+            budget
         }
     }
 }
 
+/// Process-wide pressure tracker for all live [`Reservation`]s.
+static PROCESS_PRESSURE: Pressure = Pressure::new();
+
 /// `n` participants joined the process's teams, from the calling thread.
 fn enlist(n: usize) {
-    PROCESS_CPUS.fetch_max(crate::pin::available(), Ordering::SeqCst);
-    PARTICIPANTS.fetch_add(n, Ordering::SeqCst);
-    update_pressure();
+    PROCESS_PRESSURE.enlist_with(n, crate::pin::available());
 }
 
 /// `n` participants left the process's teams.
 fn delist(n: usize) {
-    PARTICIPANTS.fetch_sub(n, Ordering::SeqCst);
-    update_pressure();
-}
-
-#[cfg(test)]
-pub(crate) fn enlist_for_test(n: usize) {
-    enlist(n);
-}
-
-#[cfg(test)]
-pub(crate) fn delist_for_test(n: usize) {
-    delist(n);
-}
-
-/// Whether the process's team participants outnumber its CPUs.
-pub(crate) fn process_oversubscribed() -> bool {
-    PROCESS_OVER.load(Ordering::Relaxed)
+    PROCESS_PRESSURE.delist(n);
 }
 
 /// The spin budget of one wait episode: `budget`, or
 /// [`crate::park::THROTTLED_POLLS`] when the process is oversubscribed.
 #[inline]
 pub(crate) fn throttle(budget: u32) -> u32 {
-    if process_oversubscribed() {
-        budget.min(crate::park::THROTTLED_POLLS)
-    } else {
-        budget
-    }
+    PROCESS_PRESSURE.throttle(budget)
 }
 
 /// One member's dispatch slot.

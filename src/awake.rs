@@ -799,9 +799,10 @@ pub(crate) struct Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         // Every section was joined before its entry returned, so nothing is
-        // outstanding here.
-        self.awake.release(&self.ids, self.policy);
+        // outstanding here. Delist first: the released members start their
+        // idle episodes without this reservation's own pressure.
         delist(self.ids.len() + 1);
+        self.awake.release(&self.ids, self.policy);
     }
 }
 

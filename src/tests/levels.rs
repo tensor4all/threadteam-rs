@@ -576,4 +576,105 @@ mod inheritance {
         })
         .unwrap();
     }
+
+    /// Exercises `Exec::proc_bind` on a nested child (grandchild) through
+    /// `Exec::fork_sized`: when the level-2 partition fits, exact placement
+    /// values are reported; when it does not fit in level 2's list, `proc_bind`
+    /// resolves to `DomainKey::UNKNOWN` (unpinned).
+    #[test]
+    fn grandchild_proc_bind_fits_and_unpinned_when_partition_does_not_fit() {
+        // 1. Sockets (2) -> NumaDomains (4) -> Threads (16) on xeon_snc2.
+        let pool = Pool::builder()
+            .threads(8)
+            .acquire_timeout(std::time::Duration::from_secs(10))
+            .topology(xeon_snc2())
+            .places(&[Places::Sockets, Places::NumaDomains, Places::Threads])
+            .proc_bind(&[ProcBind::Spread, ProcBind::Close, ProcBind::Close])
+            .build()
+            .unwrap();
+        let exec = Exec::new(&pool, 8).unwrap().placed_on(&CPUS16);
+        exec.fork_sized(&[4, 4], |c, child| {
+            if c == 1 {
+                assert_eq!(child.inherited(), Some((1, part(2, 2), 2)));
+                child
+                    .fork_sized(&[2, 2], |gc, mut grand| {
+                        if gc == 0 {
+                            assert_eq!(grand.inherited(), Some((2, part(8, 8), 8)));
+                            let spread = grand.reborrow().proc_bind(ProcBind::Spread);
+                            assert_eq!(
+                                spread.domains(),
+                                &[DomainKey::from_index(2), DomainKey::from_index(3)]
+                            );
+                            assert_eq!(spread.places()[0].node, crate::NodeKey::from_index(2));
+                            assert_eq!(spread.places()[0].domain_rank, 0);
+                            assert_eq!(spread.places()[0].domain_width, 1);
+                            assert_eq!(spread.places()[1].node, crate::NodeKey::from_index(3));
+                            assert_eq!(spread.places()[1].domain_rank, 0);
+                            assert_eq!(spread.places()[1].domain_width, 1);
+                            assert_eq!(spread.domain_index(0), Some(0));
+                            assert_eq!(spread.domain_index(1), Some(1));
+                            drop(spread);
+
+                            let close = grand.proc_bind(ProcBind::Close);
+                            assert_eq!(close.domains(), &[DomainKey::from_index(2)]);
+                            assert_eq!(close.places()[0].node, crate::NodeKey::from_index(2));
+                            assert_eq!(close.places()[0].domain_rank, 0);
+                            assert_eq!(close.places()[0].domain_width, 2);
+                            assert_eq!(close.places()[1].node, crate::NodeKey::from_index(2));
+                            assert_eq!(close.places()[1].domain_rank, 1);
+                            assert_eq!(close.places()[1].domain_width, 2);
+                        }
+                    })
+                    .unwrap();
+            }
+        })
+        .unwrap();
+
+        // 2. Level-2 explicit list covers only node 0 (CPUs 0..4):
+        // grandchild 0 fits; grandchild 1 (node 1) does not fit -> UNKNOWN.
+        let pool_partial = Pool::builder()
+            .threads(8)
+            .acquire_timeout(std::time::Duration::from_secs(10))
+            .topology(xeon_snc2())
+            .places(&[
+                Places::Threads,
+                Places::Threads,
+                Places::List(vec![vec![0, 1], vec![2, 3]]),
+            ])
+            .proc_bind(&[ProcBind::Spread, ProcBind::Close, ProcBind::Close])
+            .build()
+            .unwrap();
+        let exec = Exec::new(&pool_partial, 8).unwrap().placed_on(&CPUS16);
+        exec.fork_sized(&[4, 4], |c, child| {
+            if c == 0 {
+                child
+                    .fork_sized(&[2, 2], |gc, grand| match gc {
+                        0 => {
+                            assert_eq!(grand.inherited(), Some((2, part(0, 2), 0)));
+                            let bound = grand.proc_bind(ProcBind::Close);
+                            assert_eq!(bound.domains(), &[DomainKey::from_index(0)]);
+                            assert_eq!(bound.places()[0].node, crate::NodeKey::from_index(0));
+                            assert_eq!(bound.places()[0].domain_rank, 0);
+                            assert_eq!(bound.places()[0].domain_width, 2);
+                            assert_eq!(bound.places()[1].node, crate::NodeKey::from_index(0));
+                            assert_eq!(bound.places()[1].domain_rank, 1);
+                            assert_eq!(bound.places()[1].domain_width, 2);
+                        }
+                        1 => {
+                            assert_eq!(grand.inherited(), None);
+                            assert_eq!(grand.domains(), &[DomainKey::from_index(1)]);
+                            let bound = grand.proc_bind(ProcBind::Close);
+                            assert_eq!(bound.domains(), &[DomainKey::UNKNOWN]);
+                            assert!(bound
+                                .places()
+                                .iter()
+                                .all(|p| p.node.is_unknown() && p.domain.is_unknown()));
+                        }
+                        _ => unreachable!(),
+                    })
+                    .unwrap();
+            }
+        })
+        .unwrap();
+    }
 }

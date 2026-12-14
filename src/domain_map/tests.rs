@@ -1,5 +1,5 @@
 use super::*;
-use crate::places::tests::{epyc_nps1, xeon_llc_is_node};
+use crate::places::tests::{epyc_nps1, xeon_llc_is_node, xeon_snc2};
 
 fn placer(t: &Topology, kind: Places, bind: ProcBind) -> Placer {
     Placer::new(t.clone(), &[kind], &[bind], DomainLevel::NumaDomain)
@@ -354,4 +354,367 @@ fn split_child_reports_inherited_cpus_not_replacement() {
     assert_eq!(narrowed.places()[0].domain_width, 12);
     assert_eq!(narrowed.places()[12].domain_width, 6);
     assert_eq!(narrowed.places()[12].domain_rank, 0);
+}
+
+/// Regression for PR #117 review finding: `child()` must carry the level-`depth`
+/// `PlaceList` and project per-member assignments into that level so nested
+/// children (grandchildren) and `rebind` (`Exec::proc_bind` on a nested child)
+/// resolve against level `key.depth` rather than the ancestor level's grouping.
+#[test]
+fn grandchild_proc_bind_uses_level_depth_list_and_origin() {
+    let t = xeon_snc2(); // 2 sockets, 4 NUMA/L3 domains x 4 CPUs = 16 CPUs
+    let all: Vec<usize> = (0..16).collect();
+
+    // 1. Finer -> coarser -> finer: Threads (16) -> NumaDomains (4) -> Threads (16).
+    let placer = Placer::new(
+        t.clone(),
+        &[Places::Threads, Places::NumaDomains, Places::Threads],
+        &[ProcBind::Spread, ProcBind::Close, ProcBind::Close],
+        DomainLevel::NumaDomain,
+    );
+    // Root width 8, Spread on Threads: CPUs 0, 2 (node 0), 4, 6 (node 1),
+    // 8, 10 (node 2), 12, 14 (node 3), each inheriting a 2-thread subpartition.
+    let root = placer.root_on(&all, ProcBind::Spread, 8);
+    assert_eq!(root.key.depth, 0);
+    assert_eq!(root.list.as_ref().unwrap().len(), 16);
+
+    // Child 0 (depth 1): participants 0..4 (2 on node 0, 2 on node 1).
+    let child = placer.child(&root, 0, 4);
+    assert_eq!(child.key.depth, 1);
+    assert_eq!(
+        child.list.as_ref().unwrap().len(),
+        4,
+        "child list must be level 1 (NumaDomains), not level 0 (Threads)"
+    );
+    assert_eq!(
+        child.inherited(),
+        Some((1, Partition { start: 0, len: 2 }, 0))
+    );
+    // Child still reports actual inherited places (2 on node 0, 2 on node 1).
+    assert_eq!(
+        child.domains(),
+        &[DomainKey::from_index(0), DomainKey::from_index(1)]
+    );
+
+    // Grandchild (depth 2): participants 2..4 of child (CPUs 4, 6 on node 1).
+    let gc_node1 = placer.child(&child, 2, 2);
+    assert_eq!(gc_node1.key.depth, 2);
+    assert_eq!(gc_node1.list.as_ref().unwrap().len(), 16);
+    assert_eq!(
+        gc_node1.inherited(),
+        Some((2, Partition { start: 4, len: 4 }, 4))
+    );
+    // proc_bind(Close) on grandchild: fits inside level-2 Threads [4..8] -> CPUs 4, 5.
+    let rebound_close = placer.rebind(&gc_node1, ProcBind::Close, 2);
+    assert_eq!(rebound_close.pin(), &Pin::Unpinned);
+    assert_eq!(rebound_close.domains(), &[DomainKey::from_index(1)]);
+    assert_eq!(
+        rebound_close.places(),
+        &[
+            ParticipantPlace {
+                node: NodeKey::from_index(1),
+                domain: DomainKey::from_index(1),
+                domain_rank: 0,
+                domain_width: 2,
+            },
+            ParticipantPlace {
+                node: NodeKey::from_index(1),
+                domain: DomainKey::from_index(1),
+                domain_rank: 1,
+                domain_width: 2,
+            },
+        ]
+    );
+    assert_eq!(rebound_close.domain_index(0), Some(0));
+    assert_eq!(rebound_close.domain_index(1), Some(0));
+    assert_eq!(
+        rebound_close
+            .assigns
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|a| a.place)
+            .collect::<Vec<_>>(),
+        vec![4, 5]
+    );
+    // proc_bind(Spread) on grandchild: fits inside level-2 Threads [4..8] -> CPUs 4, 6.
+    let rebound_spread = placer.rebind(&gc_node1, ProcBind::Spread, 2);
+    assert_eq!(rebound_spread.pin(), &Pin::Unpinned);
+    assert_eq!(rebound_spread.domains(), &[DomainKey::from_index(1)]);
+    assert_eq!(
+        rebound_spread
+            .assigns
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|a| a.place)
+            .collect::<Vec<_>>(),
+        vec![4, 6]
+    );
+
+    // Grandchild straddling node 0 and node 1 (participants 1..3 of child):
+    // level-1 grouping is NumaDomains (node 0 and node 1), so level-2 origin
+    // covers all 8 threads of nodes 0..2 starting at thread 0, not root's [2..6].
+    let gc_span = placer.child(&child, 1, 2);
+    assert_eq!(
+        gc_span.inherited(),
+        Some((2, Partition { start: 0, len: 8 }, 0))
+    );
+    let span_spread = placer.rebind(&gc_span, ProcBind::Spread, 2);
+    assert_eq!(span_spread.pin(), &Pin::Unpinned);
+    assert_eq!(
+        span_spread.domains(),
+        &[DomainKey::from_index(0), DomainKey::from_index(1)]
+    );
+    assert_eq!(
+        span_spread.places(),
+        &[
+            ParticipantPlace {
+                node: NodeKey::from_index(0),
+                domain: DomainKey::from_index(0),
+                domain_rank: 0,
+                domain_width: 1,
+            },
+            ParticipantPlace {
+                node: NodeKey::from_index(1),
+                domain: DomainKey::from_index(1),
+                domain_rank: 0,
+                domain_width: 1,
+            },
+        ]
+    );
+    assert_eq!(
+        span_spread
+            .assigns
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|a| a.place)
+            .collect::<Vec<_>>(),
+        vec![0, 4]
+    );
+
+    // 2. Coarser -> finer -> finest: Sockets (2) -> NumaDomains (4) -> Threads (16).
+    let placer_hier = Placer::new(
+        t.clone(),
+        &[Places::Sockets, Places::NumaDomains, Places::Threads],
+        &[ProcBind::Spread, ProcBind::Close, ProcBind::Close],
+        DomainLevel::NumaDomain,
+    );
+    let root = placer_hier.root_on(&all, ProcBind::Spread, 8);
+    assert_eq!(root.list.as_ref().unwrap().len(), 2);
+    let child1 = placer_hier.child(&root, 4, 4);
+    assert_eq!(child1.list.as_ref().unwrap().len(), 4);
+    assert_eq!(
+        child1.inherited(),
+        Some((1, Partition { start: 2, len: 2 }, 2))
+    );
+    let gc = placer_hier.child(&child1, 0, 2);
+    assert_eq!(gc.list.as_ref().unwrap().len(), 16);
+    assert_eq!(gc.inherited(), Some((2, Partition { start: 8, len: 8 }, 8)));
+    let gc_spread = placer_hier.rebind(&gc, ProcBind::Spread, 2);
+    assert_eq!(gc_spread.pin(), &Pin::Unpinned);
+    assert_eq!(
+        gc_spread.domains(),
+        &[DomainKey::from_index(2), DomainKey::from_index(3)]
+    );
+    assert_eq!(
+        gc_spread.places(),
+        &[
+            ParticipantPlace {
+                node: NodeKey::from_index(2),
+                domain: DomainKey::from_index(2),
+                domain_rank: 0,
+                domain_width: 1,
+            },
+            ParticipantPlace {
+                node: NodeKey::from_index(3),
+                domain: DomainKey::from_index(3),
+                domain_rank: 0,
+                domain_width: 1,
+            },
+        ]
+    );
+    assert_eq!(
+        gc_spread
+            .assigns
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|a| a.place)
+            .collect::<Vec<_>>(),
+        vec![8, 12]
+    );
+    let gc_close = placer_hier.rebind(&gc, ProcBind::Close, 2);
+    assert_eq!(gc_close.pin(), &Pin::Unpinned);
+    assert_eq!(gc_close.domains(), &[DomainKey::from_index(2)]);
+    assert_eq!(
+        gc_close.places(),
+        &[
+            ParticipantPlace {
+                node: NodeKey::from_index(2),
+                domain: DomainKey::from_index(2),
+                domain_rank: 0,
+                domain_width: 2,
+            },
+            ParticipantPlace {
+                node: NodeKey::from_index(2),
+                domain: DomainKey::from_index(2),
+                domain_rank: 1,
+                domain_width: 2,
+            },
+        ]
+    );
+    assert_eq!(
+        gc_close
+            .assigns
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|a| a.place)
+            .collect::<Vec<_>>(),
+        vec![8, 9]
+    );
+
+    // 3. Finer -> coarser kept at depth 2: Threads (16) -> NumaDomains (4).
+    let placer_coarse = Placer::new(
+        t,
+        &[Places::Threads, Places::NumaDomains],
+        &[ProcBind::Spread, ProcBind::Close],
+        DomainLevel::NumaDomain,
+    );
+    let root = placer_coarse.root_on(&all, ProcBind::Spread, 8);
+    let child0 = placer_coarse.child(&root, 0, 4);
+    assert_eq!(child0.list.as_ref().unwrap().len(), 4);
+    let gc = placer_coarse.child(&child0, 2, 2);
+    assert_eq!(gc.list.as_ref().unwrap().len(), 4);
+    assert_eq!(gc.inherited(), Some((2, Partition { start: 1, len: 1 }, 1)));
+    let gc_close = placer_coarse.rebind(&gc, ProcBind::Close, 2);
+    assert_eq!(gc_close.pin(), &Pin::Unpinned);
+    assert_eq!(gc_close.domains(), &[DomainKey::from_index(1)]);
+    assert_eq!(
+        gc_close.places(),
+        &[
+            ParticipantPlace {
+                node: NodeKey::from_index(1),
+                domain: DomainKey::from_index(1),
+                domain_rank: 0,
+                domain_width: 2,
+            },
+            ParticipantPlace {
+                node: NodeKey::from_index(1),
+                domain: DomainKey::from_index(1),
+                domain_rank: 1,
+                domain_width: 2,
+            },
+        ]
+    );
+}
+
+/// When a nested child's inherited partition does not fit in its level's place
+/// list (missing from that level's explicit list, lost at an intermediate level,
+/// or out of bounds in `compute`), `rebind` / `compute` returns `Pin::Unpinned`
+/// with one `DomainKey::UNKNOWN` domain.
+#[test]
+fn grandchild_proc_bind_returns_unpinned_when_partition_does_not_fit() {
+    let t = xeon_snc2();
+    let all: Vec<usize> = (0..16).collect();
+
+    // 1. Level 2's explicit list covers only CPUs 0..4 (node 0): a grandchild on
+    // node 0 fits; a grandchild on node 1 does not fit and rebinds to Unpinned.
+    let placer = Placer::new(
+        t.clone(),
+        &[
+            Places::Threads,
+            Places::Threads,
+            Places::List(vec![vec![0, 1], vec![2, 3]]),
+        ],
+        &[ProcBind::Spread, ProcBind::Close, ProcBind::Close],
+        DomainLevel::NumaDomain,
+    );
+    let root = placer.root_on(&all, ProcBind::Spread, 8);
+    let child0 = placer.child(&root, 0, 4); // CPUs 0, 2 (node 0) and 4, 6 (node 1)
+
+    let gc_fits = placer.child(&child0, 0, 2);
+    assert_eq!(
+        gc_fits.inherited(),
+        Some((2, Partition { start: 0, len: 2 }, 0))
+    );
+    let fits_rebound = placer.rebind(&gc_fits, ProcBind::Close, 2);
+    assert_eq!(fits_rebound.pin(), &Pin::Unpinned);
+    assert_eq!(fits_rebound.domains(), &[DomainKey::from_index(0)]);
+    assert_eq!(
+        fits_rebound.places(),
+        &[
+            ParticipantPlace {
+                node: NodeKey::from_index(0),
+                domain: DomainKey::from_index(0),
+                domain_rank: 0,
+                domain_width: 2,
+            },
+            ParticipantPlace {
+                node: NodeKey::from_index(0),
+                domain: DomainKey::from_index(0),
+                domain_rank: 1,
+                domain_width: 2,
+            },
+        ]
+    );
+
+    let gc_outside = placer.child(&child0, 2, 2);
+    assert_eq!(gc_outside.inherited(), None);
+    // Without proc_bind, the grandchild still reports its actual inherited CPUs.
+    assert_eq!(gc_outside.domains(), &[DomainKey::from_index(1)]);
+    // With proc_bind, no level-2 partition exists -> Pin::Unpinned + UNKNOWN.
+    let outside_rebound = placer.rebind(&gc_outside, ProcBind::Close, 2);
+    assert_eq!(outside_rebound.pin(), &Pin::Unpinned);
+    assert_eq!(outside_rebound.domains(), &[DomainKey::UNKNOWN]);
+    assert!(outside_rebound
+        .places()
+        .iter()
+        .all(|p| p.node.is_unknown() && p.domain.is_unknown()));
+
+    // 2. Level 1's list does not cover child1 (node 2 & 3), while level 2 is
+    // Threads: grandchild must not resurrect an origin from level 0.
+    let placer_mid = Placer::new(
+        t.clone(),
+        &[
+            Places::Threads,
+            Places::List(vec![vec![0, 1], vec![2, 3]]),
+            Places::Threads,
+        ],
+        &[ProcBind::Spread, ProcBind::Close, ProcBind::Close],
+        DomainLevel::NumaDomain,
+    );
+    let root_mid = placer_mid.root_on(&all, ProcBind::Spread, 8);
+    let child1_mid = placer_mid.child(&root_mid, 4, 4);
+    assert_eq!(child1_mid.inherited(), None);
+    let gc_mid = placer_mid.child(&child1_mid, 0, 2);
+    assert_eq!(gc_mid.inherited(), None);
+    assert_eq!(gc_mid.domains(), &[DomainKey::from_index(2)]);
+    let gc_mid_rebound = placer_mid.rebind(&gc_mid, ProcBind::Close, 2);
+    assert_eq!(gc_mid_rebound.pin(), &Pin::Unpinned);
+    assert_eq!(gc_mid_rebound.domains(), &[DomainKey::UNKNOWN]);
+
+    // 3. Direct `compute()` contract: an origin partition whose `start + len`
+    // exceeds the level-depth list length returns `Pin::Unpinned` + UNKNOWN.
+    let placer_oob = Placer::new(
+        t,
+        &[Places::Threads, Places::NumaDomains],
+        &[ProcBind::Spread, ProcBind::Close],
+        DomainLevel::NumaDomain,
+    );
+    let oob = placer_oob.compute(Key {
+        mask: MaskKey::from_cpus(all),
+        depth: 2,
+        origin: Some((Partition { start: 2, len: 4 }, 2)), // 2 + 4 > 4 places
+        bind: ProcBind::Close,
+        width: 2,
+    });
+    assert_eq!(oob.pin(), &Pin::Unpinned);
+    assert_eq!(oob.domains(), &[DomainKey::UNKNOWN]);
+    assert!(oob
+        .places()
+        .iter()
+        .all(|p| p.node.is_unknown() && p.domain.is_unknown()));
 }

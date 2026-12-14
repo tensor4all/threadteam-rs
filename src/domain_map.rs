@@ -181,8 +181,9 @@ pub(crate) struct Resolved {
     domains: Box<[DomainKey]>,
     /// Per participant, its index into `domains`.
     index: Box<[usize]>,
-    /// Per participant, its place and the partition its children inherit;
-    /// `None` when the region is placed nowhere (its map is unknown).
+    /// Per participant, its place and the partition its children inherit,
+    /// indexed into `list` (level `key.depth`); `None` when the region is
+    /// placed nowhere or its members cannot be projected into `list`.
     assigns: Option<Box<[Assignment]>>,
     pin: Pin,
     /// The children and prefixes derived from this region, resolved once.
@@ -436,8 +437,9 @@ impl Placer {
     /// The child region of `parent` that takes participants
     /// `start..start + share`: reports the places those participants actually
     /// inherited from `parent` (children select members and re-bind no thread),
-    /// while recording the partition they inherited cut in the places of the
-    /// next level for [`Exec::proc_bind`](crate::Exec::proc_bind).
+    /// while projecting the place list, inherited partition and per-participant
+    /// assignments into nesting level `parent.key.depth + 1` for
+    /// [`Exec::proc_bind`](crate::Exec::proc_bind) and nested splits.
     pub(crate) fn child(&self, parent: &Resolved, start: usize, share: usize) -> Arc<Resolved> {
         parent.derive(Derive::Child { start, share }, || {
             let depth = parent.key.depth + 1;
@@ -454,26 +456,51 @@ impl Placer {
                     Pin::Unpinned,
                 )
             };
-            let (Some(assigns), Some(list)) = (&parent.assigns, &parent.list) else {
-                return nowhere();
-            };
             let Some(end) = start.checked_add(share) else {
                 return nowhere();
             };
-            let Some(members) = assigns.get(start..end).filter(|m| !m.is_empty()) else {
+            if share == 0 {
                 return nowhere();
-            };
+            }
             let Some(slice) = parent.places.get(start..end) else {
                 return nowhere();
             };
-            let origin = self.list(depth, &parent.key.mask).and_then(|next| {
-                inherit_partition(
-                    list,
-                    &next,
-                    members.iter().map(|a| a.partition),
-                    members[0].place,
-                )
-            });
+            let keys: Vec<(NodeKey, DomainKey)> =
+                slice.iter().map(|p| (p.node, p.domain)).collect();
+            let list = (parent.key.mask != MaskKey::EMPTY)
+                .then(|| self.list(depth, &parent.key.mask))
+                .flatten();
+            let (origin, assigns) = match (&parent.assigns, &parent.list, &list) {
+                (Some(parent_assigns), Some(parent_list), Some(next_list)) => {
+                    match parent_assigns.get(start..end) {
+                        Some(members) => {
+                            let origin = inherit_partition(
+                                parent_list,
+                                next_list,
+                                members.iter().map(|a| a.partition),
+                                members[0].place,
+                            );
+                            let assigns = origin.and_then(|_| {
+                                members
+                                    .iter()
+                                    .map(|a| {
+                                        inherit_partition(
+                                            parent_list,
+                                            next_list,
+                                            core::iter::once(a.partition),
+                                            a.place,
+                                        )
+                                        .map(|(partition, place)| Assignment { place, partition })
+                                    })
+                                    .collect::<Option<Box<[Assignment]>>>()
+                            });
+                            (origin, assigns)
+                        }
+                        None => (None, None),
+                    }
+                }
+                _ => (None, None),
+            };
             let key = Key {
                 mask: parent.key.mask,
                 depth,
@@ -481,19 +508,12 @@ impl Placer {
                 bind: self.bind(depth),
                 width: share,
             };
-            let keys: Vec<(NodeKey, DomainKey)> =
-                slice.iter().map(|p| (p.node, p.domain)).collect();
             // Kept by the parent (`derive`), so a fork of a placed region
-            // finds its children without a key search. Carrying `parent.list`
-            // and `members` preserves the root assignments so nested splits
-            // inherit from the child's actual set, not from a re-placement.
-            Resolved::from_keys(
-                key,
-                parent.list.clone(),
-                &keys,
-                Some(members.into()),
-                Pin::Unpinned,
-            )
+            // finds its children without a key search. `list` and `assigns`
+            // belong to `key.depth` so nested splits and `Exec::proc_bind`
+            // resolve against that level's places while `places` keeps the
+            // members' actual inherited locations.
+            Resolved::from_keys(key, list, &keys, assigns, Pin::Unpinned)
         })
     }
 
@@ -587,7 +607,14 @@ impl Placer {
                 None => return unknown(Some(list), Pin::Unpinned),
             },
         };
-        if partition.start + partition.len > list.len() {
+        if partition.len == 0
+            || partition
+                .start
+                .checked_add(partition.len)
+                .is_none_or(|end| end > list.len())
+            || parent < partition.start
+            || parent - partition.start >= partition.len
+        {
             return unknown(Some(list), Pin::Unpinned);
         }
         let cpus_in: usize = (partition.start..partition.start + partition.len)

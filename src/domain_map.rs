@@ -423,31 +423,22 @@ impl Placer {
     /// `start..start + share`: its members stay on the CPUs `parent` placed
     /// them on (children select the members their parent placed and re-bind
     /// nobody), and it inherits the hull of their partitions at the next level.
+    ///
+    /// An unplaced parent has no per-participant placement to inherit, so every
+    /// child of width `share` shares the pool's single cached `unknown(share)`
+    /// resolution instead of allocating one per `(start, depth)` (threadteam-rs#110).
     pub(crate) fn child(&self, parent: &Resolved, start: usize, share: usize) -> Arc<Resolved> {
+        let Some(end) = start.checked_add(share) else {
+            return self.unknown(share);
+        };
+        let Some(slice) = parent.places.get(start..end).filter(|s| !s.is_empty()) else {
+            return self.unknown(share);
+        };
+        let Some(members) = parent.assigns.as_ref().and_then(|a| a.get(start..end)) else {
+            return self.unknown(share);
+        };
         parent.derive(Derive::Child { start, share }, || {
             let depth = parent.key.depth + 1;
-            let nowhere = || {
-                Resolved::unknown(
-                    Key {
-                        mask: MaskKey::EMPTY,
-                        depth,
-                        origin: None,
-                        bind: ProcBind::Unpinned,
-                        width: share,
-                    },
-                    None,
-                    Pin::Unpinned,
-                )
-            };
-            let Some(end) = start.checked_add(share) else {
-                return nowhere();
-            };
-            let Some(slice) = parent.places.get(start..end).filter(|s| !s.is_empty()) else {
-                return nowhere();
-            };
-            let Some(members) = parent.assigns.as_ref().and_then(|a| a.get(start..end)) else {
-                return nowhere();
-            };
             let origin = parent
                 .list
                 .as_ref()
@@ -486,6 +477,9 @@ impl Placer {
     pub(crate) fn prefix(&self, parent: &Arc<Resolved>, k: usize) -> Arc<Resolved> {
         if k >= parent.places.len() {
             return Arc::clone(parent);
+        }
+        if parent.assigns.is_none() {
+            return self.unknown(k);
         }
         parent.derive(Derive::Prefix(k), || {
             let keys: Vec<(NodeKey, DomainKey)> = parent.places[..k]

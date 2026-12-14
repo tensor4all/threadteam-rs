@@ -292,3 +292,33 @@ fn child_reports_inherited_member_places_not_re_placement() {
     assert_eq!(inside.domains(), &[root.domains()[0]]);
     assert!(inside.places().iter().all(|p| p.domain_width == 12));
 }
+
+/// Children and prefixes of an unplaced parent (off Linux, `Unpinned`, or
+/// `TooFew`) have no per-participant placement to inherit, so every `start`
+/// offset and nesting depth shares the pool's cached `unknown(width)`
+/// resolution instead of allocating one per `(start, depth)` (threadteam-rs#110).
+#[test]
+fn unplaced_children_and_prefixes_share_unknown_resolution() {
+    let t = xeon_llc_is_node();
+    let placer = placer(&t, Places::Threads, ProcBind::Close);
+    let too_few = placer.root_on(&[0, 1], ProcBind::Close, 4);
+    assert_eq!(too_few.pin(), &Pin::TooFew);
+
+    for parent in [placer.unknown(4), too_few] {
+        let u1 = placer.unknown(1);
+        let c0 = placer.child(&parent, 0, 1);
+        let c3 = placer.child(&parent, 3, 1);
+        let grand = placer.child(&c3, 0, 1);
+        assert!(Arc::ptr_eq(&c0, &u1));
+        assert!(Arc::ptr_eq(&c3, &u1));
+        assert!(Arc::ptr_eq(&grand, &u1));
+        assert!(c3.inherited().is_none());
+        assert_eq!(c3.pin(), &Pin::Unpinned);
+        assert_eq!(c3.domains(), &[DomainKey::UNKNOWN]);
+
+        let u2 = placer.unknown(2);
+        assert!(Arc::ptr_eq(&placer.child(&parent, 0, 2), &u2));
+        assert!(Arc::ptr_eq(&placer.child(&parent, 2, 2), &u2));
+        assert!(Arc::ptr_eq(&placer.prefix(&parent, 2), &u2));
+    }
+}

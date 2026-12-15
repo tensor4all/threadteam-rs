@@ -522,7 +522,18 @@ mod inheritance {
             .unwrap()
             .team(|team| {
                 let team = team.placed_on(&CPUS16, ProcBind::Auto);
-                team.split(&[4, 4], |i, child| {
+                let parent = team.resolved_arc();
+                let count = std::sync::Arc::strong_count(&parent);
+                team.split(&[4, 4], |i, mut child| {
+                    assert_eq!(std::sync::Arc::strong_count(&parent), count);
+                    let places = child.reborrow().places().as_ptr();
+                    assert_eq!(places, child.places().as_ptr());
+                    let resolved = child.resolved_arc();
+                    let count = std::sync::Arc::strong_count(&resolved);
+                    let lent = child.reborrow();
+                    assert!(std::sync::Arc::ptr_eq(lent.resolved(), &resolved));
+                    assert_eq!(std::sync::Arc::strong_count(&resolved), count);
+                    drop(lent);
                     let doms = child.domains().to_vec();
                     let widths: Vec<usize> =
                         child.places().iter().map(|p| p.domain_width).collect();

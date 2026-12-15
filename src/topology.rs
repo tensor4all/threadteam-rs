@@ -827,12 +827,12 @@ impl Topology {
     fn set_perf_classes(&mut self, classes: Vec<Vec<usize>>) {
         let mut classes: Vec<Box<[CoreId]>> = classes
             .into_iter()
+            .filter(|c| !c.is_empty())
             .map(|mut c| {
                 c.sort_unstable();
                 c.dedup();
                 c.into_iter().map(CoreId).collect()
             })
-            .filter(|c: &Box<[CoreId]>| !c.is_empty())
             .collect();
         if classes.is_empty() {
             return;

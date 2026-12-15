@@ -416,7 +416,7 @@ impl<'p> Exec<'p> {
     /// and after a calibration: the pool's effective team row for a token with
     /// team authority, the in-pool or outside row (at one node) for a plain
     /// token, nothing for a serial one.
-    fn priced(&self) -> Option<(&'p WidthCosts, NonZeroUsize)> {
+    pub(crate) fn priced(&self) -> Option<(&'p WidthCosts, NonZeroUsize)> {
         self.row().map(|row| (row, self.nodes()))
     }
 

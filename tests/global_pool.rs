@@ -33,6 +33,7 @@ fn global_pool_is_never_started() {
     // An exclusive team token (#123), inline and then parallel.
     let mut team = Pool::builder()
         .threads(3)
+        .acquire_timeout(std::time::Duration::from_secs(10))
         .build()
         .unwrap()
         .into_team(3)

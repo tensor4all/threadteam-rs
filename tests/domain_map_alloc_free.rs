@@ -102,7 +102,13 @@ fn operation(pool: &Pool) -> usize {
 
 #[test]
 fn reading_the_map_of_a_new_token_per_operation_allocates_nothing() {
-    let pool = Pool::builder().threads(2).build().unwrap();
+    // The closing `team` scope acquires a cold member: the default 2 ms
+    // acquisition timeout refuses it on a loaded or single-CPU host.
+    let pool = Pool::builder()
+        .threads(2)
+        .acquire_timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap();
     let mut sink = 0usize;
     for _ in 0..20 {
         sink += operation(&pool); // warm-up: each placement is resolved once

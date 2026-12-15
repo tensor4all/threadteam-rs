@@ -7,7 +7,42 @@ All notable changes to `threadteam` are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-16
+
+This is a patch release although it adds API (`Team::exec_mut`, `Exec::may_pay`, `ledger::team_activations`) and
+changes how team waits spin, yield and nap (#9, #13, see **Changed**). Nothing is removed or changed in signature, so
+every `threadteam = "0.7"` pin takes it, which is why it ships as 0.7.1 and not 0.8.0.
+
+### Added
+
+- **`Team::exec_mut(&mut self, budget)` for an owner that holds its team exclusively (#123).** The `&mut` borrow
+  rules out a second token at compile time, so the call takes no leader gate, never blocks and has no busy or re-entry
+  case; it returns the ordinary non-`Clone` `Exec`, with the budget clamped as `exec` clamps and the team's capability,
+  workspace, placement queries, pricing, broadcast eligibility and child budgets unchanged. The root setup `exec` does
+  at mint (the leader pin owner of #77, the oversubscription probe, the members' spin budget) and the pin release at
+  drop are deferred to the first entry of two or more participants made through the token, a `reborrow`, a `limit`
+  or a child (`fork` / `fork_sized` / `fork_sized_slots` over two or more tasks, `for_ranges` over two or more ranges,
+  a wide `broadcast` or `team` scope, an `external` call that lends members, calibration), once for all of them. A
+  token that only prices, reborrows, narrows, runs zero work, a refused split, inline work or one task does no mutex
+  operation, thread-id read, notification, owner allocation or release, mask probe or spin-budget write. The inline
+  pin of an explicit CPU set (#106, #108), placement metadata and workspace calls work as on a shared token.
+  `Team::exec` and `Team::try_exec` are unchanged.
+- **`Exec::may_pay(estimate, min_sections)` (#123):** an O(1) necessary condition for parallel work, for tree
+  policies that decide per node (tensor4all/strided-rs#589). `false` guarantees that no width in `2..=budget` pays
+  `estimate` at `min_sections` sections or more; `true` leaves the decision to the caller. It is
+  `pays_at(estimate, min_sections, row.min())` on the token's effective dispatch row (calibrated when installed),
+  `false` on a serial token and `true` for zero sections otherwise. It enumerates no width, member or node and does
+  not set up an exclusive root.
+- **`ledger::team_activations(root)`** (feature `ledger`, #123): how many times the root setup of a team token ran:
+  1 for a token from `exec` / `try_exec` (set up at mint), 0 or 1 for a token from `exec_mut`.
+
 ### Changed
+
+- **`WidthCosts::min` is O(1)** (#123): the minimum over the anchors is cached when the row is built. Same value.
+- **`Exec::width_for` and `Exec::width_for_split` reject an estimate no width can pay before any scan** (#123): one
+  row snapshot (calibrated when installed); below `PAYS * sections * row.min()` they return 1 without reading the node
+  count or any width, which is what the scan returned. Otherwise the scan, its NUMA, prefix, transfer and tie behavior
+  are unchanged. `width_for_by` and `width_for_split_by` take an arbitrary cost function and stay exact scans.
 
 - **Every team wait is staged, and the waits throttle when the process is oversubscribed (#9, #13).** An idle member
   no longer yields on every poll after 2^14 PAUSEs: it spins the pool's `spin_polls`, yields 16 times, then returns to
@@ -374,7 +409,8 @@ Checks behind the 0.7.0 entry:
 - Not verified: pinning on a multi-node host (see **Changed**), and no `v0.6.1` or `v0.7.0` tag exists yet, so the
   compare links below resolve once the release is tagged.
 
-[Unreleased]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/tensor4all/threadteam-rs/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/tensor4all/threadteam-rs/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/tensor4all/threadteam-rs/compare/v0.5.1...v0.6.0

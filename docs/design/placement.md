@@ -563,6 +563,25 @@ release it when they return, so a caller that needs the team across several
 entries keeps the token and lends it with `reborrow`. No thread-local state is
 involved (the owner's thread id is stored in the team).
 
+**An exclusive owner (#123).** `Team::exec_mut(&mut self, budget)` mints the
+same token for an owner that holds the team by `&mut`: the borrow rules out a
+second token at compile time, so no gate is taken, nothing blocks, and there
+is no busy or re-entry case. The root setup that `exec` does at mint (the pin
+owner of #77, the oversubscription probe of the calling thread, the members'
+spin budget) and the pin release at drop are deferred to the first entry of two
+or more participants made through the root, a reborrow, a `limit` or a child:
+a `fork` / `fork_sized` over two or more tasks, a `for_ranges` of two or more
+ranges, a wide `broadcast` or `team` scope, or an `external` that lends
+members. That entry fills the token's pin owner and pressure from a `OnceLock`
+in the `Team`, once for all of them; the authority it hands to its children
+carries the filled values. Zero work, a refused split, one task and pricing do
+not activate; an inline child that fans out later does. A token that never
+activates does no mutex operation, thread-id read, notification, owner
+allocation or release, mask probe or spin-budget write (counted by the unit
+tests' probes and by `ledger::team_activations`); the inline pin of an explicit
+CPU set (#106, #108), the placement map and workspace calls are placement, not
+leadership, and work as on a shared token.
+
 **Parking.** A reserved member that finds no new section within its staged
 wait (spin budget, a few yields; [`waiting.md`](waiting.md)) parks and stays
 reserved. Each member slot has its own `Parker`, and a leader wakes only
@@ -1264,6 +1283,19 @@ serial_estimate >= PAYS * sections * D(width)        (PAYS = 3)
   latter gives every ceiling in one pass) returns the
   width in `1..=budget` that minimises `sections * D(k) + estimate / k` among the
   widths that pay, or 1.
+* `Exec::may_pay(estimate, min_sections)` (#123) is the O(1) necessary
+  condition: `pays_at(estimate, min_sections, row.min())` on the token's
+  effective row (calibrated when installed), whose minimum over its anchors is
+  cached when the row is built and bounds every width and node count (an
+  interpolated cost lies between its anchors, the extrapolation never falls
+  below the last one, the multi-node term is never negative). `false` means no
+  width pays at `min_sections` sections or more; a serial token is always
+  `false`, zero sections otherwise `true`. It reads no width, member or node
+  and never sets up an exclusive root. `Exec::width_for` and `width_for_split`
+  take one row snapshot, reject with the same test before reading the node
+  count or any width (returning 1, which the scan would return), and scan
+  as before otherwise; `width_for_by` and `width_for_split_by` take an
+  arbitrary cost function with no known lower bound and stay exact scans.
 * `sections` is the number of dispatches the region really performs. It is a
   count, not a tuning knob: a region that enters the token twice declares 2.
 * The costs are steady-state values. The wake penalty after members parked (about

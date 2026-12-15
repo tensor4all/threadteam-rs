@@ -573,6 +573,7 @@ impl Awake {
     /// whether it is oversubscribed). Nothing else changes it, so a member keeps the value of the
     /// scope it was reserved for.
     pub(crate) fn set_spin_budget(&self, ids: &[usize], polls: u32) {
+        crate::probe::hit(crate::probe::Probe::SpinBudget);
         for &id in ids {
             let slot = &self.slots[id];
             // The slot's line also carries `gen`, which a waiting member polls, so

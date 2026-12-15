@@ -99,3 +99,46 @@ fn team_tokens_with_nested_forks_stay_within_the_budget() {
         assert_eq!(ledger::live(root), 0);
     }
 }
+
+/// threadteam-rs#123: a shared token is set up at mint; an exclusive one by its
+/// first parallel entry, once across reborrows, limits and children, and never
+/// when it stays inline. Peak live tasks stay within the budget.
+#[test]
+fn team_activations_count_the_root_setup() {
+    let _w = watchdog();
+    let mut team = pool(8).into_team(8).expect("an idle pool");
+    let wide = usize::from(team.size().get() > 1);
+    {
+        let exec = team.exec(8);
+        assert_eq!(ledger::team_activations(exec.ledger_root().unwrap()), 1);
+    }
+    {
+        let mut exec = team.exec_mut(8);
+        let root = exec.ledger_root().unwrap();
+        exec.reborrow().fork(1, |_, _| nap());
+        exec.reborrow()
+            .for_ranges(1, std::num::NonZeroUsize::MIN, |_| nap());
+        exec.reborrow()
+            .limit(std::num::NonZeroUsize::MIN)
+            .fork(4, |_, _| nap());
+        assert_eq!(ledger::team_activations(root), 0, "inline only");
+        exec.reborrow()
+            .fork(1, |_, child| child.fork(4, |_, _| nap()));
+        assert_eq!(
+            ledger::team_activations(root),
+            wide,
+            "an inline child fans out"
+        );
+        exec.reborrow()
+            .fork(2, |_, child| child.fork(4, |_, _| nap()));
+        exec.reborrow().team(|t| t.run(|_, _| nap())).unwrap();
+        exec.fork(16, |_, _| nap());
+        assert_eq!(ledger::team_activations(root), wide, "once per root");
+        assert!(ledger::max_live(root) <= 8);
+        assert_eq!(ledger::live(root), 0);
+    }
+    let exec = team.exec_mut(8);
+    let root = exec.ledger_root().unwrap();
+    drop(exec);
+    assert_eq!(ledger::team_activations(root), 0, "minted and dropped");
+}

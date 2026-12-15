@@ -8,38 +8,64 @@ use crate::pool::Pool;
 use crate::workspace::{default_limit, WorkspaceStats, WorkspaceStore};
 use core::fmt;
 use core::num::NonZeroUsize;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::ThreadId;
 
 /// Who currently leads the team: at most one thread at a time.
-struct Gate {
+pub(crate) struct Gate {
     owner: Mutex<Option<ThreadId>>,
     free: Condvar,
 }
 
-/// Held by the root token of a [`Team`]; dropping the token hands the
-/// leadership to the next waiting thread, and gives the calling thread the CPU
-/// set its leader pin took from it (`pin::release`) if the token's sections took
-/// one.
-pub(crate) struct LeaderGuard<'t> {
-    gate: &'t Gate,
-    owner: crate::pin::Owner,
+/// Held by the root token of a [`Team`].
+///
+/// A token from [`Team::exec`] / [`Team::try_exec`] holds the leader gate:
+/// dropping it hands the leadership to the next waiting thread, and gives the
+/// calling thread the CPU set its leader pin took from it (`pin::release`) if
+/// the token's sections took one. A token from [`Team::exec_mut`] holds no
+/// gate (the `&mut Team` borrow is its exclusion): dropping it releases the
+/// leader pin only when the root was activated, and does nothing else.
+pub(crate) enum LeaderGuard<'t> {
+    Shared {
+        gate: &'t Gate,
+        owner: crate::pin::Owner,
+    },
+    Exclusive(&'t Team),
 }
 
 impl Drop for LeaderGuard<'_> {
     fn drop(&mut self) {
-        // On this thread: the pin is recorded in a thread-local placed by the
-        // token's own leader. A token dropped on another thread releases nothing,
-        // as no section of it pinned that thread.
-        crate::pin::release(self.owner);
-        *self
-            .gate
-            .owner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
-        self.gate.free.notify_one();
+        match *self {
+            LeaderGuard::Shared { gate, owner } => {
+                // On this thread: the pin is recorded in a thread-local placed by
+                // the token's own leader. A token dropped on another thread
+                // releases nothing, as no section of it pinned that thread.
+                crate::pin::release(owner);
+                crate::probe::hit(crate::probe::Probe::GateLock);
+                *gate.owner.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                crate::probe::hit(crate::probe::Probe::Notify);
+                gate.free.notify_one();
+            }
+            LeaderGuard::Exclusive(team) => {
+                // A root that never ran parallel work allocated no owner and
+                // pinned nothing: one atomic load, nothing else.
+                if let Some(active) = team.active.get() {
+                    crate::pin::release(active.owner);
+                }
+            }
+        }
     }
+}
+
+/// The setup of an exclusive root ([`Team::exec_mut`]), done once, by its first
+/// multi-participant entry: the leader pin owner and the root pressure.
+pub(crate) struct Activation {
+    pub(crate) owner: crate::pin::Owner,
+    /// Whether the root scope is oversubscribed; a whole-team scope of the root
+    /// token refreshes it, as it refreshes a shared token's.
+    pub(crate) over: AtomicBool,
 }
 
 /// Pool members reserved for as long as this value lives.
@@ -136,6 +162,12 @@ pub struct Team {
     /// The workspace entries: per-member slots and per-domain panels that
     /// follow placement ([`TeamExec::reserve`](crate::TeamExec::reserve)).
     pub(crate) workspace: WorkspaceStore,
+    /// The budget of the live [`exec_mut`](Team::exec_mut) token (written
+    /// under `&mut self`, before the token exists).
+    exclusive_budget: usize,
+    /// That token's root setup, made by its first multi-participant entry
+    /// (`Exec::activate`); empty while it runs only inline work.
+    pub(crate) active: OnceLock<Activation>,
     pool: Pool,
 }
 
@@ -256,6 +288,8 @@ impl Pool {
                 free: Condvar::new(),
             },
             workspace,
+            exclusive_budget: 1,
+            active: OnceLock::new(),
             pool: self,
         };
         if width > 1 {
@@ -355,7 +389,9 @@ impl Team {
     /// # Ok::<(), threadteam::Error>(())
     /// ```
     pub fn exec(&self, budget: usize) -> Exec<'_> {
+        crate::probe::hit(crate::probe::Probe::ThreadId);
         let me = std::thread::current().id();
+        crate::probe::hit(crate::probe::Probe::GateLock);
         let mut owner = self
             .gate
             .owner
@@ -389,6 +425,7 @@ impl Team {
     ///
     /// [`Refused::Busy`] when a token of this team lives, on this thread or another.
     pub fn try_exec(&self, budget: usize) -> Result<Exec<'_>, Refused> {
+        crate::probe::hit(crate::probe::Probe::GateLock);
         let mut owner = self
             .gate
             .owner
@@ -397,13 +434,127 @@ impl Team {
         if owner.is_some() {
             return Err(Refused::Busy);
         }
+        crate::probe::hit(crate::probe::Probe::ThreadId);
         *owner = Some(std::thread::current().id());
         drop(owner);
         Ok(self.token(budget))
     }
 
-    fn token(&self, budget: usize) -> Exec<'_> {
+    /// A token of `budget` slots (clamped to `1..=size`, as
+    /// [`exec`](Team::exec) clamps) for an owner that holds the team
+    /// exclusively.
+    ///
+    /// The `&mut self` borrow serializes the callers at compile time, so this
+    /// path takes no leader gate, never blocks, never reports
+    /// [`Refused::Busy`] and never panics for re-entry: a second token of the
+    /// same team cannot exist while this one lives. The token is the ordinary
+    /// non-`Clone`, non-`Copy` [`Exec`] with the team's authority: its
+    /// capability ([`carries_team`](Exec::carries_team), [`team`](Exec::team)
+    /// without acquisition, [`can_broadcast`](Exec::can_broadcast)), workspace,
+    /// placement queries, pricing and child budgets are those of a token from
+    /// `exec`.
+    ///
+    /// **Setup is deferred to the first parallel entry.** The leadership work a
+    /// shared token does at mint and drop (the leader pin owner, the
+    /// oversubscription probe of the calling thread, the members' spin
+    /// budget, and releasing the pin) happens here only when the token, a
+    /// [`reborrow`](Exec::reborrow), a [`limit`](Exec::limit) or a child of it
+    /// first enters with two or more participants: a `fork` or `fork_sized`
+    /// over two or more tasks, a [`for_ranges`](Exec::for_ranges) split into
+    /// two or more ranges, a wide [`broadcast`](Exec::broadcast), a wide
+    /// [`team`](Exec::team) scope, or an [`external`](Exec::external) call that
+    /// lends members. It happens once per token, whichever of them comes first.
+    /// A token that only prices, reborrows, narrows, runs inline work or one
+    /// task and is dropped does none of it. Placement metadata, the inline pin
+    /// of an explicit CPU set ([`PoolBuilder::cpus`](crate::PoolBuilder::cpus))
+    /// and the workspace calls the caller makes are unaffected.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::num::NonZeroUsize;
+    /// use std::sync::atomic::{AtomicUsize, Ordering};
+    /// use std::time::Duration;
+    ///
+    /// let pool = threadteam::Pool::builder().threads(2).acquire_timeout(Duration::from_secs(10)).build()?;
+    /// let mut team = pool.into_team(2).expect("an idle pool");
+    /// let sum = AtomicUsize::new(0);
+    /// {
+    ///     let mut exec = team.exec_mut(2);
+    ///     // Cheap work: priced, then run inline; no leadership work is done.
+    ///     if !exec.may_pay(Duration::from_nanos(1), 1) {
+    ///         exec.reborrow().fork(1, |_, _| {
+    ///             sum.fetch_add(1, Ordering::Relaxed);
+    ///         });
+    ///     }
+    ///     // The first parallel entry sets the root up, once.
+    ///     exec.for_ranges(100, NonZeroUsize::MIN, |r| {
+    ///         sum.fetch_add(r.len(), Ordering::Relaxed);
+    ///     });
+    /// }
+    /// assert_eq!(sum.into_inner(), 101);
+    /// # Ok::<(), threadteam::Error>(())
+    /// ```
+    ///
+    /// The exclusive borrow rules out a second token, of either kind:
+    ///
+    /// ```compile_fail
+    /// let pool = threadteam::Pool::builder().threads(2).build().unwrap();
+    /// let mut team = pool.into_team(2).unwrap();
+    /// let a = team.exec_mut(2);
+    /// let b = team.exec(2); // `team` is mutably borrowed by `a`
+    /// drop((a, b));
+    /// ```
+    ///
+    /// ```compile_fail
+    /// let pool = threadteam::Pool::builder().threads(2).build().unwrap();
+    /// let mut team = pool.into_team(2).unwrap();
+    /// let a = team.exec(2);
+    /// let b = team.exec_mut(2); // `team` is borrowed by `a`
+    /// drop((a, b));
+    /// ```
+    pub fn exec_mut(&mut self, budget: usize) -> Exec<'_> {
         let budget = budget.clamp(1, self.size().get());
+        // No token of this team lives (`&mut self`), so the previous exclusive
+        // root's setup, if any, is over.
+        self.exclusive_budget = budget;
+        let _ = self.active.take();
+        let this = &*self;
+        let auth = TeamAuth {
+            // Fixed by the activation (`Exec::activate`); read from it until then.
+            over: false,
+            owner: crate::pin::NO_OWNER,
+            lazy: Some(this),
+            ..this.auth(budget)
+        };
+        Exec::from_team(&this.pool, auth, LeaderGuard::Exclusive(this), false)
+    }
+
+    /// The root setup of an exclusive token ([`exec_mut`](Team::exec_mut)),
+    /// made once: the first call runs `fresh` and the setup, later calls (from
+    /// the same root's reborrows, limits and children) read it.
+    pub(crate) fn activation(&self, fresh: impl FnOnce()) -> &Activation {
+        self.active.get_or_init(|| {
+            fresh();
+            let (owner, over) = self.root_setup(self.exclusive_budget);
+            Activation {
+                owner,
+                over: AtomicBool::new(over),
+            }
+        })
+    }
+
+    /// Records a whole-team scope's pressure on the live exclusive root.
+    pub(crate) fn set_exclusive_over(&self, over: bool) {
+        if let Some(active) = self.active.get() {
+            active.over.store(over, Ordering::Relaxed);
+        }
+    }
+
+    /// The leadership setup of a root token of `budget` participants: its pin
+    /// owner and whether its root scope is oversubscribed, with the members'
+    /// spin budget set to match.
+    fn root_setup(&self, budget: usize) -> (crate::pin::Owner, bool) {
         let ids = &self.reservation.ids[..budget - 1];
         // The leader's pin is the token's, not the section's: the first outermost
         // section or scope of this token pins it (`pin::home_pin`, `pin_scope`) and
@@ -418,13 +569,14 @@ impl Team {
         } else {
             crate::pin::NO_OWNER
         };
-        // Root-scope entry of the token: `exec` is serialized (one leader at a
-        // time), so the calling thread's CPU set decides here whether the scope
-        // is oversubscribed. When it is, the members' waits get the throttled
-        // spin budget; otherwise the pool's. `Exec::team_with` on the minted token repeats
-        // this on the thread that enters each scope, so a token that travels to
-        // a thread with a different CPU set is paced by that set. This mint takes
-        // no pin, so the set it measures is the mask the calling thread has: `S`,
+        // Root-scope entry of the token: one leader at a time (the gate of
+        // `exec`, or the `&mut` borrow of `exec_mut`), so the calling thread's
+        // CPU set decides here whether the scope is oversubscribed. When it is,
+        // the members' waits get the throttled spin budget; otherwise the
+        // pool's. `Exec::team_with` on the minted token repeats this on the
+        // thread that enters each scope, so a token that travels to a thread
+        // with a different CPU set is paced by that set. This setup takes no
+        // pin, so the set it measures is the mask the calling thread has: `S`,
         // or a narrower mask the caller gave it. `exec` panics when this thread
         // already holds a token of the team, so the mask is never `{S[0]}` of
         // another token of the same team.
@@ -432,31 +584,50 @@ impl Team {
         self.pool
             .awake
             .set_spin_budget(ids, self.pool.awake.spin_budget(oversubscribed));
-        let auth = TeamAuth {
+        (owner, oversubscribed)
+    }
+
+    /// The authority of a root token of `budget` (clamped) participants,
+    /// before its leadership setup.
+    fn auth(&self, budget: usize) -> TeamAuth<'_> {
+        TeamAuth {
             awake: &self.pool.awake,
-            ids,
+            ids: &self.reservation.ids[..budget - 1],
             policy: self.policy,
-            over: oversubscribed,
+            over: false,
             reserved: self.reservation.ids.len(),
             // The team's placement, shared: a whole-team scope of this token
             // may replace it, and every token reads it at dispatch.
             placement: Some(&self.placement),
             // Read from `placement` while it is set.
             lead_node: crate::pin::NO_NODE,
-            owner,
+            owner: crate::pin::NO_OWNER,
             ws: Some(crate::workspace::WsCtx {
                 store: &self.workspace,
                 lead_uid: 0,
                 depth: 0,
             }),
+            lazy: None,
+        }
+    }
+
+    fn token(&self, budget: usize) -> Exec<'_> {
+        let budget = budget.clamp(1, self.size().get());
+        // The shared path sets the root up eagerly, at mint.
+        let (owner, over) = self.root_setup(budget);
+        let auth = TeamAuth {
+            over,
+            owner,
+            ..self.auth(budget)
         };
         Exec::from_team(
             &self.pool,
             auth,
-            LeaderGuard {
+            LeaderGuard::Shared {
                 gate: &self.gate,
                 owner,
             },
+            true,
         )
     }
 }

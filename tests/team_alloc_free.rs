@@ -288,4 +288,47 @@ fn team_dispatch_does_not_allocate_after_warm_up() {
             "sleeping round {round}"
         );
     }
+
+    // An exclusive token (#123), minted per call: the inline loop, a phase
+    // that fans out, and a team handoff, mint and drop included, allocate
+    // nothing once warm.
+    let mut team = Pool::builder()
+        .threads(4)
+        .idle_spin(Duration::from_millis(1))
+        .acquire_timeout(Duration::from_secs(5))
+        .build()
+        .unwrap()
+        .into_team(4)
+        .unwrap();
+    let grain = std::num::NonZeroUsize::MIN;
+    let exclusive = |team: &mut threadteam::Team| {
+        for _ in 0..4 {
+            let mut exec = team.exec_mut(4);
+            if !exec.may_pay(Duration::from_nanos(1), 1) {
+                exec.reborrow().fork(1, |i, _| {
+                    sink.fetch_add(i, Ordering::Relaxed);
+                });
+            }
+        }
+        let mut exec = team.exec_mut(4);
+        exec.reborrow().fork(4, |i, child| {
+            child.fork(2, |_, _| {
+                sink.fetch_add(i, Ordering::Relaxed);
+            });
+        });
+        exec.reborrow().for_ranges(100, grain, |r| {
+            sink.fetch_add(r.len(), Ordering::Relaxed);
+        });
+        exec.team(|t| t.run(|_, _| {})).unwrap();
+    };
+    for _ in 0..50 {
+        exclusive(&mut team);
+    }
+    for round in 0..20 {
+        assert_eq!(
+            allocs_in(|| exclusive(&mut team)),
+            0,
+            "exclusive round {round}"
+        );
+    }
 }

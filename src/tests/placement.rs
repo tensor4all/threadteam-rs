@@ -774,6 +774,59 @@ fn an_outermost_section_does_not_re_pin_the_leader() {
     assert_eq!(own_cpus(), set, "and gives it back with the token");
 }
 
+/// threadteam-rs#77 and #123: an exclusive token (`Team::exec_mut`) pins its
+/// leader at its first parallel entry, not at mint, holds the pin across its
+/// sections and gives the set back when it drops; a token that stayed inline
+/// pins nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_exclusive_token_holds_its_pin_from_its_first_parallel_entry() {
+    let set = own_cpus();
+    if set.len() < 3 {
+        eprintln!("skipped: need at least 3 allowed CPUs");
+        return;
+    }
+    let width = set.len().min(4);
+    let mut team = pool(width).into_team(width).expect("an idle pool");
+    let home = vec![set[0]];
+    let before = crate::pin::leader_pins();
+    {
+        let mut exec = team.exec_mut(width);
+        exec.reborrow().fork(1, |_, _| {});
+        assert_eq!(own_cpus(), set, "inline work pins nothing");
+        assert_eq!(crate::pin::leader_pins(), before);
+        for _ in 0..8 {
+            exec.reborrow()
+                .for_ranges(width, NonZeroUsize::MIN, |_r| {});
+            exec.reborrow().fork(width, |_, _| {});
+            let _ = exec.reborrow().broadcast(|_i| {});
+            assert_eq!(own_cpus(), home, "the leader stays home");
+        }
+        assert_eq!(
+            crate::pin::leader_pins() - before,
+            1,
+            "one pin for the token"
+        );
+    }
+    assert_eq!(own_cpus(), set, "the token gives the caller its set back");
+    let inline = crate::pin::leader_pins();
+    for _ in 0..4 {
+        team.exec_mut(width).fork(1, |_, _| {});
+    }
+    assert_eq!(
+        crate::pin::leader_pins(),
+        inline,
+        "inline tokens pin nothing"
+    );
+    assert_eq!(own_cpus(), set);
+    // Unwinding out of a parallel entry still gives the set back.
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        team.exec_mut(width).fork(width, |i, _| assert_ne!(i, 0));
+    }));
+    assert!(r.is_err());
+    assert_eq!(own_cpus(), set, "restored on unwind");
+}
+
 /// threadteam-rs#77: a token whose leader already holds the pin still places its
 /// members when it opens a whole-team root scope. The leader runs on `{S[0]}` and
 /// cannot read `S` from its own mask, so `exec::pin_scope` takes the set from the

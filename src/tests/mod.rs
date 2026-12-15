@@ -1,3 +1,4 @@
+mod exclusive;
 #[cfg(debug_assertions)]
 mod latch;
 mod levels;

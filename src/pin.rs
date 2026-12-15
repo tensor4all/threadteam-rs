@@ -231,6 +231,7 @@ pub(crate) fn set_here_to(cpu: usize) -> bool {
 /// token that travels to a thread with a different CPU set is paced by that
 /// thread's set.
 pub(crate) fn oversubscribed(participants: usize) -> bool {
+    crate::probe::hit(crate::probe::Probe::Oversubscribed);
     participants > available()
 }
 
@@ -498,6 +499,7 @@ pub(crate) const NO_OWNER: Owner = 0;
 
 /// A fresh [`Owner`] for one team token.
 pub(crate) fn next_owner() -> Owner {
+    crate::probe::hit(crate::probe::Probe::OwnerAlloc);
     static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
     // `Relaxed` is enough: the id only has to be unique, and a thread reads and
     // releases its own.
@@ -585,6 +587,7 @@ pub(crate) fn place_leader(wide: &CpuMask, home: usize, owner: Owner) -> Option<
 /// `place_leader`), so releasing it leaves the thread unplaced, as the token found
 /// it.
 pub(crate) fn release(owner: Owner) {
+    crate::probe::hit(crate::probe::Probe::OwnerRelease);
     if owner == NO_OWNER {
         return;
     }

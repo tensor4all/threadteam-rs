@@ -298,6 +298,7 @@ impl Exec<'_> {
                         lead_node: crate::pin::NO_NODE,
                         ws: None,
                         owner: crate::pin::NO_OWNER,
+                        lazy: None,
                     }),
                     _leader: None,
                     proc_bind: None,

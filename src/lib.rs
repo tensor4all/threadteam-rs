@@ -59,6 +59,7 @@ mod pin;
 mod places;
 mod policy;
 mod pool;
+mod probe;
 mod reserve;
 mod sched;
 mod split;

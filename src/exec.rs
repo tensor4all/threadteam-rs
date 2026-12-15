@@ -201,6 +201,13 @@ pub(crate) struct TeamAuth<'p> {
     /// The team's workspace and this region's leader in it (`None` off a
     /// [`Team`](crate::Team)).
     pub(crate) ws: Option<crate::workspace::WsCtx<'p>>,
+    /// The team of an exclusive root ([`Team::exec_mut`](crate::Team::exec_mut))
+    /// whose setup is deferred: `owner` and `over` above are placeholders until
+    /// the first multi-participant entry of the root or of a token derived from
+    /// it sets the root up ([`Exec::activate`]), which fills them in. `None` on
+    /// a shared root (set up at mint), on a plain token's scope, and on every
+    /// token made by a multi-participant entry, which carries the filled values.
+    pub(crate) lazy: Option<&'p crate::Team>,
 }
 
 impl TeamAuth<'_> {
@@ -289,21 +296,49 @@ impl<'p> Exec<'p> {
 
     /// A root token of a [`Team`](crate::Team): `budget` is already clamped and
     /// `ids.len() + 1 == budget`.
+    /// `active`: the root was set up at mint (the shared path), which counts as
+    /// its activation (`ledger::team_activations`).
     pub(crate) fn from_team(
         pool: &'p Pool,
         auth: TeamAuth<'p>,
         guard: LeaderGuard<'p>,
+        active: bool,
     ) -> Exec<'p> {
+        let track = Track::root();
+        if active {
+            track.note_activation();
+        }
         Exec {
             pool: Some(pool),
             budget: NonZeroUsize::new(auth.ids.len() + 1).unwrap_or(NonZeroUsize::MIN),
             child: false,
-            track: Track::root(),
+            track,
             team: Some(auth),
             _leader: Some(guard),
             proc_bind: None,
             map: OnceLock::new(),
             origin: None,
+        }
+    }
+
+    /// The team authority `t` of this token for an entry with two or more
+    /// participants: an exclusive root ([`Team::exec_mut`](crate::Team::exec_mut))
+    /// that was not set up yet is set up now, once for the root and every token
+    /// derived from it, and the returned authority carries its pin owner and
+    /// pressure. Any other authority is returned as it is.
+    #[inline]
+    fn activate(&self, t: TeamAuth<'p>) -> TeamAuth<'p> {
+        match t.lazy {
+            None => t,
+            Some(team) => {
+                let active = team.activation(|| self.track.note_activation());
+                TeamAuth {
+                    owner: active.owner,
+                    over: active.over.load(Ordering::Relaxed),
+                    lazy: None,
+                    ..t
+                }
+            }
         }
     }
 
@@ -991,6 +1026,12 @@ impl<'p> Exec<'p> {
         F: Fn(usize, Exec<'_>) + Sync,
     {
         let tasks = plan.children();
+        // Two or more tasks are this root's parallel use: they share the one
+        // activation with every child made here.
+        let team = match self.team {
+            Some(t) if tasks > 1 => Some(self.activate(t)),
+            t => t,
+        };
         let _released = self.track.release();
         let next = AtomicUsize::new(0);
         let this = &self;
@@ -1007,7 +1048,7 @@ impl<'p> Exec<'p> {
                     budget: NonZeroUsize::new(share).unwrap_or(NonZeroUsize::MIN),
                     child: true,
                     track: this.track.child(),
-                    team: this.team.zip(team_ids).map(|(t, ids)| TeamAuth {
+                    team: team.zip(team_ids).map(|(t, ids)| TeamAuth {
                         ids,
                         // Share 0 runs on the calling thread, the team's leader; the
                         // others are led by members, which must not move onto the
@@ -1056,7 +1097,7 @@ impl<'p> Exec<'p> {
                 }
             }
         };
-        match (self.team, self.pool) {
+        match (team, self.pool) {
             (Some(t), _) if tasks > 1 => {
                 // The token's leader is pinned on the CPU no member takes for
                 // the section, and stays there between sections; this call finds
@@ -1077,7 +1118,7 @@ impl<'p> Exec<'p> {
                     // This arm runs every share on the calling thread, which
                     // leads the team.
                     let (start, size) = plan.child(k);
-                    body(k, self.team.map(|t| &t.ids[start..start + size - 1]));
+                    body(k, team.map(|t| &t.ids[start..start + size - 1]));
                 }
             }
         }
@@ -1121,6 +1162,7 @@ impl<'p> Exec<'p> {
         };
         match (self.team, self.pool) {
             (Some(t), _) if tasks > 1 => {
+                let t = self.activate(t);
                 let _home = crate::pin::home_pin(placement_home(t), t.owner);
                 spread_raw(Some(t.awake), t.ids, tasks, t.over, body);
             }
@@ -1202,6 +1244,11 @@ impl<'p> Exec<'p> {
         if let Some(t) = self.team {
             // Reserved members are exclusively this token's: every participant
             // runs at once, also for a child produced by `fork`.
+            let t = if self.budget.get() > 1 {
+                self.activate(t)
+            } else {
+                t
+            };
             let _released = self.track.release();
             let track = &self.track;
             let _home = if self.budget.get() > 1 {
@@ -1338,7 +1385,11 @@ impl<'p> Exec<'p> {
                 let _released = self.track.release();
                 // A team token lends its reserved members to the pool for the
                 // call: the library's Rayon work runs on them as well.
-                let _lent = self.team.map(|t| LendGuard::new(t.awake, t.ids));
+                // Lending members is this root's parallel use.
+                let _lent = self.team.map(|t| {
+                    let t = self.activate(t);
+                    LendGuard::new(t.awake, t.ids)
+                });
                 // The calling thread may itself be a pinned participant of this
                 // pool (the member that leads a `fork` child, or a token used
                 // from inside a share): it restores its own mask before it
@@ -1451,6 +1502,9 @@ impl<'p> Exec<'p> {
         f: impl for<'team> FnOnce(TeamExec<'team>) -> R,
     ) -> Result<R, Refused> {
         if let Some(t) = self.team {
+            // A scope of two or more participants hands the team over: that is
+            // this root's parallel use. A scope of one stays inline.
+            let t = if t.ids.is_empty() { t } else { self.activate(t) };
             // Carried members: the (sub)team is available without acquisition.
             let mut team = TeamExec {
                 awake: Some(t.awake),
@@ -1476,14 +1530,21 @@ impl<'p> Exec<'p> {
                 // and the members' spin budget are decided by *this* thread's CPU
                 // set. A token that travels to a thread with another mask is
                 // paced by the thread that enters the scope, exactly as its pin
-                // section is placed by that thread. Descendants inherit it.
-                let oversubscribed = crate::pin::oversubscribed(team.size().get());
-                team.over = oversubscribed;
-                if let Some(awake) = team.awake {
-                    awake.set_spin_budget(team.ids, awake.spin_budget(oversubscribed));
-                }
-                if let Some(auth) = self.team.as_mut() {
-                    auth.over = oversubscribed;
+                // section is placed by that thread. Descendants inherit it. An
+                // exclusive root that is still not set up (a scope of one
+                // participant) does none of this: it has no members to pace.
+                if t.lazy.is_none() {
+                    let oversubscribed = crate::pin::oversubscribed(team.size().get());
+                    team.over = oversubscribed;
+                    if let Some(awake) = team.awake {
+                        awake.set_spin_budget(team.ids, awake.spin_budget(oversubscribed));
+                    }
+                    if let Some(auth) = self.team.as_mut() {
+                        auth.over = oversubscribed;
+                        if let Some(owner) = auth.lazy {
+                            owner.set_exclusive_over(oversubscribed);
+                        }
+                    }
                 }
                 // The members' placement outlives the scope: they stay pinned
                 // until an unpin section or the end of the reservation. The

@@ -30,6 +30,7 @@ pub(crate) struct Counts {
     pub(crate) live: AtomicUsize,
     pub(crate) max: AtomicUsize,
     pub(crate) installs: AtomicUsize,
+    pub(crate) activations: AtomicUsize,
 }
 
 impl Counts {
@@ -51,6 +52,7 @@ pub(crate) fn register() -> Arc<Counts> {
         live: AtomicUsize::new(0),
         max: AtomicUsize::new(0),
         installs: AtomicUsize::new(0),
+        activations: AtomicUsize::new(0),
     });
     registry()
         .lock()
@@ -127,6 +129,40 @@ pub fn live(root: u64) -> usize {
 /// ```
 pub fn installs(root: u64) -> usize {
     lookup(root).map_or(0, |c| c.installs.load(Ordering::SeqCst))
+}
+
+/// Number of times the root setup of the [`Team`](crate::Team) token `root`
+/// ran: the leader pin owner, the oversubscription probe and the members'
+/// spin budget.
+///
+/// A token from [`Team::exec`](crate::Team::exec) or
+/// [`Team::try_exec`](crate::Team::try_exec) is set up when it is minted: 1. A
+/// token from [`Team::exec_mut`](crate::Team::exec_mut) is set up by the first
+/// entry of two or more participants made through it, a
+/// [`reborrow`](crate::Exec::reborrow), a [`limit`](crate::Exec::limit) or a
+/// child of any of them, once for all of them: 0 while it has run only inline
+/// work, 1 afterwards. A plain token and an unknown root count 0.
+///
+/// # Examples
+///
+/// ```
+/// use threadteam::{ledger, Pool};
+///
+/// let pool = Pool::builder().threads(2).acquire_timeout(std::time::Duration::from_secs(10)).build()?;
+/// let mut team = pool.into_team(2).expect("an idle pool");
+/// let mut exec = team.exec_mut(2);
+/// let root = exec.ledger_root().unwrap();
+/// // Without the `parallel` feature the team has one participant: no entry is wide.
+/// let wide = usize::from(exec.budget().get() > 1);
+/// exec.reborrow().fork(1, |_, _| {}); // one task: inline
+/// assert_eq!(ledger::team_activations(root), 0);
+/// exec.reborrow().fork(2, |_, _| {}); // the first parallel entry sets up
+/// exec.fork(2, |_, _| {}); // already set up
+/// assert_eq!(ledger::team_activations(root), wide);
+/// # Ok::<(), threadteam::Error>(())
+/// ```
+pub fn team_activations(root: u64) -> usize {
+    lookup(root).map_or(0, |c| c.activations.load(Ordering::SeqCst))
 }
 
 /// Whether the process-global Rayon pool is still unstarted.

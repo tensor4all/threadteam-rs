@@ -38,6 +38,8 @@ mod off {
         #[inline(always)]
         #[allow(dead_code)] // only called by the parallel scheduler paths
         pub(crate) fn note_install(&self) {}
+        #[inline(always)]
+        pub(crate) fn note_activation(&self) {}
     }
 }
 
@@ -128,6 +130,12 @@ mod on {
         pub(crate) fn note_install(&self) {
             if let Some(c) = &self.counts {
                 c.installs.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        pub(crate) fn note_activation(&self) {
+            if let Some(c) = &self.counts {
+                c.activations.fetch_add(1, Ordering::SeqCst);
             }
         }
     }

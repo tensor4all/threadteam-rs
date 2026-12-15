@@ -101,6 +101,47 @@ fn check_entries(team: &threadteam::Team, wide: &[usize], set: &[usize]) {
     assert_eq!(own_cpus(), wide);
 }
 
+/// [`check_entries`] on `exec_mut` tokens (#123): the inline pin of an explicit
+/// set is placement, not leadership, so an exclusive token keeps it.
+fn check_exclusive_entries(team: &mut threadteam::Team, wide: &[usize], set: &[usize]) {
+    let home = vec![set[0]];
+
+    let e = team.exec_mut(1);
+    let place = e.place(0).unwrap();
+    assert!(!place.node.is_unknown() && !place.domain.is_unknown());
+    drop(e);
+
+    team.exec_mut(1)
+        .fork(1, |_, _| assert_eq!(own_cpus(), home, "fork"));
+    assert_eq!(own_cpus(), wide);
+    team.exec_mut(1)
+        .for_ranges(4, grain(), |_| assert_eq!(own_cpus(), home, "for_ranges"));
+    assert_eq!(own_cpus(), wide);
+    team.exec_mut(1)
+        .team(|_| assert_eq!(own_cpus(), home, "team"))
+        .unwrap();
+    assert_eq!(own_cpus(), wide);
+    // A wide exclusive token narrowed to one participant.
+    team.exec_mut(2)
+        .limit(NonZeroUsize::MIN)
+        .fork(2, |_, _| assert_eq!(own_cpus(), home, "limit"));
+    assert_eq!(own_cpus(), wide);
+}
+
+#[test]
+fn an_exclusive_width_one_token_is_pinned_to_the_set() {
+    let Some((wide, set)) = setup() else { return };
+    let _restore = Restore(wide.clone());
+    let mut team = pool_on(&set).into_team(1).unwrap();
+    check_exclusive_entries(&mut team, &wide, &set);
+    let mut team = pool_on(&set).into_team(2).unwrap();
+    team.exec_mut(2)
+        .team(|t| assert_eq!(t.size().get(), 2))
+        .unwrap();
+    assert_eq!(own_cpus(), wide);
+    check_exclusive_entries(&mut team, &wide, &set);
+}
+
 #[test]
 fn a_team_of_one_token_is_pinned_to_the_set() {
     let Some((wide, set)) = setup() else { return };

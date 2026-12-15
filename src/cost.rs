@@ -87,6 +87,10 @@ pub struct WidthCosts {
     /// installed with [`with_multi_node`](Self::with_multi_node).
     node_step: u64,
     node_per_participant: u64,
+    /// The smallest of `ns[..len]`, cached when the row is built: the lower
+    /// bound [`min`](Self::min) returns in O(1). A function of the anchors, so
+    /// the derived `PartialEq` is unchanged by it.
+    min_ns: u64,
 }
 
 /// The capacity of a row: enough for a measurement every power of two from 2 to
@@ -189,11 +193,15 @@ impl WidthCosts {
     const fn store(anchors: &[(usize, Duration)]) -> Self {
         let mut widths = [0u16; CAPACITY];
         let mut ns = [0u64; CAPACITY];
+        let mut min_ns = u64::MAX;
         let mut k = 0;
         while k < CAPACITY {
             if k < anchors.len() {
                 widths[k] = anchors[k].0 as u16;
                 ns[k] = to_ns(anchors[k].1);
+                if ns[k] < min_ns {
+                    min_ns = ns[k];
+                }
             }
             k += 1;
         }
@@ -203,6 +211,7 @@ impl WidthCosts {
             len: anchors.len() as u8,
             node_step: 0,
             node_per_participant: 0,
+            min_ns,
         }
     }
 
@@ -342,19 +351,11 @@ impl WidthCosts {
     /// anchors (an interpolated value lies between its two anchors, the
     /// extrapolation never falls below the last anchor, and the multi-node term
     /// is never negative). A region whose serial estimate is below `PAYS * min()` pays at no
-    /// width, which is the cheap rejection before a per-width search.
+    /// width, which is the cheap rejection before a per-width search. Cached
+    /// when the row is built: O(1).
     #[inline]
     pub fn min(&self) -> Duration {
-        let len = usize::from(self.len);
-        let mut m = self.ns[0];
-        let mut k = 1;
-        while k < len {
-            if self.ns[k] < m {
-                m = self.ns[k];
-            }
-            k += 1;
-        }
-        Duration::from_nanos(m)
+        Duration::from_nanos(self.min_ns)
     }
 }
 

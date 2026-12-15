@@ -417,18 +417,96 @@ impl<'p> Exec<'p> {
     /// team authority, the in-pool or outside row (at one node) for a plain
     /// token, nothing for a serial one.
     fn priced(&self) -> Option<(&'p WidthCosts, NonZeroUsize)> {
+        self.row().map(|row| (row, self.nodes()))
+    }
+
+    /// The effective row of [`priced`](Self::priced), without the node count:
+    /// one snapshot, the calibrated team row when one is installed.
+    fn row(&self) -> Option<&'p WidthCosts> {
         match (self.team, self.pool) {
-            (Some(t), _) => Some((t.awake.team_row(), t.nodes())),
+            (Some(t), _) => Some(t.awake.team_row()),
             (None, Some(pool)) => {
                 let kind = if sched::in_pool(pool) {
                     DispatchKind::InPool
                 } else {
                     DispatchKind::Outside
                 };
-                Some((pool.awake.row(kind), NonZeroUsize::MIN))
+                Some(pool.awake.row(kind))
             }
             (None, None) => None,
         }
+    }
+
+    /// The node count of [`priced`](Self::priced): the team's last placement
+    /// for a token with team authority, one node otherwise.
+    fn nodes(&self) -> NonZeroUsize {
+        self.team.map_or(NonZeroUsize::MIN, |t| t.nodes())
+    }
+
+    /// The row of a width search that can pay at some width, with its node
+    /// count; `None` when no width in `2..=budget` pays `estimate` over
+    /// `sections` sections (the row's cached minimum does not), before any
+    /// node or width is read.
+    fn priced_if_any_pays(
+        &self,
+        estimate: Duration,
+        sections: u32,
+    ) -> Option<(&'p WidthCosts, NonZeroUsize)> {
+        let row = self.row()?;
+        if !pays_at(estimate, sections, row.min()) {
+            return None;
+        }
+        Some((row, self.nodes()))
+    }
+
+    /// Whether some parallel width *may* pay for a region of serial time
+    /// `estimate` that opens at least `min_sections` sections on this token.
+    ///
+    /// `false` guarantees that [`pays`](Self::pays) is false at every width in
+    /// `2..=budget` and for every section count `>= min_sections`, so the
+    /// caller can take its serial path without a width search; `true` leaves
+    /// the decision to the caller (a [`width_for`](Self::width_for) or
+    /// [`pays`](Self::pays) at the widths it considers). It is
+    /// [`pays_at`]`(estimate, min_sections, row.min())` on the token's
+    /// effective dispatch row (the one [`dispatch_cost`](Self::dispatch_cost)
+    /// reads, calibrated or not), whose [`WidthCosts::min`] is a lower bound
+    /// over every width and node count. So `min_sections == 0` is `true`
+    /// (nothing to dispatch always pays) except on a serial token, which is
+    /// always `false`.
+    ///
+    /// O(1): no width, member or node is enumerated, nothing allocates, and
+    /// the call never sets up a [`Team`](crate::Team) root
+    /// ([`Team::exec_mut`](crate::Team::exec_mut)). Like `dispatch_cost`, a
+    /// plain token's answer depends on the calling thread.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use threadteam::{DispatchCosts, Exec, Pool, WidthCosts};
+    ///
+    /// assert!(!Exec::serial().may_pay(Duration::from_secs(1), 0));
+    /// let us = Duration::from_micros;
+    /// let costs = DispatchCosts::new(
+    ///     WidthCosts::flat(us(2)),
+    ///     WidthCosts::flat(us(2)),
+    ///     WidthCosts::flat(us(2)),
+    /// );
+    /// let pool = Pool::builder().threads(2).dispatch_costs(costs).build()?;
+    /// let exec = Exec::new(&pool, 2)?;
+    /// if !exec.is_serial() {
+    ///     assert!(!exec.may_pay(us(5), 1)); // below 3 * 2 us at every width
+    ///     assert!(exec.may_pay(us(6), 1));
+    ///     assert!(exec.may_pay(Duration::ZERO, 0));
+    /// }
+    /// # Ok::<(), threadteam::Error>(())
+    /// ```
+    pub fn may_pay(&self, estimate: Duration, min_sections: u32) -> bool {
+        if self.budget.get() < 2 {
+            return false;
+        }
+        self.row()
+            .is_some_and(|row| pays_at(estimate, min_sections, row.min()))
     }
 
     /// Whether a region of serial time `estimate` that opens `sections` parallel
@@ -467,9 +545,13 @@ impl<'p> Exec<'p> {
         if self.budget.get() < 2 {
             return NonZeroUsize::MIN;
         }
-        let priced = self.priced();
+        // No width pays below the row's minimum: 1, as the scan would return.
+        let Some(priced) = self.priced_if_any_pays(estimate, sections) else {
+            return NonZeroUsize::MIN;
+        };
         width_for_by(estimate, sections, self.budget, |k| {
-            section_cost(priced, k.min(self.budget))
+            crate::probe::hit(crate::probe::Probe::WidthProbe);
+            section_cost(Some(priced), k.min(self.budget))
         })
     }
 
@@ -500,11 +582,18 @@ impl<'p> Exec<'p> {
         if self.budget.get() < 2 {
             return NonZeroUsize::MIN;
         }
-        let priced = self.priced();
+        // No width pays below the row's minimum, whatever it moves: 1, as the
+        // scan would return.
+        let Some(priced) = self.priced_if_any_pays(split.estimate, split.sections) else {
+            return NonZeroUsize::MIN;
+        };
         width_for_split_by(
             split,
             self.budget,
-            |k| section_cost(priced, k.min(self.budget)),
+            |k| {
+                crate::probe::hit(crate::probe::Probe::WidthProbe);
+                section_cost(Some(priced), k.min(self.budget))
+            },
             TransferRate::host_default(),
         )
     }

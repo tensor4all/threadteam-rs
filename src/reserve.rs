@@ -14,7 +14,7 @@ use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::ThreadId;
 
 /// Who currently leads the team: at most one thread at a time.
-struct Gate {
+pub(crate) struct Gate {
     owner: Mutex<Option<ThreadId>>,
     free: Condvar,
 }
@@ -162,6 +162,12 @@ pub struct Team {
     /// The workspace entries: per-member slots and per-domain panels that
     /// follow placement ([`TeamExec::reserve`](crate::TeamExec::reserve)).
     pub(crate) workspace: WorkspaceStore,
+    /// The budget of the live [`exec_mut`](Team::exec_mut) token (written
+    /// under `&mut self`, before the token exists).
+    exclusive_budget: usize,
+    /// That token's root setup, made by its first multi-participant entry
+    /// (`Exec::activate`); empty while it runs only inline work.
+    pub(crate) active: OnceLock<Activation>,
     pool: Pool,
 }
 

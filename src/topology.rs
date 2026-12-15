@@ -11,10 +11,16 @@
 //! OpenMP implementations do: no NUMA nodes gives one domain per socket, no
 //! last-level cache gives one cache domain per NUMA domain, no package id gives
 //! one socket for the machine. Cores the host does not report are single CPUs
-//! (each hardware thread its own core). Off Linux the whole machine is one
-//! socket, one NUMA domain and one cache domain, as placement treats it today.
+//! (each hardware thread its own core). Likewise, a host that reports no core
+//! performance classes collapses to one class containing all CPUs, next to the
+//! existing collapse of an unplaced region (including off Linux, where there is
+//! no CPU affinity) to one [`DomainKey::UNKNOWN`](crate::DomainKey::UNKNOWN)
+//! domain with [`PerfClass::UNKNOWN`](crate::PerfClass::UNKNOWN). Off Linux the
+//! whole machine is one socket, one NUMA domain and one cache domain, while
+//! macOS still populates [`Topology::perf_class_counts`] from
+//! `hw.nperflevels` / `hw.perflevelN.logicalcpu`.
 
-use crate::domain_map::NodeKey;
+use crate::domain_map::{NodeKey, PerfClass};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -139,6 +145,12 @@ pub struct Topology {
     /// `(cpu, bytes)` of the L2 cache each CPU reaches, ascending by CPU.
     /// Empty unless the caller or sysfs gave sizes.
     l2_bytes: Box<[(usize, usize)]>,
+    /// CPUs of each performance class, fastest first, ascending by OS CPU id
+    /// within each class. Empty when the host reports multiple classes as
+    /// counts without OS CPU ids (macOS Apple Silicon).
+    perf_classes: Box<[Box<[CoreId]>]>,
+    /// Logical CPUs in each performance class, fastest first; never empty.
+    perf_class_counts: Box<[usize]>,
 }
 
 /// Why a [`Topology`] could not be built ([`Topology::from_sysfs`],
@@ -167,19 +179,41 @@ impl std::error::Error for TopologyError {}
 impl Topology {
     /// The topology of the host.
     ///
-    /// On Linux it reads `/sys/devices/system` ([`from_sysfs`](Self::from_sysfs));
-    /// when that fails, and off Linux, the machine is one socket, one NUMA
+    /// On Linux it reads `/sys/devices/system` ([`from_sysfs`](Self::from_sysfs))
+    /// and probes core performance classes from `/sys/devices/cpu_core/cpus`
+    /// and `/sys/devices/cpu_atom/cpus`, `cpu/cpu*/cpu_capacity`, and on
+    /// hybrid x86 hosts CPUID leaf `0x1A` when sysfs does not distinguish
+    /// classes. On Apple targets it reads `hw.nperflevels` and
+    /// `hw.perflevelN.logicalcpu` into [`perf_class_counts`](Self::perf_class_counts).
+    /// When probing fails, or off Linux, the machine is one socket, one NUMA
     /// domain and one cache domain over CPUs `0..n`, `n` the available
-    /// parallelism, each CPU its own core.
+    /// parallelism, each CPU its own core; a host that reports no performance
+    /// classes collapses to one class, matching the one-[`DomainKey::UNKNOWN`](crate::DomainKey::UNKNOWN)
+    /// domain collapse of an unplaced region.
     ///
     /// Reads files and allocates: call it once, at setup.
     pub fn detect() -> Topology {
         #[cfg(target_os = "linux")]
-        if let Ok(topology) = Topology::from_sysfs(Path::new("/sys/devices/system")) {
+        if let Ok(mut topology) = Topology::from_sysfs(Path::new("/sys/devices/system")) {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if topology.perf_class_counts.len() == 1 {
+                if let Some(classes) = probe_x86_cpuid_hybrid(&topology.cpus) {
+                    topology.set_perf_classes(classes);
+                }
+            }
             return topology;
         }
         let n = std::thread::available_parallelism().map_or(1, |n| n.get());
-        Topology::single((0..n).collect())
+        #[cfg_attr(not(target_vendor = "apple"), allow(unused_mut))]
+        let mut topology = Topology::single((0..n).collect());
+        #[cfg(target_vendor = "apple")]
+        if let Some(counts) = probe_apple_perf_levels() {
+            if counts.len() >= 2 {
+                topology.perf_classes = Box::default();
+                topology.perf_class_counts = counts.into();
+            }
+        }
+        topology
     }
 
     /// Reads a topology from a sysfs tree rooted at `root` (on Linux,
@@ -214,6 +248,7 @@ impl Topology {
         let mut all_caches = true;
         let mut llc_sizes: Vec<(usize, usize)> = Vec::new();
         let mut l2_sizes: Vec<(usize, usize)> = Vec::new();
+        let mut capacities: Vec<(usize, u64)> = Vec::new();
         for (cpu, dir) in &cpu_dirs {
             let topo = dir.join("topology");
             if !topo.is_dir() {
@@ -225,6 +260,11 @@ impl Topology {
             }
             if let Some(bytes) = l2_cache_bytes(dir) {
                 l2_sizes.push((*cpu, bytes));
+            }
+            if let Some(cap) =
+                read_trimmed(&dir.join("cpu_capacity")).and_then(|s| s.parse::<u64>().ok())
+            {
+                capacities.push((*cpu, cap));
             }
             match read_trimmed(&topo.join("physical_package_id")).and_then(|s| s.parse().ok()) {
                 Some(package) => packages.push((package, *cpu)),
@@ -296,6 +336,11 @@ impl Topology {
         };
         topology.cache_bytes = kept(llc_sizes);
         topology.l2_bytes = kept(l2_sizes);
+        if let Some(classes) = probe_sysfs_intel_hybrid(root, &topology.cpus)
+            .or_else(|| classes_from_capacities(&topology.cpus, &capacities))
+        {
+            topology.set_perf_classes(classes);
+        }
         Ok(topology)
     }
 
@@ -544,12 +589,14 @@ impl Topology {
     /// each CPU its own core.
     fn single(cpus: Vec<usize>) -> Topology {
         let cpus = canonical(cpus);
+        let core_ids: Box<[CoreId]> = cpus.iter().map(|&c| CoreId(c)).collect();
+        let count = cpus.len();
         Topology {
             sockets: Box::new([cpus.clone()]),
             numa: Box::new([NumaDomain {
                 node: 0,
                 socket: 0,
-                ordered: cpus.iter().map(|&c| CoreId(c)).collect(),
+                ordered: core_ids.clone(),
                 cpus: cpus.clone(),
             }]),
             caches: Box::new([CacheDomain {
@@ -559,6 +606,8 @@ impl Topology {
             cores: cpus.iter().map(|&c| Box::from([c])).collect(),
             cache_bytes: Box::default(),
             l2_bytes: Box::default(),
+            perf_classes: Box::new([core_ids]),
+            perf_class_counts: Box::new([count]),
             cpus,
         }
     }
@@ -641,6 +690,8 @@ impl Topology {
                 .flat_map(|core| core.iter().map(|&c| CoreId(c)))
                 .collect();
         }
+        let all_core_ids: Box<[CoreId]> = cpus.iter().map(|&c| CoreId(c)).collect();
+        let cpu_count = cpus.len();
         Ok(Topology {
             cpus,
             sockets: sockets.into(),
@@ -649,6 +700,8 @@ impl Topology {
             cores: cores.into(),
             cache_bytes: Box::default(),
             l2_bytes: Box::default(),
+            perf_classes: Box::new([all_core_ids]),
+            perf_class_counts: Box::new([cpu_count]),
         })
     }
 
@@ -717,6 +770,100 @@ impl Topology {
             .map(|(i, d)| (NodeKey::from_index(i), &*d.ordered))
     }
 
+    /// The CPUs of each performance class, fastest first (`PerfClass` `0`
+    /// first), each slice ascending by OS CPU id.
+    ///
+    /// A host that reports no performance-class distinction collapses to one
+    /// class containing all CPUs, next to the existing collapse of an unplaced
+    /// region to one [`DomainKey::UNKNOWN`](crate::DomainKey::UNKNOWN) domain
+    /// with [`PerfClass::UNKNOWN`]. On platforms that report multiple classes
+    /// as counts without OS CPU affinity (such as Apple Silicon macOS), this
+    /// iterator is empty; read [`perf_class_counts`](Self::perf_class_counts)
+    /// there.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let t = threadteam::Topology::detect();
+    /// assert!(t.perf_classes().all(|(_, cpus)| !cpus.is_empty()));
+    /// ```
+    pub fn perf_classes(&self) -> impl Iterator<Item = (PerfClass, &[CoreId])> + '_ {
+        self.perf_classes
+            .iter()
+            .enumerate()
+            .map(|(i, cpus)| (PerfClass::from_index(i), &**cpus))
+    }
+
+    /// Logical CPUs per performance class, fastest first; always non-empty.
+    ///
+    /// A host that reports no performance-class distinction collapses to one
+    /// class containing all CPUs, next to the existing collapse of an unplaced
+    /// region to one [`DomainKey::UNKNOWN`](crate::DomainKey::UNKNOWN) domain.
+    /// Known on macOS too (via `hw.nperflevels` and
+    /// `hw.perflevelN.logicalcpu`), where OS CPU ids per class are not.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let t = threadteam::Topology::detect();
+    /// assert!(!t.perf_class_counts().is_empty());
+    /// assert!(t.perf_class_counts().iter().all(|&n| n > 0));
+    /// ```
+    pub fn perf_class_counts(&self) -> &[usize] {
+        &self.perf_class_counts
+    }
+
+    /// The performance class of `cpu`, or [`PerfClass::UNKNOWN`] when this
+    /// topology does not map OS CPU ids to classes or does not list `cpu`.
+    pub(crate) fn perf_class_of(&self, cpu: CoreId) -> PerfClass {
+        self.perf_classes
+            .iter()
+            .position(|cpus| cpus.binary_search(&cpu).is_ok())
+            .map_or(PerfClass::UNKNOWN, PerfClass::from_index)
+    }
+
+    /// Replaces the performance classes with `classes` (fastest first, each
+    /// non-empty and sorted ascending, partitioning `self.cpus`).
+    fn set_perf_classes(&mut self, classes: Vec<Vec<usize>>) {
+        let mut classes: Vec<Box<[CoreId]>> = classes
+            .into_iter()
+            .filter(|c| !c.is_empty())
+            .map(|mut c| {
+                c.sort_unstable();
+                c.dedup();
+                c.into_iter().map(CoreId).collect()
+            })
+            .collect();
+        if classes.is_empty() {
+            return;
+        }
+        // Keep rank below `PerfClass::UNKNOWN` (`u8::MAX`).
+        let max_classes = u8::MAX as usize;
+        if classes.len() > max_classes {
+            let mut tail: Vec<CoreId> = classes
+                .drain(max_classes - 1..)
+                .flat_map(|c| c.into_vec())
+                .collect();
+            tail.sort_unstable();
+            tail.dedup();
+            classes.push(tail.into());
+        }
+        self.perf_class_counts = classes.iter().map(|c| c.len()).collect();
+        self.perf_classes = classes.into();
+    }
+
+    /// Test support: attaches synthetic performance classes (fastest first) to
+    /// a topology.
+    #[cfg(test)]
+    pub(crate) fn with_perf_classes(
+        mut self,
+        classes: Vec<Vec<usize>>,
+    ) -> Result<Topology, TopologyError> {
+        let sets = partition_keep_order("performance class", &self.cpus, classes)?;
+        self.set_perf_classes(sets.into_iter().map(Vec::from).collect());
+        Ok(self)
+    }
+
     /// This topology cut to the CPUs `allowed` (OS ids): every level keeps
     /// only those CPUs and drops the sets that become empty, so node, domain
     /// and socket counts are those of the subset. A CPU this topology does not
@@ -754,6 +901,25 @@ impl Topology {
             .copied()
             .filter(|(c, _)| cpus.binary_search(c).is_ok())
             .collect();
+        let perf_classes: Box<[Box<[CoreId]>]> = self
+            .perf_classes
+            .iter()
+            .map(|class| {
+                class
+                    .iter()
+                    .copied()
+                    .filter(|c| cpus.binary_search(&c.get()).is_ok())
+                    .collect::<Box<[CoreId]>>()
+            })
+            .filter(|class| !class.is_empty())
+            .collect();
+        let perf_class_counts: Box<[usize]> = if !perf_classes.is_empty() {
+            perf_classes.iter().map(|c| c.len()).collect()
+        } else if cpus.len() == self.cpus.len() {
+            self.perf_class_counts.clone()
+        } else {
+            Box::new([cpus.len()])
+        };
         Topology::assemble(
             cpus,
             Some(nonempty(self.sockets.iter().map(|s| keep(s)).collect())),
@@ -766,6 +932,13 @@ impl Topology {
         .map(|mut t| {
             t.cache_bytes = cache_bytes;
             t.l2_bytes = l2_bytes;
+            if !perf_classes.is_empty() {
+                t.perf_classes = perf_classes;
+                t.perf_class_counts = perf_class_counts;
+            } else if t.cpus.len() == self.cpus.len() {
+                t.perf_classes = Box::default();
+                t.perf_class_counts = perf_class_counts;
+            }
             t
         })
         .unwrap_or_else(|_| Topology::single(allowed.to_vec()))
@@ -1006,6 +1179,197 @@ fn parse_cpulist(list: &str) -> Vec<usize> {
         }
     }
     cpus
+}
+
+/// Reads Intel hybrid PMU lists (`cpu_core/cpus` and `cpu_atom/cpus`, siblings
+/// of `/sys/devices/system` under `/sys/devices`). Returns `Some([core, atom])`
+/// when both files exist and partition `cpus` into two nonempty classes.
+fn probe_sysfs_intel_hybrid(root: &Path, cpus: &[usize]) -> Option<Vec<Vec<usize>>> {
+    let devices = root.parent()?;
+    let core_list = read_trimmed(&devices.join("cpu_core/cpus"))?;
+    let atom_list = read_trimmed(&devices.join("cpu_atom/cpus"))?;
+    let filter = |list: &str| -> Vec<usize> {
+        let mut set: Vec<usize> = parse_cpulist(list)
+            .into_iter()
+            .filter(|c| cpus.binary_search(c).is_ok())
+            .collect();
+        set.sort_unstable();
+        set.dedup();
+        set
+    };
+    let core = filter(&core_list);
+    let atom = filter(&atom_list);
+    if core.is_empty() || atom.is_empty() {
+        return None;
+    }
+    if core.iter().any(|c| atom.binary_search(c).is_ok()) {
+        return None;
+    }
+    if core.len() + atom.len() != cpus.len() {
+        return None;
+    }
+    Some(vec![core, atom])
+}
+
+/// Groups `cpus` by descending `cpu_capacity` value when every CPU in `cpus`
+/// reports a capacity and at least two distinct values exist.
+fn classes_from_capacities(cpus: &[usize], capacities: &[(usize, u64)]) -> Option<Vec<Vec<usize>>> {
+    let kept: Vec<(usize, u64)> = capacities
+        .iter()
+        .copied()
+        .filter(|(c, _)| cpus.binary_search(c).is_ok())
+        .collect();
+    if kept.len() != cpus.len() {
+        return None;
+    }
+    let mut distinct: Vec<u64> = kept.iter().map(|&(_, cap)| cap).collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    if distinct.len() < 2 {
+        return None;
+    }
+    // Fastest (largest capacity) first.
+    distinct.reverse();
+    let classes: Vec<Vec<usize>> = distinct
+        .into_iter()
+        .map(|cap| {
+            kept.iter()
+                .filter(|&&(_, c)| c == cap)
+                .map(|&(cpu, _)| cpu)
+                .collect()
+        })
+        .collect();
+    Some(classes)
+}
+
+/// Probes Intel hybrid core types via CPUID leaf `0x1A` (`EAX[31:24]`: `0x40`
+/// Core, `0x20` Atom) on Linux x86/x86_64 when CPUID leaf `0x07` bit 15
+/// advertises a hybrid part and every CPU in `cpus` is in the calling thread's
+/// affinity mask. Restores the calling thread's affinity mask before returning.
+#[cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")))]
+fn probe_x86_cpuid_hybrid(cpus: &[usize]) -> Option<Vec<Vec<usize>>> {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::__cpuid_count;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::__cpuid_count;
+    use std::mem;
+
+    let max_leaf = __cpuid_count(0, 0).eax;
+    if max_leaf < 0x1A {
+        return None;
+    }
+    let edx7 = __cpuid_count(7, 0).edx;
+    // CPUID.(EAX=07H, ECX=0):EDX[15] = Hybrid part.
+    if (edx7 & (1 << 15)) == 0 {
+        return None;
+    }
+
+    // Save the calling thread's affinity mask and restore it on drop.
+    struct RestoreMask(libc::cpu_set_t);
+    impl Drop for RestoreMask {
+        fn drop(&mut self) {
+            // SAFETY: restores the valid `cpu_set_t` read from `sched_getaffinity`.
+            unsafe {
+                libc::sched_setaffinity(0, mem::size_of::<libc::cpu_set_t>(), &self.0);
+            }
+        }
+    }
+
+    // SAFETY: plain zeroed `cpu_set_t` populated by `sched_getaffinity`.
+    let mut saved = unsafe { mem::zeroed::<libc::cpu_set_t>() };
+    // SAFETY: `saved` is a valid `cpu_set_t` for pid 0 (calling thread).
+    if unsafe { libc::sched_getaffinity(0, mem::size_of::<libc::cpu_set_t>(), &mut saved) } != 0 {
+        return None;
+    }
+    let setsize = libc::CPU_SETSIZE as usize;
+    if cpus.iter().any(|&c| {
+        c >= setsize
+            || !unsafe {
+                // SAFETY: `c < CPU_SETSIZE` and `saved` is valid.
+                libc::CPU_ISSET(c, &saved)
+            }
+    }) {
+        return None;
+    }
+
+    let _restore = RestoreMask(saved);
+    let mut tagged: Vec<(usize, u8)> = Vec::with_capacity(cpus.len());
+    for &cpu in cpus {
+        // SAFETY: `cpu < CPU_SETSIZE` verified above.
+        let ok = unsafe {
+            let mut one = mem::zeroed::<libc::cpu_set_t>();
+            libc::CPU_ZERO(&mut one);
+            libc::CPU_SET(cpu, &mut one);
+            libc::sched_setaffinity(0, mem::size_of::<libc::cpu_set_t>(), &one) == 0
+        };
+        if !ok {
+            return None;
+        }
+        let core_type = (__cpuid_count(0x1A, 0).eax >> 24) as u8;
+        if core_type == 0 {
+            return None;
+        }
+        tagged.push((cpu, core_type));
+    }
+
+    let mut distinct: Vec<u8> = tagged.iter().map(|&(_, ty)| ty).collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    if distinct.len() < 2 {
+        return None;
+    }
+    // Descending puts Intel Core (`0x40`) before Intel Atom (`0x20`).
+    distinct.reverse();
+    let classes: Vec<Vec<usize>> = distinct
+        .into_iter()
+        .map(|ty| {
+            tagged
+                .iter()
+                .filter(|&&(_, t)| t == ty)
+                .map(|&(cpu, _)| cpu)
+                .collect()
+        })
+        .collect();
+    Some(classes)
+}
+
+/// Reads per-performance-class logical CPU counts on Apple targets via
+/// `sysctlbyname("hw.nperflevels")` and `hw.perflevelN.logicalcpu` (level `0`
+/// is the fastest).
+#[cfg(target_vendor = "apple")]
+fn probe_apple_perf_levels() -> Option<Vec<usize>> {
+    use std::ffi::{CStr, CString};
+
+    fn sysctl_u32(name: &CStr) -> Option<u32> {
+        let mut val: u32 = 0;
+        let mut size = std::mem::size_of::<u32>();
+        // SAFETY: `name` is NUL-terminated; `val` and `size` match `u32`.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                (&mut val as *mut u32).cast::<libc::c_void>(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (rc == 0 && size == std::mem::size_of::<u32>()).then_some(val)
+    }
+
+    let nlevels = sysctl_u32(CStr::from_bytes_with_nul(b"hw.nperflevels\0").ok()?)?;
+    if nlevels == 0 || nlevels >= u8::MAX as u32 {
+        return None;
+    }
+    let mut counts = Vec::with_capacity(nlevels as usize);
+    for level in 0..nlevels {
+        let key = CString::new(format!("hw.perflevel{level}.logicalcpu")).ok()?;
+        let count = sysctl_u32(&key)? as usize;
+        if count == 0 {
+            return None;
+        }
+        counts.push(count);
+    }
+    Some(counts)
 }
 
 #[cfg(test)]

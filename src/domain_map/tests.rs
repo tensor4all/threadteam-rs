@@ -194,11 +194,12 @@ fn a_region_of_one_is_placed_inside_an_explicit_set() {
     let placer = placer(&t, Places::Threads, ProcBind::Close).with_cpus(&[5, 6, 7]);
     let r = placer.root_on(&all, ProcBind::Close, 1);
     assert_eq!(r.pin(), &Pin::Cpus(Box::new([5])));
-    let (node, domain) = placer.keys_of(5);
-    assert!(!node.is_unknown() && !domain.is_unknown());
+    let (node, domain, perf_class) = placer.keys_of(5);
+    assert!(!node.is_unknown() && !domain.is_unknown() && !perf_class.is_unknown());
     assert_eq!(r.places().len(), 1);
     assert_eq!(r.places()[0].node, node);
     assert_eq!(r.places()[0].domain, domain);
+    assert_eq!(r.places()[0].perf_class, perf_class);
     assert_eq!(r.domain_index(0), Some(0));
     // The leader holds only part of the set: the lowest CPU it shares with it.
     let r = placer.root_on(&[0, 6, 7], ProcBind::Close, 1);
@@ -320,5 +321,45 @@ fn unplaced_children_and_prefixes_share_unknown_resolution() {
         assert!(Arc::ptr_eq(&placer.child(&parent, 0, 2), &u2));
         assert!(Arc::ptr_eq(&placer.child(&parent, 2, 2), &u2));
         assert!(Arc::ptr_eq(&placer.prefix(&parent, 2), &u2));
+        assert!(u2.places().iter().all(|p| p.perf_class.is_unknown()));
     }
+}
+
+#[test]
+fn participant_place_reports_perf_class_and_children_inherit_it() {
+    // 4 P-cores (0..4) and 4 E-cores (4..8) in one node/domain.
+    let t = Topology::from_sets(None, Some(vec![(0, (0..8).collect())]), None, None)
+        .unwrap()
+        .with_perf_classes(vec![(0..4).collect(), (4..8).collect()])
+        .unwrap();
+    let placer = placer(&t, Places::Threads, ProcBind::Close);
+    let mask: Vec<usize> = (0..8).collect();
+    let root = placer.root_on(&mask, ProcBind::Close, 6);
+    assert_eq!(root.places().len(), 6);
+    for i in 0..4 {
+        assert_eq!(root.places()[i].perf_class.rank(), Some(0));
+    }
+    for i in 4..6 {
+        assert_eq!(root.places()[i].perf_class.rank(), Some(1));
+    }
+    assert!(root.places()[0].perf_class < root.places()[4].perf_class);
+    assert!(root.places()[4].perf_class < PerfClass::UNKNOWN);
+
+    // Child and prefix preserve per-participant perf_class.
+    let child = placer.child(&root, 3, 3);
+    assert_eq!(child.places()[0].perf_class.rank(), Some(0));
+    assert_eq!(child.places()[1].perf_class.rank(), Some(1));
+    assert_eq!(child.places()[2].perf_class.rank(), Some(1));
+
+    let pref = placer.prefix(&root, 5);
+    assert_eq!(pref.places()[3].perf_class.rank(), Some(0));
+    assert_eq!(pref.places()[4].perf_class.rank(), Some(1));
+
+    // Unplaced regions report `PerfClass::UNKNOWN`.
+    assert!(placer
+        .unknown(4)
+        .places()
+        .iter()
+        .all(|p| p.perf_class == PerfClass::UNKNOWN));
+    assert_eq!(serial_map().places()[0].perf_class, PerfClass::UNKNOWN);
 }

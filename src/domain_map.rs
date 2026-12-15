@@ -28,7 +28,7 @@ use crate::places::{
     assign, inherit_partition, Assignment, DomainLevel, Partition, PlaceList, Places, Policy,
     ProcBind,
 };
-use crate::topology::Topology;
+use crate::topology::{CoreId, Topology};
 
 macro_rules! opaque_key {
     ($(#[$doc:meta])* $name:ident) => {
@@ -71,6 +71,57 @@ opaque_key! {
     DomainKey
 }
 
+/// An opaque performance class of a CPU (`0` = fastest class, ordered
+/// fastest-first).
+///
+/// `PerfClass` is an opaque newtype with `Eq` and `Ord` rather than an enum
+/// so that additional classes (such as three-tier hybrid CPUs) can be reported
+/// without a breaking change. Lower values are faster; on a homogeneous machine
+/// every classified CPU shares class `0`.
+///
+/// [`PerfClass::UNKNOWN`] marks a participant that is not pinned (including on
+/// platforms without CPU affinity, such as macOS) or a CPU the topology does
+/// not classify; it compares greater than every known class.
+///
+/// # Examples
+///
+/// ```
+/// use threadteam::PerfClass;
+///
+/// assert!(PerfClass::UNKNOWN.is_unknown());
+/// assert_eq!(PerfClass::UNKNOWN.rank(), None);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PerfClass(u8);
+
+impl PerfClass {
+    /// The class of a participant that is not pinned, or whose CPU the
+    /// topology does not classify.
+    pub const UNKNOWN: PerfClass = PerfClass(u8::MAX);
+
+    /// The class of rank `i` (`0` = fastest); ranks `>= u8::MAX` saturate to
+    /// `u8::MAX - 1` so they never collide with [`Self::UNKNOWN`].
+    pub(crate) fn from_index(i: usize) -> PerfClass {
+        PerfClass(i.min((u8::MAX - 1) as usize) as u8)
+    }
+
+    /// Whether this is [`Self::UNKNOWN`].
+    pub const fn is_unknown(self) -> bool {
+        self.0 == u8::MAX
+    }
+
+    /// The zero-based rank of this class (`0` = fastest), or `None` for
+    /// [`Self::UNKNOWN`]. A known rank indexes
+    /// [`Topology::perf_class_counts`](crate::Topology::perf_class_counts).
+    pub const fn rank(self) -> Option<u8> {
+        if self.is_unknown() {
+            None
+        } else {
+            Some(self.0)
+        }
+    }
+}
+
 /// Where one participant of a region sits (§3.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ParticipantPlace {
@@ -83,6 +134,10 @@ pub struct ParticipantPlace {
     pub domain_rank: usize,
     /// How many of the region's participants are in this domain.
     pub domain_width: usize,
+    /// The performance class of the CPU this participant is pinned to
+    /// ([`PerfClass::UNKNOWN`] when unplaced or on platforms without CPU
+    /// affinity).
+    pub perf_class: PerfClass,
 }
 
 /// The leader's affinity mask `S`, as a set of OS CPU ids below
@@ -223,14 +278,14 @@ impl Resolved {
     /// A region of `key.width` participants placed nowhere: one unknown
     /// domain.
     fn unknown(key: Key, list: Option<Arc<PlaceList>>, pin: Pin) -> Resolved {
-        let keys = vec![(NodeKey::UNKNOWN, DomainKey::UNKNOWN); key.width];
+        let keys = vec![(NodeKey::UNKNOWN, DomainKey::UNKNOWN, PerfClass::UNKNOWN); key.width];
         Resolved::from_keys(key, list, &keys, None, pin)
     }
 
     fn from_keys(
         key: Key,
         list: Option<Arc<PlaceList>>,
-        keys: &[(NodeKey, DomainKey)],
+        keys: &[(NodeKey, DomainKey, PerfClass)],
         assigns: Option<Box<[Assignment]>>,
         pin: Pin,
     ) -> Resolved {
@@ -252,7 +307,7 @@ impl Resolved {
         let places = keys
             .iter()
             .zip(&index)
-            .map(|(&(node, domain), &i)| {
+            .map(|(&(node, domain, perf_class), &i)| {
                 let domain_rank = rank[i];
                 rank[i] += 1;
                 ParticipantPlace {
@@ -260,6 +315,7 @@ impl Resolved {
                     domain,
                     domain_rank,
                     domain_width: width[i],
+                    perf_class,
                 }
             })
             .collect();
@@ -451,8 +507,10 @@ impl Placer {
                         members[0].place,
                     )
                 });
-            let keys: Vec<(NodeKey, DomainKey)> =
-                slice.iter().map(|p| (p.node, p.domain)).collect();
+            let keys: Vec<(NodeKey, DomainKey, PerfClass)> = slice
+                .iter()
+                .map(|p| (p.node, p.domain, p.perf_class))
+                .collect();
             let key = Key {
                 mask: parent.key.mask,
                 depth,
@@ -482,9 +540,9 @@ impl Placer {
             return self.unknown(k);
         }
         parent.derive(Derive::Prefix(k), || {
-            let keys: Vec<(NodeKey, DomainKey)> = parent.places[..k]
+            let keys: Vec<(NodeKey, DomainKey, PerfClass)> = parent.places[..k]
                 .iter()
-                .map(|p| (p.node, p.domain))
+                .map(|p| (p.node, p.domain, p.perf_class))
                 .collect();
             Resolved::from_keys(
                 Key {
@@ -610,7 +668,8 @@ impl Placer {
             used[a.place] += 1;
             cpus.push(ids[pos]);
         }
-        let keys: Vec<(NodeKey, DomainKey)> = cpus.iter().map(|&c| self.keys_of(c)).collect();
+        let keys: Vec<(NodeKey, DomainKey, PerfClass)> =
+            cpus.iter().map(|&c| self.keys_of(c)).collect();
         // Only the outermost region pins; a child selects the members its
         // parent placed and re-binds nobody.
         let pin = if key.origin.is_none() {
@@ -621,8 +680,8 @@ impl Placer {
         Resolved::from_keys(key, Some(list), &keys, Some(assigns.into()), pin)
     }
 
-    /// The node and domain of OS CPU `cpu`.
-    fn keys_of(&self, cpu: usize) -> (NodeKey, DomainKey) {
+    /// The node, domain and performance class of OS CPU `cpu`.
+    fn keys_of(&self, cpu: usize) -> (NodeKey, DomainKey, PerfClass) {
         let t = &self.topology;
         let node = t
             .numa_domains()
@@ -634,7 +693,8 @@ impl Placer {
             .iter()
             .position(|d| d.cpus().binary_search(&cpu).is_ok())
             .map_or(DomainKey::UNKNOWN, DomainKey::from_index);
-        (node, domain)
+        let perf_class = t.perf_class_of(CoreId::new(cpu));
+        (node, domain, perf_class)
     }
 
     /// The outermost region over the explicit mask `cpus` (OS ids), for

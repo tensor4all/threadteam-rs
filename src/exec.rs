@@ -15,7 +15,7 @@ use crate::pool::Pool;
 use crate::reserve::LeaderGuard;
 use crate::sched;
 use crate::split;
-use crate::team::{split_raw, spread_raw, Plan, TeamExec};
+use crate::team::{split_raw, spread_raw, Plan, TeamExec, TeamMap};
 use crate::track::Track;
 use core::fmt;
 use core::num::NonZeroUsize;
@@ -1465,7 +1465,7 @@ impl<'p> Exec<'p> {
                 } else {
                     crate::pin::NO_NODE
                 },
-                map: OnceLock::new(),
+                map: TeamMap::Owned(OnceLock::new()),
                 origin: None,
                 ws: t.ws,
             };
@@ -1508,7 +1508,7 @@ impl<'p> Exec<'p> {
                 }
                 // A scope that placed nobody itself runs on the team's
                 // placement, which the token reports.
-                let _ = team.map.set(Arc::clone(self.resolved()));
+                let _ = team.map.lock().set(Arc::clone(self.resolved()));
                 // The leader is placed whatever the scope's width: a narrower
                 // one takes its home from the team's record, as a reborrowed
                 // scope does. Left wide it ran on the CPUs its members are
@@ -1532,7 +1532,7 @@ impl<'p> Exec<'p> {
             // members (the whole-team scope that set the placement did), but the
             // leader still runs its shares here and goes home first. Its map is
             // the token's.
-            let _ = team.map.set(Arc::clone(self.resolved()));
+            let _ = team.map.lock().set(Arc::clone(self.resolved()));
             let _home = if team.size().get() > 1 {
                 crate::pin::home_pin(placement_home(t), t.owner)
             } else {
@@ -1559,7 +1559,7 @@ impl<'p> Exec<'p> {
                     track: self.track.alias(),
                     over: false,
                     lead_node: crate::pin::NO_NODE,
-                    map: OnceLock::from(map),
+                    map: TeamMap::Owned(OnceLock::from(map)),
                     origin: None,
                     ws: None,
                 }));
@@ -1584,7 +1584,7 @@ impl<'p> Exec<'p> {
             over: oversubscribed,
             // Set by `pin_scope` when it places the team.
             lead_node: crate::pin::NO_NODE,
-            map: OnceLock::new(),
+            map: TeamMap::Owned(OnceLock::new()),
             origin: None,
             ws: None,
         };
@@ -1600,7 +1600,10 @@ impl<'p> Exec<'p> {
             team.acknowledge();
         }
         // A scope that ran no pin section (pinning off, no mask) places nobody.
-        let _ = team.map.set(pool.awake.placer.unknown(team.size().get()));
+        let _ = team
+            .map
+            .lock()
+            .set(pool.awake.placer.unknown(team.size().get()));
         let _pin = pin;
         Ok(f(team))
     }
@@ -1722,7 +1725,7 @@ fn pin_scope(
     let resolved = awake
         .placer
         .root(Some(&crate::pin::mask_key(&set)), bind, team.size().get());
-    let _ = team.map.set(Arc::clone(&resolved));
+    let _ = team.map.lock().set(Arc::clone(&resolved));
     let order = match resolved.pin() {
         Pin::Cpus(cpus) => crate::pin::Placement(cpus),
         unplaced => {

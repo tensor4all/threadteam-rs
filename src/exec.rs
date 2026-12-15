@@ -7,7 +7,7 @@ use crate::cost::{
     pays_at, section_cost, width_for_by, width_for_split_by, DispatchKind, SplitCost, TransferRate,
     WidthCosts,
 };
-use crate::domain_map::{serial_map, DomainKey, ParticipantPlace, Pin, Resolved};
+use crate::domain_map::{serial_map, serial_map_ref, DomainKey, ParticipantPlace, Pin, Resolved};
 use crate::error::{Error, Refused};
 use crate::places::ProcBind;
 use crate::policy::{WaitOverride, WaitPolicy};
@@ -15,7 +15,7 @@ use crate::pool::Pool;
 use crate::reserve::LeaderGuard;
 use crate::sched;
 use crate::split;
-use crate::team::{split_raw, spread_raw, Plan, TeamExec};
+use crate::team::{split_raw, spread_raw, Plan, TeamExec, TeamMap};
 use crate::track::Track;
 use core::fmt;
 use core::num::NonZeroUsize;
@@ -147,22 +147,47 @@ pub struct Exec<'p> {
     /// for the next level for their children (threadteam-rs#88).
     proc_bind: Option<ProcBind>,
     /// The resolved placement of this region ([`Exec::places`]), looked up
-    /// on the first read (or the first `fork`). Shared by `reborrow`; emptied
-    /// by a narrowing `limit` and by `proc_bind`, which change its inputs.
-    map: OnceLock<Arc<Resolved>>,
-    /// The parent placement of a child of `fork` or `fork_sized`, and the
-    /// participants of the parent this child took; `None` at the outermost
-    /// level.
-    origin: Option<Origin>,
+    /// on the first read (or the first `fork`). Borrowed by `reborrow` so
+    /// lending a token touches no shared `Arc` reference count; reset by a
+    /// narrowing `limit` and by `proc_bind`, which change its inputs.
+    map: ExecMap<'p>,
+    /// The parent placement of a child of `fork` or `fork_sized`, borrowed from
+    /// `fork_plan`'s stack frame; `None` at the outermost level.
+    origin: Option<ExecOrigin<'p>>,
 }
 
-/// Where a child region sits in its parent's placement: the parent's resolved
-/// placement and the participants `start..start + share` the child took.
-#[derive(Clone)]
-pub(crate) struct Origin {
-    pub(crate) parent: Arc<Resolved>,
-    pub(crate) start: usize,
-    pub(crate) share: usize,
+/// Placement cache of an [`Exec`]: owned by a root token (or after `limit` /
+/// `proc_bind`), or borrowed on `reborrow` and in `fork_plan` children so hot
+/// reborrows and forks touch no shared `Arc` reference count.
+enum ExecMap<'p> {
+    Owned(OnceLock<Arc<Resolved>>),
+    Borrowed(&'p OnceLock<Arc<Resolved>>),
+}
+
+impl<'p> ExecMap<'p> {
+    const fn new() -> Self {
+        ExecMap::Owned(OnceLock::new())
+    }
+
+    fn lock(&self) -> &OnceLock<Arc<Resolved>> {
+        match self {
+            ExecMap::Owned(lock) => lock,
+            ExecMap::Borrowed(lock) => lock,
+        }
+    }
+
+    fn reborrow(&self) -> ExecMap<'_> {
+        ExecMap::Borrowed(self.lock())
+    }
+}
+
+/// Where a child region sits in its parent's placement: borrowed from
+/// `fork_plan`'s stack frame so neither `fork` nor `reborrow` clones an `Arc`.
+#[derive(Clone, Copy)]
+struct ExecOrigin<'p> {
+    parent: &'p Exec<'p>,
+    start: usize,
+    share: usize,
 }
 
 /// The reserved members a token may dispatch to; `ids.len() + 1 == budget`.
@@ -246,7 +271,7 @@ impl Exec<'static> {
             team: None,
             _leader: None,
             proc_bind: None,
-            map: OnceLock::new(),
+            map: ExecMap::new(),
             origin: None,
         }
     }
@@ -282,7 +307,7 @@ impl<'p> Exec<'p> {
             team: None,
             _leader: None,
             proc_bind: None,
-            map: OnceLock::new(),
+            map: ExecMap::new(),
             origin: None,
         })
     }
@@ -302,7 +327,7 @@ impl<'p> Exec<'p> {
             team: Some(auth),
             _leader: Some(guard),
             proc_bind: None,
-            map: OnceLock::new(),
+            map: ExecMap::new(),
             origin: None,
         }
     }
@@ -537,7 +562,7 @@ impl<'p> Exec<'p> {
         let map = if budget == self.budget {
             self.map
         } else {
-            OnceLock::new()
+            ExecMap::new()
         };
         Exec {
             budget,
@@ -577,7 +602,7 @@ impl<'p> Exec<'p> {
     pub fn proc_bind(self, proc_bind: ProcBind) -> Exec<'p> {
         Exec {
             proc_bind: Some(proc_bind),
-            map: OnceLock::new(),
+            map: ExecMap::new(),
             ..self
         }
     }
@@ -658,8 +683,11 @@ impl<'p> Exec<'p> {
     }
 
     /// This region's resolved placement, looked up once.
-    fn resolved(&self) -> &Arc<Resolved> {
-        self.map.get_or_init(|| self.resolve())
+    fn resolved(&self) -> &Resolved {
+        if self.pool.is_none() {
+            return serial_map_ref();
+        }
+        self.map.lock().get_or_init(|| self.resolve()).as_ref()
     }
 
     /// The pin of a region of one participant that runs inline on the calling
@@ -680,11 +708,11 @@ impl<'p> Exec<'p> {
         // so a `Team` token reads the CPU from the team's recorded placement,
         // whose first participant it is.
         let placed = self.team.and_then(|t| t.placement).and_then(|h| h.map());
-        let resolved = match placed {
-            Some(placed) => placed,
-            None => Arc::clone(self.resolved()),
+        let pin = match &placed {
+            Some(placed) => placed.pin(),
+            None => self.resolved().pin(),
         };
-        match resolved.pin() {
+        match pin {
             Pin::Cpus(cpus) => crate::pin::inline_pin(usize::from(*cpus.first()?)),
             _ => None,
         }
@@ -697,8 +725,8 @@ impl<'p> Exec<'p> {
             return serial_map();
         };
         let placer = &pool.awake.placer;
-        if let Some(o) = &self.origin {
-            let base = placer.child(&o.parent, o.start, o.share);
+        if let Some(o) = self.origin {
+            let base = placer.child(o.parent.resolved(), o.start, o.share);
             return if width == o.share {
                 base
             } else {
@@ -727,11 +755,15 @@ impl<'p> Exec<'p> {
     /// instead of the calling thread's, for tests that place a synthetic
     /// machine.
     #[cfg(all(test, feature = "parallel"))]
-    pub(crate) fn placed_on(self, cpus: &[usize]) -> Exec<'p> {
+    pub(crate) fn placed_on(mut self, cpus: &[usize]) -> Exec<'p> {
         if let Some(pool) = self.pool {
             let placer = &pool.awake.placer;
             let bind = self.proc_bind.unwrap_or_else(|| placer.bind(0));
-            let _ = self.map.set(placer.root_on(cpus, bind, self.budget.get()));
+            self.map = ExecMap::Owned(OnceLock::from(placer.root_on(
+                cpus,
+                bind,
+                self.budget.get(),
+            )));
         }
         self
     }
@@ -770,8 +802,8 @@ impl<'p> Exec<'p> {
             team: self.team,
             _leader: None,
             proc_bind: self.proc_bind,
-            map: self.map.clone(),
-            origin: self.origin.clone(),
+            map: self.map.reborrow(),
+            origin: self.origin,
         }
     }
 
@@ -994,12 +1026,17 @@ impl<'p> Exec<'p> {
         let _released = self.track.release();
         let next = AtomicUsize::new(0);
         let this = &self;
-        // The parent's placement, looked up here, on the region's leader, so
-        // a child resolves its own from it on whichever thread runs it.
-        let parent = self.pool.map(|_| Arc::clone(self.resolved()));
+        // For an outermost region, resolve on the calling thread while its
+        // affinity mask is `S` (children may run on worker threads with another
+        // mask). Nested children inherit from their already-resolved ancestor
+        // and stay lazy until a map accessor is read.
+        if self.pool.is_some() && self.origin.is_none() {
+            let _ = self.resolved();
+        }
         let body = |k: usize, team_ids: Option<&[usize]>| {
             let _live = this.track.task();
             let (start, share) = plan.child(k);
+            let slot_cache: OnceLock<Arc<Resolved>> = OnceLock::new();
             let child = || {
                 Exec {
                     pool: this.pool,
@@ -1036,9 +1073,9 @@ impl<'p> Exec<'p> {
                     }),
                     _leader: None,
                     proc_bind: None,
-                    map: OnceLock::new(),
-                    origin: parent.as_ref().map(|parent| Origin {
-                        parent: Arc::clone(parent),
+                    map: ExecMap::Borrowed(&slot_cache),
+                    origin: this.pool.map(|_| ExecOrigin {
+                        parent: this,
                         start,
                         share,
                     }),
@@ -1465,8 +1502,7 @@ impl<'p> Exec<'p> {
                 } else {
                     crate::pin::NO_NODE
                 },
-                map: OnceLock::new(),
-                origin: None,
+                map: TeamMap::Resolved(serial_map_ref()),
                 ws: t.ws,
             };
             // Only the root token minted by a `Team` opens a root scope; a
@@ -1496,19 +1532,27 @@ impl<'p> Exec<'p> {
                 // section and dispatches under the team's current placement. A
                 // scope that ran no section (pinning off, no CPU set) leaves the
                 // placement as it was.
-                let _pin = if t.ids.len() == t.reserved && team.size().get() > 1 {
+                let pin = if t.ids.len() == t.reserved && team.size().get() > 1 {
                     pin_scope(&mut team, t.placement, t.owner, self.proc_bind)
                 } else {
                     None
                 };
-                if _pin.is_some() {
-                    // The team was placed again: the token reports the new
-                    // placement.
-                    self.map = OnceLock::new();
-                }
+                let (_pin, pinned_map) = match pin {
+                    Some((guard, map)) => {
+                        // The team was placed again: the token reports the new
+                        // placement.
+                        self.map = ExecMap::new();
+                        (Some(guard), Some(map))
+                    }
+                    None => (None, None),
+                };
                 // A scope that placed nobody itself runs on the team's
-                // placement, which the token reports.
-                let _ = team.map.set(Arc::clone(self.resolved()));
+                // placement, which the token reports. Read before any inline
+                // pin changes the caller's mask.
+                let resolved = match pinned_map.as_deref() {
+                    Some(map) => map,
+                    None => self.resolved(),
+                };
                 // The leader is placed whatever the scope's width: a narrower
                 // one takes its home from the team's record, as a reborrowed
                 // scope does. Left wide it ran on the CPUs its members are
@@ -1526,13 +1570,16 @@ impl<'p> Exec<'p> {
                 } else {
                     None
                 };
-                return Ok(f(team));
+                return Ok(f(TeamExec {
+                    map: TeamMap::Resolved(resolved),
+                    ..team
+                }));
             }
             // A reborrow or a child of the root token: this scope places no
             // members (the whole-team scope that set the placement did), but the
             // leader still runs its shares here and goes home first. Its map is
-            // the token's.
-            let _ = team.map.set(Arc::clone(self.resolved()));
+            // the token's. Read before any inline pin changes the caller's mask.
+            let resolved = self.resolved();
             let _home = if team.size().get() > 1 {
                 crate::pin::home_pin(placement_home(t), t.owner)
             } else {
@@ -1543,14 +1590,17 @@ impl<'p> Exec<'p> {
             } else {
                 None
             };
-            return Ok(f(team));
+            return Ok(f(TeamExec {
+                map: TeamMap::Resolved(resolved),
+                ..team
+            }));
         }
         let pool = match self.pool {
             Some(pool) if self.budget.get() > 1 => pool,
             _ => {
                 let policy = self.pool.map_or(WaitPolicy::DEFAULT, Pool::wait_policy);
                 // The map is read before the pin, from the caller's own mask.
-                let map = Arc::clone(self.resolved());
+                let resolved = self.resolved();
                 let _pin = self.inline_pin();
                 return Ok(f(TeamExec {
                     awake: None,
@@ -1559,8 +1609,7 @@ impl<'p> Exec<'p> {
                     track: self.track.alias(),
                     over: false,
                     lead_node: crate::pin::NO_NODE,
-                    map: OnceLock::from(map),
-                    origin: None,
+                    map: TeamMap::Resolved(resolved),
                     ws: None,
                 }));
             }
@@ -1584,8 +1633,7 @@ impl<'p> Exec<'p> {
             over: oversubscribed,
             // Set by `pin_scope` when it places the team.
             lead_node: crate::pin::NO_NODE,
-            map: OnceLock::new(),
-            origin: None,
+            map: TeamMap::Resolved(serial_map_ref()),
             ws: None,
         };
         // The pin (or unpin) section is also the acknowledgement; without
@@ -1596,13 +1644,18 @@ impl<'p> Exec<'p> {
         } else {
             None
         };
-        if pin.is_none() {
-            team.acknowledge();
-        }
-        // A scope that ran no pin section (pinning off, no mask) places nobody.
-        let _ = team.map.set(pool.awake.placer.unknown(team.size().get()));
-        let _pin = pin;
-        Ok(f(team))
+        let (_pin, resolved) = match pin {
+            Some((guard, map)) => (Some(guard), map),
+            None => {
+                team.acknowledge();
+                // A scope that ran no pin section (pinning off, no mask) places nobody.
+                (None, pool.awake.placer.unknown(team.size().get()))
+            }
+        };
+        Ok(f(TeamExec {
+            map: TeamMap::Resolved(&resolved),
+            ..team
+        }))
     }
 
     /// Root id of this token in the [`ledger`](crate::ledger), if it has one.
@@ -1682,7 +1735,7 @@ fn pin_scope(
     placement: Option<&crate::pin::TeamHome>,
     owner: crate::pin::Owner,
     clause: Option<ProcBind>,
-) -> Option<ScopePin> {
+) -> Option<(ScopePin, Arc<Resolved>)> {
     // The region's own `proc_bind` clause, else the pool's first entry. A
     // clause that pins pins even on a pool whose first entry is `Unpinned`.
     let awake = team
@@ -1722,7 +1775,6 @@ fn pin_scope(
     let resolved = awake
         .placer
         .root(Some(&crate::pin::mask_key(&set)), bind, team.size().get());
-    let _ = team.map.set(Arc::clone(&resolved));
     let order = match resolved.pin() {
         Pin::Cpus(cpus) => crate::pin::Placement(cpus),
         unplaced => {
@@ -1741,7 +1793,7 @@ fn pin_scope(
                 placement.set(None);
             }
             team.unpin_section();
-            return Some(ScopePin(None));
+            return Some((ScopePin(None), resolved));
         }
     };
     // The leader's pin belongs to the token, not to the scope: it is either
@@ -1762,7 +1814,7 @@ fn pin_scope(
             .map_or(crate::pin::NO_NODE, crate::pin::node_of);
     }
     team.pin_section(&order);
-    Some(ScopePin(leader))
+    Some((ScopePin(leader), resolved))
 }
 
 /// The placement a team token dispatches under: the [`Team`](crate::Team)'s

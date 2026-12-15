@@ -44,7 +44,7 @@ fn placed<R>(
     f: impl FnOnce(TeamExec<'_>) -> R,
 ) -> R {
     team.exec(width)
-        .team(|t| f(t.placed_on(cpus, bind)))
+        .team(|t| t.with_placed_on(cpus, bind, f))
         .unwrap()
 }
 
@@ -140,45 +140,46 @@ fn cold_grow_is_once_on_each_users_own_thread_and_warm_calls_neither_grow_nor_di
     let mut seen_cold = Vec::new();
     team.exec(4)
         .team(|t| {
-            let mut t = t.placed_on(&CPUS16, ProcBind::Spread);
-            let (seen, dispatches, entries) = run(&mut t);
-            assert_eq!(seen.len(), 4);
-            let domains: Vec<_> = {
-                let mut d: Vec<_> = seen.iter().map(|s| s.4).collect();
-                d.dedup();
-                d
-            };
-            // Four slots and one panel per domain, each grown once.
-            assert_eq!(entries, 4 + t.domains().len());
-            assert_eq!(dispatches, 3, "one section, three dispatched members");
-            let log: HashMap<usize, ThreadId> =
-                grown(&team).into_iter().map(|(t, p)| (p, t)).collect();
-            for (tid, scratch, panel, rank, _) in &seen {
-                assert_eq!(log[scratch], *tid, "a slot is grown by its own participant");
-                if *rank == 0 {
-                    assert_eq!(log[panel], *tid, "a panel by its domain's rank 0");
-                }
-            }
-            // Members of one domain share the panel; domains have their own.
-            for a in &seen {
-                for b in &seen {
-                    assert_eq!(a.2 == b.2, a.4 == b.4);
-                    assert!(a.1 == b.1 || a.1.abs_diff(b.1) >= MIB, "slots overlap");
-                    if a.1 != b.1 {
-                        assert!(a.1.abs_diff(b.1) >= MIB);
+            t.with_placed_on(&CPUS16, ProcBind::Spread, |mut t| {
+                let (seen, dispatches, entries) = run(&mut t);
+                assert_eq!(seen.len(), 4);
+                let domains: Vec<_> = {
+                    let mut d: Vec<_> = seen.iter().map(|s| s.4).collect();
+                    d.dedup();
+                    d
+                };
+                // Four slots and one panel per domain, each grown once.
+                assert_eq!(entries, 4 + t.domains().len());
+                assert_eq!(dispatches, 3, "one section, three dispatched members");
+                let log: HashMap<usize, ThreadId> =
+                    grown(&team).into_iter().map(|(t, p)| (p, t)).collect();
+                for (tid, scratch, panel, rank, _) in &seen {
+                    assert_eq!(log[scratch], *tid, "a slot is grown by its own participant");
+                    if *rank == 0 {
+                        assert_eq!(log[panel], *tid, "a panel by its domain's rank 0");
                     }
                 }
-            }
-            assert!(!domains.is_empty());
-            seen_cold = seen;
-            // Warm: same scratch, no grow, one dispatch.
-            let (seen, dispatches, entries_now) = run(&mut t);
-            assert_eq!(entries_now, entries);
-            assert_eq!(dispatches, 3);
-            assert_eq!(
-                seen.iter().map(|s| (s.1, s.2)).collect::<Vec<_>>(),
-                seen_cold.iter().map(|s| (s.1, s.2)).collect::<Vec<_>>()
-            );
+                // Members of one domain share the panel; domains have their own.
+                for a in &seen {
+                    for b in &seen {
+                        assert_eq!(a.2 == b.2, a.4 == b.4);
+                        assert!(a.1 == b.1 || a.1.abs_diff(b.1) >= MIB, "slots overlap");
+                        if a.1 != b.1 {
+                            assert!(a.1.abs_diff(b.1) >= MIB);
+                        }
+                    }
+                }
+                assert!(!domains.is_empty());
+                seen_cold = seen;
+                // Warm: same scratch, no grow, one dispatch.
+                let (seen, dispatches, entries_now) = run(&mut t);
+                assert_eq!(entries_now, entries);
+                assert_eq!(dispatches, 3);
+                assert_eq!(
+                    seen.iter().map(|s| (s.1, s.2)).collect::<Vec<_>>(),
+                    seen_cold.iter().map(|s| (s.1, s.2)).collect::<Vec<_>>()
+                );
+            });
         })
         .unwrap();
     let stats = team.workspace_stats();

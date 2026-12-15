@@ -872,10 +872,10 @@ impl<'a> WorkspaceReservation<'a> {
     where
         F: Fn(&Participant<'_>, &mut Workspace<'_>) + Sync,
     {
-        let map = self.team.resolved_arc();
+        let map = self.team.resolved();
         let ws = self.ws;
         let ids = self.team.ids;
-        let geo = Self::geometry(&ws, ids, &map)
+        let geo = Self::geometry(&ws, ids, map)
             .ok_or(WorkspaceError::InvalidRequest("nesting too deep"))?;
         let (member, domain, member_size, grow) =
             (self.member, self.domain, self.member_size, self.grow);
@@ -948,8 +948,8 @@ impl<'a> WorkspaceReservation<'a> {
 
 impl Drop for WorkspaceReservation<'_> {
     fn drop(&mut self) {
-        let map = self.team.resolved_arc();
-        if let Some(geo) = Self::geometry(&self.ws, self.team.ids, &map) {
+        let map = self.team.resolved();
+        if let Some(geo) = Self::geometry(&self.ws, self.team.ids, map) {
             geo.each(0, self.domain.map(|_| 0), |e, _| {
                 e.busy.store(false, Ordering::Release);
             });
@@ -1016,8 +1016,8 @@ impl TeamExec<'_> {
         };
         let member = round(req.per_member)?;
         let domain = req.per_domain.map(round).transpose()?;
-        let map = self.resolved_arc();
-        let geo = WorkspaceReservation::geometry(&ws, self.ids, &map)
+        let map = self.resolved();
+        let geo = WorkspaceReservation::geometry(&ws, self.ids, map)
             .ok_or(invalid("nesting too deep"))?;
         let grow = ws.store.acquire(&geo, member, domain)?;
         Ok(WorkspaceReservation {

@@ -286,17 +286,19 @@ mod inheritance {
         exec.team(|team| {
             // The scope reports the placement over the injected machine, not
             // over this host's mask, which its root scope pinned.
-            let team = match on {
-                Some(bind) => team.placed_on(&CPUS16, bind),
-                None => team,
+            let run = |team: crate::TeamExec<'_>| {
+                team.split(sizes, |i, child| {
+                    let doms = (0..child.size().get())
+                        .map(|p| child.place(p).map_or(DomainKey::UNKNOWN, |x| x.domain))
+                        .collect();
+                    out.lock().unwrap().push((i, child.inherited(), doms));
+                })
+                .unwrap();
             };
-            team.split(sizes, |i, child| {
-                let doms = (0..child.size().get())
-                    .map(|p| child.place(p).map_or(DomainKey::UNKNOWN, |x| x.domain))
-                    .collect();
-                out.lock().unwrap().push((i, child.inherited(), doms));
-            })
-            .unwrap();
+            match on {
+                Some(bind) => team.with_placed_on(&CPUS16, bind, run),
+                None => run(team),
+            }
         })
         .unwrap();
         let mut v = out.into_inner().unwrap();
@@ -521,14 +523,15 @@ mod inheritance {
         Exec::new(&pool, 8)
             .unwrap()
             .team(|team| {
-                let team = team.placed_on(&CPUS16, ProcBind::Auto);
-                team.split(&[4, 4], |i, child| {
-                    let doms = child.domains().to_vec();
-                    let widths: Vec<usize> =
-                        child.places().iter().map(|p| p.domain_width).collect();
-                    split.lock().unwrap().push((i, doms, widths));
-                })
-                .unwrap();
+                team.with_placed_on(&CPUS16, ProcBind::Auto, |team| {
+                    team.split(&[4, 4], |i, child| {
+                        let doms = child.domains().to_vec();
+                        let widths: Vec<usize> =
+                            child.places().iter().map(|p| p.domain_width).collect();
+                        split.lock().unwrap().push((i, doms, widths));
+                    })
+                    .unwrap();
+                });
             })
             .unwrap();
         let mut split = split.into_inner().unwrap();
@@ -537,5 +540,213 @@ mod inheritance {
         assert_eq!(split[0].2, vec![2, 2, 2, 2]);
         assert_eq!(split[1].1, root_domains[2..4]);
         assert_eq!(split[1].2, vec![2, 2, 2, 2]);
+    }
+
+    #[test]
+    #[cfg(not(feature = "ledger"))]
+    fn team_exec_has_no_drop_glue() {
+        assert!(!core::mem::needs_drop::<crate::TeamExec<'_>>());
+    }
+
+    /// `TeamExec::reborrow` and `TeamExec::split` / `fork` borrow placement
+    /// state rather than cloning a shared `Arc` (threadteam-rs#120).
+    #[test]
+    fn team_reborrow_and_split_do_not_touch_resolved_refcount() {
+        use std::sync::Arc;
+
+        let pool = pool(
+            xeon_snc2(),
+            &[Places::NumaDomains, Places::Threads],
+            &[ProcBind::Auto, ProcBind::Auto],
+        );
+        let root = pool.awake.placer.root_on(&CPUS16, ProcBind::Spread, 4);
+        // Pre-warm the two child entries so `child.places()` hits the cache
+        // without racing on `root.derived` during the count check.
+        let kid_arcs = [
+            pool.awake.placer.child(&root, 0, 2),
+            pool.awake.placer.child(&root, 2, 2),
+        ];
+        Exec::new(&pool, 4)
+            .unwrap()
+            .team(|team| {
+                team.with_placed_on(&CPUS16, ProcBind::Spread, |mut team| {
+                    // `root` is held by: placer.maps, our local `root`, and
+                    // `with_placed_on`'s stack frame.
+                    let base = Arc::strong_count(&root);
+                    let r = team.reborrow();
+                    assert_eq!(Arc::strong_count(&root), base);
+                    drop(r);
+                    assert_eq!(Arc::strong_count(&root), base);
+
+                    team.reborrow()
+                        .split(&[2, 2], |c, mut child| {
+                            // Entering `split`, reborrowing, and nesting `split`
+                            // must never touch `root`'s reference count.
+                            assert_eq!(Arc::strong_count(&root), base);
+                            for _ in 0..32 {
+                                let r = child.reborrow();
+                                assert_eq!(Arc::strong_count(&root), base);
+                                drop(r);
+                            }
+                            child
+                                .reborrow()
+                                .split(&[1, 1], |_, mut gc| {
+                                    assert_eq!(Arc::strong_count(&root), base);
+                                    let r = gc.reborrow();
+                                    assert_eq!(Arc::strong_count(&root), base);
+                                    drop(r);
+                                })
+                                .unwrap();
+                            assert_eq!(Arc::strong_count(&root), base);
+
+                            // Reading `places()` through a reborrow populates
+                            // the child's stack cache once; subsequent
+                            // reborrows and reads touch no reference count.
+                            let kid = &kid_arcs[c];
+                            let kid_before = Arc::strong_count(kid);
+                            {
+                                let r = child.reborrow();
+                                assert_eq!(r.places().len(), 2);
+                                assert_eq!(Arc::strong_count(kid), kid_before + 1);
+                            }
+                            // The cache lives on `split_plan`'s child frame,
+                            // not in the dropped reborrow.
+                            assert_eq!(Arc::strong_count(kid), kid_before + 1);
+                            for _ in 0..16 {
+                                let r = child.reborrow();
+                                assert_eq!(r.places().len(), 2);
+                                assert_eq!(Arc::strong_count(kid), kid_before + 1);
+                            }
+                            assert_eq!(Arc::strong_count(&root), base);
+                        })
+                        .unwrap();
+                    assert_eq!(Arc::strong_count(&root), base);
+                });
+            })
+            .unwrap();
+    }
+
+    /// A nested `TeamExec::split` whose intermediate child never read
+    /// `places()` still resolves lazily and reports the exact inherited levels
+    /// when grandchildren read concurrently.
+    #[test]
+    fn team_nested_split_resolves_lazily_under_concurrent_grandchildren() {
+        let pool = Pool::builder()
+            .threads(4)
+            .acquire_timeout(std::time::Duration::from_secs(10))
+            .topology(xeon_snc2())
+            .places(&[Places::NumaDomains, Places::Threads])
+            .proc_bind(&[ProcBind::Spread, ProcBind::Close])
+            .build()
+            .unwrap();
+        let root_domains: Vec<DomainKey> = pool
+            .awake
+            .placer
+            .root_on(&CPUS16, ProcBind::Spread, 4)
+            .places()
+            .iter()
+            .map(|p| p.domain)
+            .collect();
+        let seen = Mutex::new(Vec::new());
+        Exec::new(&pool, 4)
+            .unwrap()
+            .team(|team| {
+                team.with_placed_on(&CPUS16, ProcBind::Spread, |team| {
+                    team.split(&[2, 2], |c1, child| {
+                        // Do not touch `child.places()` before splitting again.
+                        child
+                            .split(&[1, 1], |c2, gc| {
+                                let dom = gc.place(0).unwrap().domain;
+                                let inh = gc.inherited();
+                                seen.lock().unwrap().push((c1, c2, dom, inh));
+                            })
+                            .unwrap();
+                    })
+                    .unwrap();
+                });
+            })
+            .unwrap();
+        let mut seen = seen.into_inner().unwrap();
+        seen.sort_by_key(|x| (x.0, x.1));
+        assert_eq!(seen.len(), 4);
+        for (idx, (c1, c2, dom, inh)) in seen.into_iter().enumerate() {
+            assert_eq!(c1 * 2 + c2, idx);
+            assert_eq!(dom, root_domains[idx]);
+            assert_eq!(inh.map(|(depth, _, _)| depth), Some(2));
+        }
+    }
+
+    /// `Exec::reborrow` and `Exec::fork` / `fork_sized` borrow placement state
+    /// rather than cloning a shared `Arc` (threadteam-rs#120).
+    #[test]
+    fn exec_reborrow_and_fork_do_not_touch_resolved_refcount() {
+        use std::sync::Arc;
+
+        let pool = pool(
+            xeon_snc2(),
+            &[Places::NumaDomains, Places::Threads],
+            &[ProcBind::Auto, ProcBind::Auto],
+        );
+        let root = pool.awake.placer.root_on(&CPUS16, ProcBind::Spread, 4);
+        let kid_arcs = [
+            pool.awake.placer.child(&root, 0, 2),
+            pool.awake.placer.child(&root, 2, 2),
+        ];
+        let mut exec = Exec::new(&pool, 4)
+            .unwrap()
+            .proc_bind(ProcBind::Spread)
+            .placed_on(&CPUS16);
+        let base = Arc::strong_count(&root);
+        let r = exec.reborrow();
+        assert_eq!(Arc::strong_count(&root), base);
+        drop(r);
+        assert_eq!(Arc::strong_count(&root), base);
+
+        exec.reborrow()
+            .fork_sized(&[2, 2], |c, mut child| {
+                assert_eq!(Arc::strong_count(&root), base);
+                for _ in 0..32 {
+                    let r = child.reborrow();
+                    assert_eq!(Arc::strong_count(&root), base);
+                    drop(r);
+                }
+                child
+                    .reborrow()
+                    .fork_sized(&[1, 1], |_, mut gc| {
+                        assert_eq!(Arc::strong_count(&root), base);
+                        let r = gc.reborrow();
+                        assert_eq!(Arc::strong_count(&root), base);
+                        drop(r);
+                    })
+                    .unwrap();
+                assert_eq!(Arc::strong_count(&root), base);
+
+                let kid = &kid_arcs[c];
+                let kid_before = Arc::strong_count(kid);
+                {
+                    let r = child.reborrow();
+                    assert_eq!(r.places().len(), 2);
+                    assert_eq!(Arc::strong_count(kid), kid_before + 1);
+                }
+                assert_eq!(Arc::strong_count(kid), kid_before + 1);
+                for _ in 0..16 {
+                    let r = child.reborrow();
+                    assert_eq!(r.places().len(), 2);
+                    assert_eq!(Arc::strong_count(kid), kid_before + 1);
+                }
+            })
+            .unwrap();
+        assert_eq!(Arc::strong_count(&root), base);
+
+        // `jobs > tasks`: the work-stealing loop reuses each task's slot cache
+        // and never touches `root`'s reference count.
+        exec.reborrow().fork(8, |_, mut child| {
+            let r = child.reborrow();
+            assert_eq!(Arc::strong_count(&root), base);
+            drop(r);
+        });
+        assert_eq!(Arc::strong_count(&root), base);
+        drop(exec);
+        assert_eq!(Arc::strong_count(&root), base - 1);
     }
 }

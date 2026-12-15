@@ -279,7 +279,7 @@ impl Resolved {
     /// by `make` and kept.
     fn derive(&self, how: Derive, make: impl FnOnce() -> Resolved) -> Arc<Resolved> {
         if let Some(hit) = find(&self.derived, |(d, _)| *d == how) {
-            return Arc::clone(&hit.1);
+            return hit.1;
         }
         let made = Arc::new(make());
         let mut derived = self.derived.write().unwrap_or_else(PoisonError::into_inner);
@@ -306,9 +306,9 @@ fn find<T: Clone>(cache: &RwLock<Vec<T>>, hit: impl Fn(&T) -> bool) -> Option<T>
 
 /// The map of a region with no pool (a serial token, a scope without a
 /// pool): one participant, placed nowhere. Allocated once per process.
-pub(crate) fn serial_map() -> Arc<Resolved> {
+fn serial_arc() -> &'static Arc<Resolved> {
     static SERIAL: OnceLock<Arc<Resolved>> = OnceLock::new();
-    Arc::clone(SERIAL.get_or_init(|| {
+    SERIAL.get_or_init(|| {
         Arc::new(Resolved::unknown(
             Key {
                 mask: MaskKey::EMPTY,
@@ -320,7 +320,18 @@ pub(crate) fn serial_map() -> Arc<Resolved> {
             None,
             Pin::Unpinned,
         ))
-    }))
+    })
+}
+
+/// The map of a region with no pool as an owned `Arc`.
+pub(crate) fn serial_map() -> Arc<Resolved> {
+    Arc::clone(serial_arc())
+}
+
+/// The map of a region with no pool, borrowed without touching any reference
+/// count.
+pub(crate) fn serial_map_ref() -> &'static Resolved {
+    serial_arc().as_ref()
 }
 
 /// A cached place list: the entry of `places`, the mask, and the list.

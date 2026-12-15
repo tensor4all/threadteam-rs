@@ -7,7 +7,6 @@ use crate::cost::{
 };
 use crate::domain_map::{serial_map, DomainKey, ParticipantPlace, Resolved};
 use crate::error::Error;
-use crate::exec::Origin;
 use crate::policy::{WaitOverride, WaitPolicy};
 use crate::split;
 use crate::track::Track;
@@ -211,15 +210,62 @@ pub struct TeamExec<'team> {
     /// for a split child. Fixed for the authority's life, during which no
     /// whole-team scope of the same team can run.
     pub(crate) lead_node: u16,
-    /// The resolved placement of this scope ([`TeamExec::places`]): set when
-    /// the scope opens (what its root scope pinned, or the token's), looked
-    /// up on the first read for a child of `split` or `fork`.
-    pub(crate) map: OnceLock<Arc<Resolved>>,
-    /// The parent placement of a child of `split` or `fork`, and the
-    /// participants it took; `None` for a scope.
-    pub(crate) origin: Option<Origin>,
+    /// The placement state of this scope ([`TeamExec::places`]), borrowed for
+    /// `'team` so [`reborrow`](Self::reborrow) and [`split`](Self::split) copy
+    /// a reference without touching any shared `Arc` reference count.
+    pub(crate) map: TeamMap<'team>,
     /// The team's workspace, for a scope that belongs to a [`Team`](crate::Team).
     pub(crate) ws: Option<crate::workspace::WsCtx<'team>>,
+}
+
+/// Borrowed placement state of a [`TeamExec`].
+///
+/// Root scopes borrow the `Resolved` held on the scope frame; children of
+/// [`TeamExec::split`] / [`TeamExec::fork`] borrow a per-child [`ChildMap`] on
+/// `split_plan`'s child stack frame and populate its `OnceLock` only on the
+/// first read of a map accessor. `TeamMap` is `Copy` and has no drop glue, so
+/// `reborrow` is a plain copy and `split` touches no shared reference count
+/// (threadteam-rs#120).
+#[derive(Clone, Copy)]
+pub(crate) enum TeamMap<'team> {
+    /// Already resolved, owned by an enclosing scope or parent stack frame.
+    Resolved(&'team Resolved),
+    /// Lazy child placement, owned on `split_plan`'s child stack frame.
+    Child(&'team ChildMap<'team>),
+}
+
+/// Per-child lazy placement node held on `split_plan`'s child stack frame.
+pub(crate) struct ChildMap<'a> {
+    parent: &'a TeamMap<'a>,
+    start: usize,
+    share: usize,
+    cache: OnceLock<Arc<Resolved>>,
+}
+
+impl<'team> TeamMap<'team> {
+    pub(crate) fn resolve(self, awake: Option<&Awake>) -> &'team Resolved {
+        match self {
+            TeamMap::Resolved(r) => r,
+            TeamMap::Child(c) => c
+                .cache
+                .get_or_init(|| match awake {
+                    Some(awake) => {
+                        awake
+                            .placer
+                            .child(c.parent.resolve(Some(awake)), c.start, c.share)
+                    }
+                    None => serial_map(),
+                })
+                .as_ref(),
+        }
+    }
+
+    fn try_resolved(self) -> Option<&'team Resolved> {
+        match self {
+            TeamMap::Resolved(r) => Some(r),
+            TeamMap::Child(c) => c.cache.get().map(Arc::as_ref),
+        }
+    }
 }
 
 /// How the members of a split are divided.
@@ -390,8 +436,7 @@ impl<'team> TeamExec<'team> {
             track: self.track.alias(),
             over: self.over,
             lead_node: self.lead_node,
-            map: self.map.clone(),
-            origin: self.origin.clone(),
+            map: self.map,
             ws: self.ws,
         }
     }
@@ -721,32 +766,29 @@ impl<'team> TeamExec<'team> {
         self.resolved().domain_index(p)
     }
 
-    /// This scope's resolved placement.
-    pub(crate) fn resolved(&self) -> &Arc<Resolved> {
-        self.map.get_or_init(|| match (self.awake, &self.origin) {
-            (Some(awake), Some(o)) => awake.placer.child(&o.parent, o.start, o.share),
-            (Some(awake), None) => awake.placer.unknown(self.size().get()),
-            (None, _) => serial_map(),
-        })
+    /// This scope's resolved placement, borrowed for `'team` without holding a
+    /// borrow on `self`.
+    pub(crate) fn resolved(&self) -> &'team Resolved {
+        self.map.resolve(self.awake)
     }
 
-    /// A handle on the resolved placement that does not borrow the scope.
-    pub(crate) fn resolved_arc(&self) -> Arc<Resolved> {
-        Arc::clone(self.resolved())
-    }
-
-    /// This scope, reporting the outermost placement over the explicit mask
-    /// `cpus` (OS ids) instead of what its root scope pinned, for tests that
-    /// place a synthetic machine.
+    /// Runs `f` with this scope reporting the outermost placement over the
+    /// explicit mask `cpus` (OS ids) instead of what its root scope pinned,
+    /// for tests that place a synthetic machine.
     #[cfg(all(test, feature = "parallel"))]
-    pub(crate) fn placed_on(self, cpus: &[usize], bind: crate::ProcBind) -> TeamExec<'team> {
+    pub(crate) fn with_placed_on<R>(
+        self,
+        cpus: &[usize],
+        bind: crate::ProcBind,
+        f: impl FnOnce(TeamExec<'_>) -> R,
+    ) -> R {
         let awake = self.awake.expect("a pooled scope");
         let size = self.size().get();
-        TeamExec {
-            map: OnceLock::from(awake.placer.root_on(cpus, bind, size)),
-            origin: None,
+        let resolved = awake.placer.root_on(cpus, bind, size);
+        f(TeamExec {
+            map: TeamMap::Resolved(&resolved),
             ..self
-        }
+        })
     }
 
     /// The nesting level, partition and parent place this scope's region
@@ -764,21 +806,36 @@ impl<'team> TeamExec<'team> {
         let _released = track.release();
         let (awake, ids, policy, over) = (self.awake, self.ids, self.policy, self.over);
         let (lead_node, ws) = (self.lead_node, self.ws);
-        // The parent's placement, looked up here, on the scope's leader.
-        let parent = self.awake.map(|_| Arc::clone(self.resolved()));
+        // Flatten one hop if `self` already resolved its placement; otherwise
+        // stay lazy so nested splits that never read `places()` touch neither
+        // `Placer` nor any `Arc` reference count.
+        let parent_map = match self.map.try_resolved() {
+            Some(r) => TeamMap::Resolved(r),
+            None => self.map,
+        };
         split_raw(awake, ids, plan, over, |c, child_ids| {
             let _live = track.task();
+            let (start, share) = plan.child(c);
             // Child `c > 0` is led by slot `ids[start - 1]` (`split_raw`); its
             // node is read only with a multi-node term.
             let lead_node = match (c, awake) {
                 (0, _) | (_, None) => lead_node,
                 (_, Some(awake)) if !awake.multi_node() => crate::pin::NO_NODE,
-                (_, Some(awake)) => plan
-                    .child(c)
-                    .0
+                (_, Some(awake)) => start
                     .checked_sub(1)
                     .and_then(|lead| ids.get(lead))
                     .map_or(crate::pin::NO_NODE, |&id| awake.node(id)),
+            };
+            let child_map = ChildMap {
+                parent: &parent_map,
+                start,
+                share,
+                cache: OnceLock::new(),
+            };
+            let map = if awake.is_some() {
+                TeamMap::Child(&child_map)
+            } else {
+                parent_map
             };
             let child = TeamExec {
                 awake,
@@ -787,18 +844,10 @@ impl<'team> TeamExec<'team> {
                 track: track.child(),
                 over,
                 lead_node,
-                map: OnceLock::new(),
-                origin: parent.as_ref().map(|parent| {
-                    let (start, share) = plan.child(c);
-                    Origin {
-                        parent: Arc::clone(parent),
-                        start,
-                        share,
-                    }
-                }),
+                map,
                 // Child `c > 0` is led by slot `ids[start - 1]`.
                 ws: ws.map(|w| crate::workspace::WsCtx {
-                    lead_uid: match plan.child(c).0.checked_sub(1) {
+                    lead_uid: match start.checked_sub(1) {
                         Some(lead) if c > 0 => ids.get(lead).map_or(w.lead_uid, |&id| id + 1),
                         _ => w.lead_uid,
                     },

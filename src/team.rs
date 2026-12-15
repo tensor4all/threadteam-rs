@@ -7,7 +7,6 @@ use crate::cost::{
 };
 use crate::domain_map::{serial_map, DomainKey, ParticipantPlace, Resolved};
 use crate::error::Error;
-use crate::exec::Origin;
 use crate::policy::{WaitOverride, WaitPolicy};
 use crate::split;
 use crate::track::Track;
@@ -214,12 +213,33 @@ pub struct TeamExec<'team> {
     /// The resolved placement of this scope ([`TeamExec::places`]): set when
     /// the scope opens (what its root scope pinned, or the token's), looked
     /// up on the first read for a child of `split` or `fork`.
-    pub(crate) map: OnceLock<Arc<Resolved>>,
+    pub(crate) map: TeamMap<'team>,
     /// The parent placement of a child of `split` or `fork`, and the
     /// participants it took; `None` for a scope.
-    pub(crate) origin: Option<Origin>,
+    pub(crate) origin: Option<TeamOrigin<'team>>,
     /// The team's workspace, for a scope that belongs to a [`Team`](crate::Team).
     pub(crate) ws: Option<crate::workspace::WsCtx<'team>>,
+}
+
+pub(crate) enum TeamMap<'team> {
+    Owned(OnceLock<Arc<Resolved>>),
+    Borrowed(&'team OnceLock<Arc<Resolved>>),
+}
+
+impl TeamMap<'_> {
+    pub(crate) fn lock(&self) -> &OnceLock<Arc<Resolved>> {
+        match self {
+            Self::Owned(lock) => lock,
+            Self::Borrowed(lock) => lock,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TeamOrigin<'team> {
+    parent: &'team Resolved,
+    start: usize,
+    share: usize,
 }
 
 /// How the members of a split are divided.
@@ -390,8 +410,8 @@ impl<'team> TeamExec<'team> {
             track: self.track.alias(),
             over: self.over,
             lead_node: self.lead_node,
-            map: self.map.clone(),
-            origin: self.origin.clone(),
+            map: TeamMap::Borrowed(self.map.lock()),
+            origin: self.origin,
             ws: self.ws,
         }
     }
@@ -723,11 +743,13 @@ impl<'team> TeamExec<'team> {
 
     /// This scope's resolved placement.
     pub(crate) fn resolved(&self) -> &Arc<Resolved> {
-        self.map.get_or_init(|| match (self.awake, &self.origin) {
-            (Some(awake), Some(o)) => awake.placer.child(&o.parent, o.start, o.share),
-            (Some(awake), None) => awake.placer.unknown(self.size().get()),
-            (None, _) => serial_map(),
-        })
+        self.map
+            .lock()
+            .get_or_init(|| match (self.awake, self.origin) {
+                (Some(awake), Some(o)) => awake.placer.child(o.parent, o.start, o.share),
+                (Some(awake), None) => awake.placer.unknown(self.size().get()),
+                (None, _) => serial_map(),
+            })
     }
 
     /// A handle on the resolved placement that does not borrow the scope.
@@ -743,7 +765,7 @@ impl<'team> TeamExec<'team> {
         let awake = self.awake.expect("a pooled scope");
         let size = self.size().get();
         TeamExec {
-            map: OnceLock::from(awake.placer.root_on(cpus, bind, size)),
+            map: TeamMap::Owned(OnceLock::from(awake.placer.root_on(cpus, bind, size))),
             origin: None,
             ..self
         }
@@ -765,7 +787,7 @@ impl<'team> TeamExec<'team> {
         let (awake, ids, policy, over) = (self.awake, self.ids, self.policy, self.over);
         let (lead_node, ws) = (self.lead_node, self.ws);
         // The parent's placement, looked up here, on the scope's leader.
-        let parent = self.awake.map(|_| Arc::clone(self.resolved()));
+        let parent = self.awake.map(|_| self.resolved().as_ref());
         split_raw(awake, ids, plan, over, |c, child_ids| {
             let _live = track.task();
             // Child `c > 0` is led by slot `ids[start - 1]` (`split_raw`); its
@@ -787,11 +809,11 @@ impl<'team> TeamExec<'team> {
                 track: track.child(),
                 over,
                 lead_node,
-                map: OnceLock::new(),
-                origin: parent.as_ref().map(|parent| {
+                map: TeamMap::Owned(OnceLock::new()),
+                origin: parent.map(|parent| {
                     let (start, share) = plan.child(c);
-                    Origin {
-                        parent: Arc::clone(parent),
+                    TeamOrigin {
+                        parent,
                         start,
                         share,
                     }

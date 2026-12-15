@@ -1593,7 +1593,11 @@ impl<'p> Exec<'p> {
         if let Some(t) = self.team {
             // A scope of two or more participants hands the team over: that is
             // this root's parallel use. A scope of one stays inline.
-            let t = if t.ids.is_empty() { t } else { self.activate(t) };
+            let t = if t.ids.is_empty() {
+                t
+            } else {
+                self.activate(t)
+            };
             // Carried members: the (sub)team is available without acquisition.
             let mut team = TeamExec {
                 awake: Some(t.awake),

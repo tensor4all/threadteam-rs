@@ -802,14 +802,22 @@ fn an_exclusive_token_holds_its_pin_from_its_first_parallel_entry() {
             let _ = exec.reborrow().broadcast(|_i| {});
             assert_eq!(own_cpus(), home, "the leader stays home");
         }
-        assert_eq!(crate::pin::leader_pins() - before, 1, "one pin for the token");
+        assert_eq!(
+            crate::pin::leader_pins() - before,
+            1,
+            "one pin for the token"
+        );
     }
     assert_eq!(own_cpus(), set, "the token gives the caller its set back");
     let inline = crate::pin::leader_pins();
     for _ in 0..4 {
         team.exec_mut(width).fork(1, |_, _| {});
     }
-    assert_eq!(crate::pin::leader_pins(), inline, "inline tokens pin nothing");
+    assert_eq!(
+        crate::pin::leader_pins(),
+        inline,
+        "inline tokens pin nothing"
+    );
     assert_eq!(own_cpus(), set);
     // Unwinding out of a parallel entry still gives the set back.
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

@@ -59,7 +59,10 @@ fn inline_life(team: &mut Team, budget: usize) -> Option<usize> {
     let _ = exec.dispatch_cost(n(2));
     let _ = exec.pays(Duration::from_nanos(1), 1, n(2));
     assert!(!exec.may_pay(Duration::from_nanos(1), 1));
-    assert_eq!(exec.width_for(Duration::from_nanos(1), 1), NonZeroUsize::MIN);
+    assert_eq!(
+        exec.width_for(Duration::from_nanos(1), 1),
+        NonZeroUsize::MIN
+    );
     let _ = exec.width_for(Duration::from_secs(1), 1); // a full scan prices only
     let _ = exec.width_for_split(SplitCost {
         estimate: Duration::from_secs(1),
@@ -72,7 +75,8 @@ fn inline_life(team: &mut Team, budget: usize) -> Option<usize> {
     assert!(!exec.domains().is_empty());
     // Zero work and a refusal.
     exec.reborrow().fork(0, |_, _| unreachable!());
-    exec.reborrow().for_ranges(0, NonZeroUsize::MIN, |_| unreachable!());
+    exec.reborrow()
+        .for_ranges(0, NonZeroUsize::MIN, |_| unreachable!());
     if wide {
         let budget = exec.budget().get();
         assert!(exec
@@ -226,7 +230,9 @@ fn first_parallel_use(team: &mut Team, how: usize) -> (usize, Option<usize>) {
         // A reborrow fans out.
         0 => exec.reborrow().fork(4, |_, _| task()),
         // A single inline child fans out later.
-        1 => exec.reborrow().fork(1, |_, child| child.fork(4, |_, _| task())),
+        1 => exec
+            .reborrow()
+            .fork(1, |_, child| child.fork(4, |_, _| task())),
         // A narrowed reborrow splits ranges.
         2 => exec
             .reborrow()
@@ -235,10 +241,7 @@ fn first_parallel_use(team: &mut Team, how: usize) -> (usize, Option<usize>) {
         // A wide broadcast.
         3 => exec.reborrow().broadcast(|_| task()).unwrap(),
         // A team handoff, faer-style.
-        4 => exec
-            .reborrow()
-            .team(|t| t.run(|_, _| task()))
-            .unwrap(),
+        4 => exec.reborrow().team(|t| t.run(|_, _| task())).unwrap(),
         // Lending the members to an external library.
         5 => exec.reborrow().external(|_| task()),
         // A sized split of the root itself.
@@ -248,7 +251,8 @@ fn first_parallel_use(team: &mut Team, how: usize) -> (usize, Option<usize>) {
         }
     }
     // More phases and nested work on the same root: no second setup.
-    exec.reborrow().fork(2, |_, child| child.fork(2, |_, _| task()));
+    exec.reborrow()
+        .fork(2, |_, child| child.fork(2, |_, _| task()));
     exec.reborrow()
         .team(|t| {
             t.fork(2, |_, c| c.run(|_, _| task()));
@@ -257,7 +261,10 @@ fn first_parallel_use(team: &mut Team, how: usize) -> (usize, Option<usize>) {
     exec.reborrow().for_ranges(16, n(2), |_| task());
     let act = activations(&exec);
     exec.fork(8, |_, _| task());
-    assert!(peak.load(Ordering::SeqCst) <= budget, "peak live tasks within budget");
+    assert!(
+        peak.load(Ordering::SeqCst) <= budget,
+        "peak live tasks within budget"
+    );
     (budget, act)
 }
 
@@ -408,7 +415,10 @@ fn check_pricing(exec: &Exec<'_>) {
         for est in row.as_ref().map_or_else(Vec::new, estimates) {
             let may = exec.may_pay(est, min_sections);
             if !may {
-                assert!(!any(est), "may_pay false but a width pays: {est:?}, {min_sections}");
+                assert!(
+                    !any(est),
+                    "may_pay false but a width pays: {est:?}, {min_sections}"
+                );
             }
             if exec.is_serial() {
                 assert!(!may);

@@ -116,14 +116,21 @@ fn team_activations_count_the_root_setup() {
         let mut exec = team.exec_mut(8);
         let root = exec.ledger_root().unwrap();
         exec.reborrow().fork(1, |_, _| nap());
-        exec.reborrow().for_ranges(1, std::num::NonZeroUsize::MIN, |_| nap());
+        exec.reborrow()
+            .for_ranges(1, std::num::NonZeroUsize::MIN, |_| nap());
         exec.reborrow()
             .limit(std::num::NonZeroUsize::MIN)
             .fork(4, |_, _| nap());
         assert_eq!(ledger::team_activations(root), 0, "inline only");
-        exec.reborrow().fork(1, |_, child| child.fork(4, |_, _| nap()));
-        assert_eq!(ledger::team_activations(root), wide, "an inline child fans out");
-        exec.reborrow().fork(2, |_, child| child.fork(4, |_, _| nap()));
+        exec.reborrow()
+            .fork(1, |_, child| child.fork(4, |_, _| nap()));
+        assert_eq!(
+            ledger::team_activations(root),
+            wide,
+            "an inline child fans out"
+        );
+        exec.reborrow()
+            .fork(2, |_, child| child.fork(4, |_, _| nap()));
         exec.reborrow().team(|t| t.run(|_, _| nap())).unwrap();
         exec.fork(16, |_, _| nap());
         assert_eq!(ledger::team_activations(root), wide, "once per root");

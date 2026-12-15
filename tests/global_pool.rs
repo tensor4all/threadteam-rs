@@ -38,7 +38,8 @@ fn global_pool_is_never_started() {
         .into_team(3)
         .expect("an idle pool");
     let mut exec = team.exec_mut(3);
-    exec.reborrow().fork(1, |_, child| child.for_ranges(4, nz, |_| {}));
+    exec.reborrow()
+        .fork(1, |_, child| child.for_ranges(4, nz, |_| {}));
     exec.reborrow()
         .fork(3, |_, child| child.for_ranges(32, nz, |_| {}));
     exec.reborrow().external(|width| width.get());

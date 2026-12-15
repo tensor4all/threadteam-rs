@@ -8,8 +8,8 @@ use crate::pool::Pool;
 use crate::workspace::{default_limit, WorkspaceStats, WorkspaceStore};
 use core::fmt;
 use core::num::NonZeroUsize;
-use core::time::Duration;
 use core::sync::atomic::{AtomicBool, Ordering};
+use core::time::Duration;
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::ThreadId;
 

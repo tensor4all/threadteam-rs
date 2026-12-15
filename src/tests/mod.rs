@@ -1,6 +1,6 @@
+mod exclusive;
 #[cfg(debug_assertions)]
 mod latch;
-mod exclusive;
 mod levels;
 #[cfg(all(feature = "parallel", target_os = "linux"))]
 mod placement;

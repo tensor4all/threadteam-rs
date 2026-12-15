@@ -496,3 +496,130 @@ fn from_cpu_sets_rejects_malformed_input_without_panicking() {
     );
     assert!(Topology::from_cpu_sets(&[], &[], &[], &[], &[]).is_err());
 }
+
+#[test]
+fn homogeneous_topology_collapses_to_one_perf_class() {
+    let t = xeon_llc_is_node();
+    assert_eq!(t.perf_class_counts(), &[16]);
+    let classes: Vec<(PerfClass, Vec<usize>)> = t
+        .perf_classes()
+        .map(|(cls, cpus)| (cls, ids(cpus)))
+        .collect();
+    assert_eq!(classes.len(), 1);
+    assert_eq!(classes[0].0.rank(), Some(0));
+    assert!(!classes[0].0.is_unknown());
+    assert!(classes[0].0 < PerfClass::UNKNOWN);
+    assert_eq!(classes[0].1, r(0, 15));
+    assert_eq!(t.perf_class_of(CoreId::new(0)), classes[0].0);
+    assert_eq!(t.perf_class_of(CoreId::new(999)), PerfClass::UNKNOWN);
+}
+
+#[test]
+fn from_sysfs_reads_intel_hybrid_pmu_lists() {
+    let tree = TempTree::new("intel-hybrid");
+    tree.write("cpu_core/cpus", "0-3\n");
+    tree.write("cpu_atom/cpus", "4-7\n");
+    for cpu in 0..8 {
+        let dir = format!("system/cpu/cpu{cpu}/topology");
+        tree.write(&format!("{dir}/physical_package_id"), "0\n");
+        tree.write(&format!("{dir}/core_cpus_list"), &format!("{cpu}\n"));
+    }
+    let t = Topology::from_sysfs(tree.0.join("system")).unwrap();
+    assert_eq!(t.perf_class_counts(), &[4, 4]);
+    let classes: Vec<(PerfClass, Vec<usize>)> = t
+        .perf_classes()
+        .map(|(cls, cpus)| (cls, ids(cpus)))
+        .collect();
+    assert_eq!(classes.len(), 2);
+    assert!(classes[0].0 < classes[1].0);
+    assert!(classes[1].0 < PerfClass::UNKNOWN);
+    assert_eq!(classes[0].0.rank(), Some(0));
+    assert_eq!(classes[1].0.rank(), Some(1));
+    assert_eq!(classes[0].1, vec![0, 1, 2, 3]);
+    assert_eq!(classes[1].1, vec![4, 5, 6, 7]);
+    assert_eq!(t.perf_class_of(CoreId::new(2)), classes[0].0);
+    assert_eq!(t.perf_class_of(CoreId::new(6)), classes[1].0);
+}
+
+#[test]
+fn from_sysfs_reads_cpu_capacity_fastest_first() {
+    let tree = fake_sysfs("arm-big-little", true, false);
+    // Three-tier big.LITTLE: CPUs 6-7 prime (1024), 4-5 big (768), 0-3 little (512).
+    for (cpu, cap) in [
+        (0, 512),
+        (1, 512),
+        (2, 512),
+        (3, 512),
+        (4, 768),
+        (5, 768),
+        (6, 1024),
+        (7, 1024),
+    ] {
+        tree.write(&format!("cpu/cpu{cpu}/cpu_capacity"), &format!("{cap}\n"));
+    }
+    let t = Topology::from_sysfs(&tree.0).unwrap();
+    assert_eq!(t.perf_class_counts(), &[2, 2, 4]);
+    let classes: Vec<(Option<u8>, Vec<usize>)> = t
+        .perf_classes()
+        .map(|(cls, cpus)| (cls.rank(), ids(cpus)))
+        .collect();
+    assert_eq!(
+        classes,
+        vec![
+            (Some(0), vec![6, 7]),
+            (Some(1), vec![4, 5]),
+            (Some(2), vec![0, 1, 2, 3]),
+        ]
+    );
+}
+
+#[test]
+fn partial_or_equal_cpu_capacity_collapses_to_one_class() {
+    let tree = fake_sysfs("equal-cap", true, false);
+    for cpu in 0..8 {
+        tree.write(&format!("cpu/cpu{cpu}/cpu_capacity"), "1024\n");
+    }
+    let t = Topology::from_sysfs(&tree.0).unwrap();
+    assert_eq!(t.perf_class_counts(), &[8]);
+
+    let partial = fake_sysfs("partial-cap", true, false);
+    for cpu in 0..4 {
+        partial.write(&format!("cpu/cpu{cpu}/cpu_capacity"), "1024\n");
+    }
+    let t = Topology::from_sysfs(&partial.0).unwrap();
+    assert_eq!(t.perf_class_counts(), &[8]);
+}
+
+#[test]
+fn restricted_updates_perf_classes_and_drops_empty_classes() {
+    let t = Topology::from_sets(None, Some(vec![(0, r(0, 7))]), None, None)
+        .unwrap()
+        .with_perf_classes(vec![r(0, 3), r(4, 7)])
+        .unwrap();
+    assert_eq!(t.perf_class_counts(), &[4, 4]);
+
+    let mixed = t.restricted(&[0, 2, 5]);
+    assert_eq!(mixed.perf_class_counts(), &[2, 1]);
+    let classes: Vec<Vec<usize>> = mixed.perf_classes().map(|(_, c)| ids(c)).collect();
+    assert_eq!(classes, vec![vec![0, 2], vec![5]]);
+
+    // Restricting to one class leaves a homogeneous 1-class topology.
+    let p_only = t.restricted(&[0, 1, 2, 3]);
+    assert_eq!(p_only.perf_class_counts(), &[4]);
+    let e_only = t.restricted(&[4, 5]);
+    assert_eq!(e_only.perf_class_counts(), &[2]);
+    assert_eq!(e_only.perf_class_of(CoreId::new(4)).rank(), Some(0));
+}
+
+#[test]
+fn detect_reports_nonempty_perf_class_counts() {
+    let t = Topology::detect();
+    assert!(!t.perf_class_counts().is_empty());
+    assert!(t.perf_class_counts().iter().all(|&n| n > 0));
+    assert!(t.perf_classes().all(|(_, cpus)| !cpus.is_empty()));
+    let listed: usize = t.perf_classes().map(|(_, cpus)| cpus.len()).sum();
+    if listed > 0 {
+        let counts: Vec<usize> = t.perf_classes().map(|(_, cpus)| cpus.len()).collect();
+        assert_eq!(counts.as_slice(), t.perf_class_counts());
+    }
+}

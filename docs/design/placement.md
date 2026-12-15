@@ -759,10 +759,15 @@ allocates.
 scope reports `places()`, `place(p)`, `domains()` (in order of first
 appearance in participant order) and `domain_index(p)`:
 
-* a root scope reports what it pinned; a scope that pinned nobody (pinning
-  off, a mask or place with fewer CPUs than participants, off Linux) reports
-  one `DomainKey::UNKNOWN` domain, as does a serial token and a one-participant
-  region;
+* a root scope reports what it pinned (including each participant's
+  `PerfClass`); a scope that pinned nobody (pinning off, a mask or place with
+  fewer CPUs than participants, off Linux) reports one `DomainKey::UNKNOWN`
+  domain with `PerfClass::UNKNOWN`, as does a serial token and a
+  one-participant region. Likewise, on `Topology`, a host that reports no core
+  performance classes collapses to one class containing all CPUs (on macOS,
+  `Topology::perf_class_counts` still exposes `hw.nperflevels` /
+  `hw.perflevelN.logicalcpu` while `ParticipantPlace::perf_class` remains
+  `PerfClass::UNKNOWN` because macOS has no CPU affinity);
 * a plain token reports what a root scope it opens on the calling thread pins
   (the same lookup, over the calling thread's mask, read once per token);
 * a `Team` token, and a scope that runs on a team's existing placement,

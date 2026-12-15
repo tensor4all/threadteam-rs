@@ -550,7 +550,7 @@ impl<'p> Exec<'p> {
             return NonZeroUsize::MIN;
         };
         width_for_by(estimate, sections, self.budget, |k| {
-            crate::probe::hit(crate::probe::Probe::WidthProbe);
+            crate::probe::hit(crate::probe::Probe::Width);
             section_cost(Some(priced), k.min(self.budget))
         })
     }
@@ -591,7 +591,7 @@ impl<'p> Exec<'p> {
             split,
             self.budget,
             |k| {
-                crate::probe::hit(crate::probe::Probe::WidthProbe);
+                crate::probe::hit(crate::probe::Probe::Width);
                 section_cost(Some(priced), k.min(self.budget))
             },
             TransferRate::host_default(),

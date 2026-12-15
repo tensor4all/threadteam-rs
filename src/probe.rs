@@ -24,7 +24,7 @@ pub(crate) enum Probe {
     /// A spin-budget update of member slots (`Awake::set_spin_budget`).
     SpinBudget,
     /// A width priced by `Exec::width_for` / `width_for_split`.
-    WidthProbe,
+    Width,
 }
 
 #[cfg(test)]
@@ -51,7 +51,7 @@ pub(crate) fn snapshot() -> [usize; KINDS] {
     COUNTS.with(|c| core::array::from_fn(|k| c[k].get()))
 }
 
-/// The leadership work (every kind but `WidthProbe`) done on the calling
+/// The leadership work (every kind but `Width`) done on the calling
 /// thread while `f` ran.
 #[cfg(test)]
 pub(crate) fn leadership_during<R>(f: impl FnOnce() -> R) -> (R, [usize; KINDS - 1]) {
@@ -64,7 +64,7 @@ pub(crate) fn leadership_during<R>(f: impl FnOnce() -> R) -> (R, [usize; KINDS -
 /// Widths priced on the calling thread while `f` ran.
 #[cfg(test)]
 pub(crate) fn width_probes_during<R>(f: impl FnOnce() -> R) -> (R, usize) {
-    let k = Probe::WidthProbe as usize;
+    let k = Probe::Width as usize;
     let before = snapshot()[k];
     let r = f();
     (r, snapshot()[k] - before)

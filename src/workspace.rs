@@ -546,6 +546,19 @@ fn record_failure(failed: &AtomicUsize, bytes: usize) {
     let _ = failed.compare_exchange(0, bytes, Ordering::SeqCst, Ordering::SeqCst);
 }
 
+/// One participant's share of the grow phase: its own slot on its own thread
+/// and, when it has `domain_rank == 0`, its domain's panel.
+fn grow_participant(store: &WorkspaceStore, mine: &Mine<'_>, failed: &AtomicUsize) {
+    if mine.slot.grow(mine.member, store).is_err() {
+        record_failure(failed, mine.member);
+    }
+    if let (Some((e, d)), true) = (mine.panel, mine.grows_panel) {
+        if e.grow(d, store).is_err() {
+            record_failure(failed, d);
+        }
+    }
+}
+
 /// One participant's side of a section of a reservation: the grow phase (when
 /// `grow`), then the guarantee the consumer's view rests on, **per entry**:
 /// the slot holds at least `member_size` bytes and, when a panel was
@@ -563,14 +576,7 @@ fn participant_view<'a>(
     barrier: impl FnOnce() -> bool,
 ) -> Option<(&'a mut [MaybeUninit<u8>], DomainPanel<'a>)> {
     if grow {
-        if mine.slot.grow(mine.member, store).is_err() {
-            record_failure(failed, mine.member);
-        }
-        if let (Some((e, d)), true) = (mine.panel, mine.grows_panel) {
-            if e.grow(d, store).is_err() {
-                record_failure(failed, d);
-            }
-        }
+        grow_participant(store, mine, failed);
         if !barrier() || failed.load(Ordering::SeqCst) != 0 {
             return None;
         }
@@ -828,6 +834,77 @@ impl<'a> WorkspaceReservation<'a> {
             ids,
             lead_uid: ws.lead_uid,
         })
+    }
+
+    /// Grows every entry this reservation needs, only if some entry is too
+    /// small.
+    ///
+    /// A cold reservation runs the same grow phase that opens the first
+    /// [`run_with`](Self::run_with) section: every participant grows its own
+    /// slot on its own thread, the participant with `domain_rank == 0` grows
+    /// the domain's panel, and one barrier closes the phase. On a warm
+    /// reservation this allocates nothing and dispatches nothing; once the
+    /// entries hold the bound, later `ensure` calls are no-ops and the next
+    /// `run_with` does not grow.
+    ///
+    /// # Errors
+    ///
+    /// [`WorkspaceError::Alloc`], with the first refused entry's size, before
+    /// any consumer code runs. A failed `ensure` leaves the reservation cold:
+    /// a later call grows only the entries still too small.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use core::alloc::Layout;
+    /// use threadteam::{Pool, WorkspaceReq};
+    /// let pool = Pool::builder().threads(2).acquire_timeout(std::time::Duration::from_secs(10)).build()?;
+    /// let team = pool.into_team(2).expect("an idle pool");
+    /// let req = WorkspaceReq { per_member: Layout::from_size_align(1 << 16, 64).unwrap(), per_domain: None };
+    /// team.exec(2).team(|mut t| {
+    ///     let mut r = t.reserve(&req).unwrap();
+    ///     r.ensure().unwrap();
+    ///     r.run_with(|_p, ws| {
+    ///         assert_eq!(ws.member_scratch().len(), 1 << 16);
+    ///     }).unwrap();
+    ///     r.ensure().unwrap(); // already large enough: no-op
+    /// }).unwrap();
+    /// # Ok::<(), threadteam::Error>(())
+    /// ```
+    pub fn ensure(&mut self) -> Result<(), WorkspaceError> {
+        if !self.grow {
+            return Ok(());
+        }
+        let map = self.team.resolved_arc();
+        let ws = self.ws;
+        let ids = self.team.ids;
+        let geo = Self::geometry(&ws, ids, &map)
+            .ok_or(WorkspaceError::InvalidRequest("nesting too deep"))?;
+        let (member, domain, member_size) = (self.member, self.domain, self.member_size);
+        let failed = AtomicUsize::new(0);
+        let body = |p: &Participant<'_>| {
+            let me = p.index();
+            let slot = geo.slot(me);
+            let panel = domain.map(|d| (geo.panel(me), d));
+            let grows_panel = geo.places[me].domain_rank == 0;
+            let mine = Mine {
+                slot,
+                member,
+                member_size,
+                panel,
+                grows_panel,
+            };
+            grow_participant(ws.store, &mine, &failed);
+            let _ = p.barrier();
+        };
+        self.team.reborrow().run_with(body);
+        match failed.load(Ordering::SeqCst) {
+            0 => {
+                self.grow = false;
+                Ok(())
+            }
+            bytes => Err(WorkspaceError::Alloc { bytes }),
+        }
     }
 
     /// Runs `f` on every participant at once, after the grow phase when an

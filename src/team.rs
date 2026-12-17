@@ -688,6 +688,29 @@ impl<'team> TeamExec<'team> {
         self.split_plan(&Plan::Even { size, children }, f);
     }
 
+    /// Whether [`reserve`](Self::reserve) on this token can avoid
+    /// [`WorkspaceError::NoWorkspace`](crate::WorkspaceError::NoWorkspace).
+    /// Stable for the token's life, and unchanged across
+    /// [`reborrow`](Self::reborrow), [`split`](Self::split) and
+    /// [`fork`](Self::fork) children wherever `reserve` behaves the same.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use threadteam::{Exec, Pool};
+    /// let pool = Pool::builder().threads(1).build()?;
+    /// let team = pool.into_team(1).expect("an idle pool");
+    /// team.exec(1).team(|t| {
+    ///     assert!(t.has_workspace());
+    ///     assert!(t.reborrow().has_workspace());
+    /// }).unwrap();
+    /// Exec::serial().team(|t| assert!(!t.has_workspace())).unwrap();
+    /// # Ok::<(), threadteam::Error>(())
+    /// ```
+    pub fn has_workspace(&self) -> bool {
+        self.ws.is_some()
+    }
+
     /// The place of every participant of this scope, in participant order;
     /// `len() == size()` (v1 specification §3.3).
     ///

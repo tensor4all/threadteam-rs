@@ -7,6 +7,21 @@ All notable changes to `threadteam` are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-17
+
+This is a patch release that adds two methods (#129); nothing is removed or changed in signature.
+
+### Added
+
+- **`WorkspaceReservation::ensure(&mut self) -> Result<(), WorkspaceError>` (#129):** grows every entry the
+  reservation needs only when some entry is too small, on the same threads with the same placement and the same
+  `Alloc` failure as the grow phase of `run_with`. Once ensured, `ensure` and the next `run_with` do no grow work;
+  a warm `ensure` allocates nothing and dispatches no section. A colmat driver can reserve and ensure its plan's
+  bound at entry, release the reservation, and let later reservations find the entries already large enough.
+- **`TeamExec::has_workspace(&self) -> bool` (#129):** whether `reserve` on this token can avoid
+  `WorkspaceError::NoWorkspace`. Stable for the token's life and inherited unchanged by `reborrow`, `split` and
+  `fork` children.
+
 ## [0.7.1] - 2026-12-16
 
 This is a patch release although it adds API (`Team::exec_mut`, `Exec::may_pay`, `ledger::team_activations`) and

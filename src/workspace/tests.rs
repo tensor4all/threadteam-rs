@@ -715,7 +715,7 @@ fn has_workspace_matches_reserve_and_is_inherited_by_reborrow_split_and_fork() {
         .team(|mut t| {
             assert!(t.has_workspace());
             assert!(t.reborrow().has_workspace());
-            assert!(matches!(t.reserve(&req(4096, None)), Ok(_)));
+            assert!(t.reserve(&req(4096, None)).is_ok());
             t.reborrow()
                 .split(&[2, 2], |_, mut child| {
                     assert!(child.has_workspace());

@@ -700,7 +700,7 @@ impl<'team> TeamExec<'team> {
     /// use threadteam::{Exec, Pool};
     /// let pool = Pool::builder().threads(1).build()?;
     /// let team = pool.into_team(1).expect("an idle pool");
-    /// team.exec(1).team(|t| {
+    /// team.exec(1).team(|mut t| {
     ///     assert!(t.has_workspace());
     ///     assert!(t.reborrow().has_workspace());
     /// }).unwrap();

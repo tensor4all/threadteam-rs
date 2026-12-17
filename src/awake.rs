@@ -810,7 +810,10 @@ impl Section {
     /// a participant failed, so that peers can leave instead of waiting. Waits
     /// like [`Self::join`].
     pub(crate) fn barrier(&self) -> bool {
-        let mut waiter = self.waiter();
+        self.barrier_with(self.waiter())
+    }
+
+    pub(crate) fn barrier_with(&self, mut waiter: crate::park::Waiter) -> bool {
         let passed =
             self.barrier
                 .arrive(&self.cancelled, self.waits().map(|w| &*w.sync), &mut waiter);

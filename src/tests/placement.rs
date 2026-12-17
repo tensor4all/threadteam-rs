@@ -54,6 +54,66 @@ fn on_two_cpus(f: impl FnOnce()) {
     assert!(set_own_cpus(&all), "restoring the calling thread's mask");
 }
 
+#[cfg(feature = "rayon")]
+#[test]
+fn rayon_handoff_pins_workers_and_resumes_same_slots_without_cpu_allocator() {
+    let all = own_cpus();
+    for width in [4, 8] {
+        if all.len() <= width {
+            eprintln!("skipped {width}-CPU case: need a CPU outside the region");
+            continue;
+        }
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    // Start shared workers outside the region before narrowing the leader.
+                    assert!(set_own_cpus(&all[width..]));
+                    let pool = Pool::builder()
+                        .threads(width + 1)
+                        .spin_polls(0)
+                        .pin_participants(true)
+                        .acquire_timeout(Duration::from_secs(5))
+                        .build()
+                        .unwrap();
+                    assert!(set_own_cpus(&all[..width]));
+                    let mut exec = Exec::new(&pool, width).unwrap();
+                    exec.team(|mut team| {
+                        let ids = || {
+                            (0..width)
+                                .map(|_| std::sync::OnceLock::new())
+                                .collect::<Vec<_>>()
+                        };
+                        let before = ids();
+                        team.reborrow().run(|i, _| {
+                            before[i].set(std::thread::current().id()).unwrap();
+                        });
+                        let counters = pool.wait_counters();
+                        team.external_rayon_on_current_set(|| {
+                            assert_eq!(rayon::current_num_threads(), width);
+                            for (i, (mask, thread)) in
+                                rayon::broadcast(|_| (own_cpus(), std::thread::current().id()))
+                                    .into_iter()
+                                    .enumerate()
+                            {
+                                assert_eq!(mask, [all[i]]);
+                                assert!(!before.iter().any(|id| id.get() == Some(&thread)));
+                            }
+                        })
+                        .unwrap();
+                        assert!(pool.wait_counters().barrier_sleeps > counters.barrier_sleeps);
+                        assert_eq!(own_cpus(), all[..width]);
+                        team.run(|i, _| {
+                            assert_eq!(before[i].get(), Some(&std::thread::current().id()))
+                        });
+                    })
+                    .unwrap();
+                })
+                .join()
+                .unwrap();
+        });
+    }
+}
+
 #[test]
 fn a_section_carries_the_oversubscription_flag_it_was_built_with() {
     unsafe fn call(_: *const (), _: &Section, _: usize) {}

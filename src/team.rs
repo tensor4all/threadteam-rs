@@ -370,6 +370,80 @@ impl<'team> TeamExec<'team> {
         self.run_with(move |p| f(p.index(), p.size()));
     }
 
+    /// Temporarily hands a caller-owned CPU set to a private Rayon pool.
+    ///
+    /// The calling thread's Linux affinity mask must contain exactly one CPU
+    /// per participant. The caller is responsible for excluding unrelated work
+    /// (including shared-pool workers) from that set. This method only reserves
+    /// the existing team slots; it does not acquire a CPU lease. Call from a
+    /// non-Rayon thread. Only scoped Rayon work is supported: detached work,
+    /// including `rayon::broadcast` from a detached job, is unsupported.
+    ///
+    /// The team waits in a section while separate, pinned Rayon threads run
+    /// the callback. Those threads exit and are joined before the team resumes,
+    /// including when the callback panics.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if affinity cannot be read, the mask has the wrong
+    /// width, the caller is a Rayon worker, or the pool cannot start or pin.
+    #[cfg(all(feature = "rayon", target_os = "linux"))]
+    pub fn external_rayon_on_current_set<R: Send>(
+        &mut self,
+        f: impl FnOnce() -> R + Send,
+    ) -> std::io::Result<R> {
+        use std::io::{Error, ErrorKind};
+        use std::sync::Mutex;
+
+        let width = self.size().get();
+        let mask = crate::pin::read_here()
+            .ok_or_else(|| Error::other("could not read the caller's CPU affinity"))?;
+        if crate::pin::count(&mask) != width || rayon::current_thread_index().is_some() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "call outside Rayon with one exclusive CPU per team participant",
+            ));
+        }
+
+        let input = Mutex::new(Some(f));
+        let output = Mutex::new(None);
+        self.reborrow().run_with(|p| {
+            if p.barrier().is_err() {
+                return;
+            }
+            if p.index() == 0 {
+                let f = input.lock().unwrap().take().unwrap();
+                let failed = std::sync::atomic::AtomicBool::new(false);
+                let result = rayon::ThreadPoolBuilder::new()
+                    .num_threads(width)
+                    .build_scoped(
+                        |thread| {
+                            if !crate::pin::nth(&mask, thread.index())
+                                .is_some_and(crate::pin::set_here_to)
+                            {
+                                failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            thread.run();
+                        },
+                        |pool| {
+                            pool.broadcast(|_| ());
+                            if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                                Err(Error::other("could not pin every Rayon worker"))
+                            } else {
+                                Ok(pool.install(f))
+                            }
+                        },
+                    )
+                    .map_err(Error::other)
+                    .and_then(core::convert::identity);
+                *output.lock().unwrap() = Some(result);
+            }
+            // Use the existing cancellation-aware barrier without spinning.
+            p.section.barrier_with(crate::park::Waiter::new(0));
+        });
+        output.into_inner().unwrap().unwrap()
+    }
+
     /// Like [`run`](Self::run), with a [`Participant`] that offers a barrier.
     ///
     /// # Panics

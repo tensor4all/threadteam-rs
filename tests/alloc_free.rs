@@ -163,8 +163,19 @@ fn fork_for_ranges_external_do_not_allocate() {
         };
         measure(10, || scope(&pool))
     };
+    RECORDED.lock().unwrap().clear();
     let off = team_scope_window(false);
+    assert!(
+        off <= 1,
+        "a team scope allocates at most the id Vec: {off}\n{}",
+        recorded()
+    );
+    RECORDED.lock().unwrap().clear();
     let on = team_scope_window(true);
-    assert!(off <= 1, "a team scope allocates at most the id Vec: {off}");
-    assert_eq!(on, off, "participant pinning added an allocation");
+    assert_eq!(
+        on,
+        off,
+        "participant pinning changed the allocation count:\n{}",
+        recorded()
+    );
 }

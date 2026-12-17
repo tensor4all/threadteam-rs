@@ -1153,8 +1153,9 @@ specification wins. A `Team` owns a `WorkspaceStore` (`src/workspace.rs`).
   reservations above a region (`WorkspaceReservation::split` / `fork`), so a nested reservation never takes an ancestor's
   live entry. A participant re-pinned to another node takes another entry; the old one is retained until the cap needs it.
 * **Reserve.** `TeamExec::reserve` runs on the leader: it validates the request, sums the bytes the region's entries need
-  against the cap under one mutex, marks them held and allocates nothing. Warm, it reads each entry's size (no dispatch,
-  no allocation). Over the cap it frees every idle entry (never one held by a live reservation) and retries once.
+  against the cap under one mutex, marks them held and allocates no workspace pages (the depth's level metadata is
+  allocated lazily on first use). Warm, it reads each entry's size (no dispatch, no allocation). Over the cap it frees
+  every idle entry (never one held by a live reservation) and retries once.
   `TeamExec::has_workspace` reports whether `reserve` on the token can avoid `WorkspaceError::NoWorkspace`; it is
   stable for the token's life and inherited unchanged by `reborrow`, `split` and `fork` children.
 * **Grow.** `WorkspaceReservation::ensure` runs the grow phase on its own when called ahead of time: a cold call

@@ -55,6 +55,7 @@ fn a_warm_reserved_section_allocates_nothing() {
         team.exec(4)
             .team(|mut t| {
                 let mut res = t.reserve(&req).unwrap();
+                res.ensure().unwrap();
                 res.run_with(|p, ws| {
                     ws.member_scratch()[0].write(p.index() as u8);
                     sink.fetch_add(ws.domain_panel().len(), Ordering::Relaxed);

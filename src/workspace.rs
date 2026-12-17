@@ -830,6 +830,48 @@ impl<'a> WorkspaceReservation<'a> {
         })
     }
 
+    /// Grows every entry this reservation needs, only if some entry is too
+    /// small.
+    ///
+    /// A cold reservation runs the same grow phase that opens the first
+    /// [`run_with`](Self::run_with) section: every participant grows its own
+    /// slot on its own thread, the participant with `domain_rank == 0` grows
+    /// the domain's panel, and one barrier closes the phase. On a warm
+    /// reservation this allocates nothing and dispatches nothing; once the
+    /// entries hold the bound, later `ensure` calls are no-ops and the next
+    /// `run_with` does not grow.
+    ///
+    /// # Errors
+    ///
+    /// [`WorkspaceError::Alloc`], with the first refused entry's size, before
+    /// any consumer code runs. A failed `ensure` leaves the reservation cold:
+    /// a later call grows only the entries still too small.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use core::alloc::Layout;
+    /// use threadteam::{Pool, WorkspaceReq};
+    /// let pool = Pool::builder().threads(2).acquire_timeout(std::time::Duration::from_secs(10)).build()?;
+    /// let team = pool.into_team(2).expect("an idle pool");
+    /// let req = WorkspaceReq { per_member: Layout::from_size_align(1 << 16, 64).unwrap(), per_domain: None };
+    /// team.exec(2).team(|mut t| {
+    ///     let mut r = t.reserve(&req).unwrap();
+    ///     r.ensure().unwrap();
+    ///     r.run_with(|_p, ws| {
+    ///         assert_eq!(ws.member_scratch().len(), 1 << 16);
+    ///     }).unwrap();
+    ///     r.ensure().unwrap(); // already large enough: no-op
+    /// }).unwrap();
+    /// # Ok::<(), threadteam::Error>(())
+    /// ```
+    pub fn ensure(&mut self) -> Result<(), WorkspaceError> {
+        if !self.grow {
+            return Ok(());
+        }
+        self.run_with(|_, _| {})
+    }
+
     /// Runs `f` on every participant at once, after the grow phase when an
     /// entry is too small.
     ///

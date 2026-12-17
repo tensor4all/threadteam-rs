@@ -1155,7 +1155,12 @@ specification wins. A `Team` owns a `WorkspaceStore` (`src/workspace.rs`).
 * **Reserve.** `TeamExec::reserve` runs on the leader: it validates the request, sums the bytes the region's entries need
   against the cap under one mutex, marks them held and allocates nothing. Warm, it reads each entry's size (no dispatch,
   no allocation). Over the cap it frees every idle entry (never one held by a live reservation) and retries once.
-* **Grow.** The first section of a reservation whose entries are too small runs, inside the same dispatch and before any
+  `TeamExec::has_workspace` reports whether `reserve` on the token can avoid `WorkspaceError::NoWorkspace`; it is
+  stable for the token's life and inherited unchanged by `reborrow`, `split` and `fork` children.
+* **Grow.** `WorkspaceReservation::ensure` runs the grow phase on its own when called ahead of time: a cold call
+  dispatches one section and grows on the same threads with the same placement and failures as `run_with`, and marks
+  the reservation warm; a warm call allocates nothing and dispatches no section. Otherwise the first section of a
+  reservation whose entries are too small runs, inside the same dispatch and before any
   consumer code, a grow phase: each participant grows its own slot on its own thread, the participant with
   `domain_rank == 0` grows its domain's panel, one `Participant::barrier` closes the phase, and a recorded failure
   returns `WorkspaceError::Alloc` (the first refused entry's size) from `run_with` with nobody having run the consumer's

@@ -256,7 +256,7 @@ impl Topology {
     /// twice keeps its last node; CPUs and nodes past [`MAX_CPUS`] are ignored.
     // Only `read_host_topology` (Linux) and the tests call this; the doc link
     // above keeps it named on other targets, where nothing calls it.
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn from_nodes(nodes: &[Vec<usize>]) -> Self {
         let width = nodes
             .iter()

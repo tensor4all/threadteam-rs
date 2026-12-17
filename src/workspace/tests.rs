@@ -562,3 +562,226 @@ fn a_cold_panel_over_warm_slots_is_grown_and_visible() {
         })
         .unwrap();
 }
+
+#[test]
+fn ensure_grows_cold_entries_once_then_run_with_does_not_grow_again() {
+    let team = team_with(4, None);
+    let gens = || team.pool().awake.generations();
+    let r = req(MIB, Some(2 * MIB));
+    placed(&team, 4, &CPUS16, ProcBind::Spread, |mut t| {
+        let entries_before = team.workspace_stats().entries;
+        assert_eq!(entries_before, 0);
+        let domains = t.domains().len();
+        let before = gens();
+        let mut res = t.reserve(&r).unwrap();
+        // `reserve` and its cold `ensure` dispatch one section in total.
+        assert_eq!(gens(), before);
+        res.ensure().unwrap();
+        let dispatches = gens() - before;
+        assert_eq!(dispatches, 3, "one section, three dispatched members");
+        let grown_after_ensure = grown(&team).len();
+        assert_eq!(grown_after_ensure, 4 + domains);
+        let entries = team.workspace_stats().entries;
+        assert_eq!(entries, 4 + domains);
+
+        // A second ensure is a no-op even before `run_with` has cleared the
+        // flag: it neither grows nor dispatches a section.
+        let before_again = gens();
+        res.ensure().unwrap();
+        assert_eq!(gens(), before_again);
+        assert_eq!(grown(&team).len(), grown_after_ensure);
+
+        // `run_with` on the ensured reservation finds every entry large
+        // enough: no second grow, and the same one dispatch. Its scratch and
+        // panel pointers show that `ensure` grew each on its user's thread.
+        let seen = Mutex::new(vec![None; 4]);
+        let before_run = gens();
+        res.run_with(|p, ws| {
+            assert_eq!(ws.member_scratch().len(), MIB);
+            assert!(ws.domain_panel().len() >= 2 * MIB);
+            seen.lock().unwrap()[p.index()] = Some((
+                std::thread::current().id(),
+                ws.member_scratch().as_ptr() as usize,
+                ws.domain_panel().as_ptr() as usize,
+                ws.place().domain_rank,
+            ));
+        })
+        .unwrap();
+        assert_eq!(gens() - before_run, 3);
+        assert_eq!(grown(&team).len(), grown_after_ensure);
+        assert_eq!(team.workspace_stats().entries, entries);
+        let log: HashMap<usize, ThreadId> = grown(&team).into_iter().map(|(t, p)| (p, t)).collect();
+        for (tid, scratch, panel, rank) in seen.into_inner().unwrap().into_iter().flatten() {
+            assert_eq!(log[&scratch], tid, "a slot is grown by its own participant");
+            if rank == 0 {
+                assert_eq!(log[&panel], tid, "a panel by its domain's rank 0");
+            }
+        }
+    });
+}
+
+#[test]
+fn ensure_on_a_warm_reservation_allocates_and_dispatches_nothing() {
+    let team = team_with(4, None);
+    let gens = || team.pool().awake.generations();
+    let r = req(MIB, Some(2 * MIB));
+    placed(&team, 4, &CPUS16, ProcBind::Spread, |mut t| {
+        t.reserve(&r).unwrap().run_with(|_, _| {}).unwrap();
+        let entries = team.workspace_stats().entries;
+        let grown_before = grown(&team).len();
+        let before = gens();
+        let mut res = t.reserve(&r).unwrap();
+        res.ensure().unwrap();
+        assert_eq!(gens(), before, "warm ensure dispatches no section");
+        assert_eq!(
+            grown(&team).len(),
+            grown_before,
+            "warm ensure grows nothing"
+        );
+        assert_eq!(team.workspace_stats().entries, entries);
+        res.run_with(|_, _| {}).unwrap();
+        assert_eq!(gens() - before, 3, "only the run_with section dispatches");
+    });
+}
+
+#[test]
+fn ensure_reports_the_same_alloc_and_cap_failures_as_run_with() {
+    let team = team_with(4, None);
+    let ran = AtomicUsize::new(0);
+    team.fail_workspace_alloc_after(Some(1));
+    let r = req(MIB, Some(4 * MIB));
+    placed(&team, 4, &CPUS16, ProcBind::Spread, |mut t| {
+        let mut res = t.reserve(&r).unwrap();
+        let err = res.ensure();
+        // The first refused entry is either a slot or a panel; the participant
+        // that records first wins.
+        assert!(matches!(
+            err,
+            Err(WorkspaceError::Alloc { bytes }) if bytes == MIB || bytes == 4 * MIB
+        ));
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+        team.fail_workspace_alloc_after(None);
+        // The same reservation completes: only the missing entries grow.
+        res.ensure().unwrap();
+        res.run_with(|_, _| {
+            ran.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+    });
+    assert_eq!(ran.load(Ordering::SeqCst), 4);
+
+    let capped = team_with(2, Some(2 * MIB));
+    placed(&capped, 2, &CPUS16, ProcBind::Spread, |mut t| {
+        let err = t.reserve(&req(2 * MIB, None)).unwrap_err();
+        assert!(matches!(err, WorkspaceError::ExceedsCap { .. }));
+        assert_eq!(grown(&capped).len(), 0);
+    });
+}
+
+#[test]
+fn ensure_at_the_root_leaves_fork_children_with_no_further_growth() {
+    let team = team_with(4, None);
+    let r = req(MIB, None);
+    team.exec(4)
+        .team(|mut t| {
+            // The root driver reserves and ensures its plan's bound once, then
+            // releases the reservation before the children reserve.
+            t.reserve(&r).unwrap().ensure().unwrap();
+            let grown_at_root = grown(&team).len();
+            let entries_at_root = team.workspace_stats().entries;
+            assert_eq!(grown_at_root, 4);
+
+            t.reborrow()
+                .split(&[2, 2], |_, mut child| {
+                    let mut res = child.reserve(&r).unwrap();
+                    res.ensure().unwrap();
+                    res.run_with(|_, ws| assert_eq!(ws.member_scratch().len(), MIB))
+                        .unwrap();
+                })
+                .unwrap();
+            assert_eq!(grown(&team).len(), grown_at_root, "fork(2) regrew");
+            assert_eq!(team.workspace_stats().entries, entries_at_root);
+
+            t.reborrow().fork(2, |_, mut child| {
+                child
+                    .reserve(&r)
+                    .unwrap()
+                    .run_with(|_, ws| assert_eq!(ws.member_scratch().len(), MIB))
+                    .unwrap();
+            });
+            assert_eq!(grown(&team).len(), grown_at_root, "fork(4) regrew");
+            assert_eq!(team.workspace_stats().entries, entries_at_root);
+
+            t.reborrow().fork(4, |_, mut child| {
+                child
+                    .reserve(&r)
+                    .unwrap()
+                    .run_with(|_, ws| assert_eq!(ws.member_scratch().len(), MIB))
+                    .unwrap();
+            });
+            assert_eq!(grown(&team).len(), grown_at_root, "fork(4) regrew");
+        })
+        .unwrap();
+}
+
+#[test]
+fn has_workspace_matches_reserve_and_is_inherited_by_reborrow_split_and_fork() {
+    let team = team_with(4, None);
+    team.exec(4)
+        .team(|mut t| {
+            assert!(t.has_workspace());
+            assert!(t.reborrow().has_workspace());
+            assert!(t.reserve(&req(4096, None)).is_ok());
+            t.reborrow()
+                .split(&[2, 2], |_, mut child| {
+                    assert!(child.has_workspace());
+                    assert!(child.reborrow().has_workspace());
+                    assert!(child.reserve(&req(4096, None)).is_ok());
+                })
+                .unwrap();
+            t.fork(2, |_, mut child| {
+                assert!(child.has_workspace());
+                assert!(child.reborrow().has_workspace());
+                assert!(child.reserve(&req(4096, None)).is_ok());
+            });
+        })
+        .unwrap();
+
+    let pool = Pool::builder()
+        .threads(2)
+        .acquire_timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    Exec::new(&pool, 2)
+        .unwrap()
+        .team(|mut t| {
+            assert!(!t.has_workspace());
+            assert!(!t.reborrow().has_workspace());
+            assert_eq!(
+                t.reserve(&req(4096, None)).unwrap_err(),
+                WorkspaceError::NoWorkspace
+            );
+            t.reborrow()
+                .split(&[1, 1], |_, mut child| {
+                    assert!(!child.has_workspace());
+                    assert!(!child.reborrow().has_workspace());
+                    assert_eq!(
+                        child.reserve(&req(4096, None)).unwrap_err(),
+                        WorkspaceError::NoWorkspace
+                    );
+                })
+                .unwrap();
+            t.fork(2, |_, mut child| {
+                assert!(!child.has_workspace());
+                assert!(!child.reborrow().has_workspace());
+                assert_eq!(
+                    child.reserve(&req(4096, None)).unwrap_err(),
+                    WorkspaceError::NoWorkspace
+                );
+            });
+        })
+        .unwrap();
+    Exec::serial()
+        .team(|t| assert!(!t.has_workspace()))
+        .unwrap();
+}

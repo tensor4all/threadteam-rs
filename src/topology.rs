@@ -1356,7 +1356,7 @@ fn probe_apple_perf_levels() -> Option<Vec<usize>> {
         (rc == 0 && size == std::mem::size_of::<u32>()).then_some(val)
     }
 
-    let nlevels = sysctl_u32(CStr::from_bytes_with_nul(b"hw.nperflevels\0").ok()?)?;
+    let nlevels = sysctl_u32(c"hw.nperflevels")?;
     if nlevels == 0 || nlevels >= u8::MAX as u32 {
         return None;
     }

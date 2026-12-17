@@ -17,7 +17,7 @@ This is a patch release that adds two methods (#129); nothing is removed or chan
   reservation needs only when some entry is too small, on the same threads with the same placement and the same
   `Alloc` failure as the grow phase of `run_with`. Once ensured, `ensure` and the next `run_with` do no grow work;
   a warm `ensure` allocates nothing and dispatches no section. A colmat driver can reserve and ensure its plan's
-  bound at entry, release the reservation, and let later reservations find the entries already large enough.
+  bound at entry, release the reservation, and let later reservations of the same entries find them already large enough.
 - **`TeamExec::has_workspace(&self) -> bool` (#129):** whether `reserve` on this token can avoid
   `WorkspaceError::NoWorkspace`. Stable for the token's life and inherited unchanged by `reborrow`, `split` and
   `fork` children.
@@ -424,7 +424,8 @@ Checks behind the 0.7.0 entry:
 - Not verified: pinning on a multi-node host (see **Changed**), and no `v0.6.1` or `v0.7.0` tag exists yet, so the
   compare links below resolve once the release is tagged.
 
-[Unreleased]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.2...HEAD
+[0.7.2]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/tensor4all/threadteam-rs/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/tensor4all/threadteam-rs/compare/v0.6.0...v0.6.1

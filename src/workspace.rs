@@ -546,19 +546,6 @@ fn record_failure(failed: &AtomicUsize, bytes: usize) {
     let _ = failed.compare_exchange(0, bytes, Ordering::SeqCst, Ordering::SeqCst);
 }
 
-/// One participant's share of the grow phase: its own slot on its own thread
-/// and, when it has `domain_rank == 0`, its domain's panel.
-fn grow_participant(store: &WorkspaceStore, mine: &Mine<'_>, failed: &AtomicUsize) {
-    if mine.slot.grow(mine.member, store).is_err() {
-        record_failure(failed, mine.member);
-    }
-    if let (Some((e, d)), true) = (mine.panel, mine.grows_panel) {
-        if e.grow(d, store).is_err() {
-            record_failure(failed, d);
-        }
-    }
-}
-
 /// One participant's side of a section of a reservation: the grow phase (when
 /// `grow`), then the guarantee the consumer's view rests on, **per entry**:
 /// the slot holds at least `member_size` bytes and, when a panel was
@@ -576,7 +563,14 @@ fn participant_view<'a>(
     barrier: impl FnOnce() -> bool,
 ) -> Option<(&'a mut [MaybeUninit<u8>], DomainPanel<'a>)> {
     if grow {
-        grow_participant(store, mine, failed);
+        if mine.slot.grow(mine.member, store).is_err() {
+            record_failure(failed, mine.member);
+        }
+        if let (Some((e, d)), true) = (mine.panel, mine.grows_panel) {
+            if e.grow(d, store).is_err() {
+                record_failure(failed, d);
+            }
+        }
         if !barrier() || failed.load(Ordering::SeqCst) != 0 {
             return None;
         }
@@ -875,36 +869,7 @@ impl<'a> WorkspaceReservation<'a> {
         if !self.grow {
             return Ok(());
         }
-        let map = self.team.resolved_arc();
-        let ws = self.ws;
-        let ids = self.team.ids;
-        let geo = Self::geometry(&ws, ids, &map)
-            .ok_or(WorkspaceError::InvalidRequest("nesting too deep"))?;
-        let (member, domain, member_size) = (self.member, self.domain, self.member_size);
-        let failed = AtomicUsize::new(0);
-        let body = |p: &Participant<'_>| {
-            let me = p.index();
-            let slot = geo.slot(me);
-            let panel = domain.map(|d| (geo.panel(me), d));
-            let grows_panel = geo.places[me].domain_rank == 0;
-            let mine = Mine {
-                slot,
-                member,
-                member_size,
-                panel,
-                grows_panel,
-            };
-            grow_participant(ws.store, &mine, &failed);
-            let _ = p.barrier();
-        };
-        self.team.reborrow().run_with(body);
-        match failed.load(Ordering::SeqCst) {
-            0 => {
-                self.grow = false;
-                Ok(())
-            }
-            bytes => Err(WorkspaceError::Alloc { bytes }),
-        }
+        self.run_with(|_, _| {})
     }
 
     /// Runs `f` on every participant at once, after the grow phase when an

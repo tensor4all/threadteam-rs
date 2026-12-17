@@ -584,23 +584,39 @@ fn ensure_grows_cold_entries_once_then_run_with_does_not_grow_again() {
         let entries = team.workspace_stats().entries;
         assert_eq!(entries, 4 + domains);
 
+        // A second ensure is a no-op even before `run_with` has cleared the
+        // flag: it neither grows nor dispatches a section.
+        let before_again = gens();
+        res.ensure().unwrap();
+        assert_eq!(gens(), before_again);
+        assert_eq!(grown(&team).len(), grown_after_ensure);
+
         // `run_with` on the ensured reservation finds every entry large
-        // enough: no second grow, and the same one dispatch.
+        // enough: no second grow, and the same one dispatch. Its scratch and
+        // panel pointers show that `ensure` grew each on its user's thread.
+        let seen = Mutex::new(vec![None; 4]);
         let before_run = gens();
-        res.run_with(|_p, ws| {
+        res.run_with(|p, ws| {
             assert_eq!(ws.member_scratch().len(), MIB);
             assert!(ws.domain_panel().len() >= 2 * MIB);
+            seen.lock().unwrap()[p.index()] = Some((
+                std::thread::current().id(),
+                ws.member_scratch().as_ptr() as usize,
+                ws.domain_panel().as_ptr() as usize,
+                ws.place().domain_rank,
+            ));
         })
         .unwrap();
         assert_eq!(gens() - before_run, 3);
         assert_eq!(grown(&team).len(), grown_after_ensure);
         assert_eq!(team.workspace_stats().entries, entries);
-
-        // A later ensure on the same reservation is a no-op.
-        let before_again = gens();
-        res.ensure().unwrap();
-        assert_eq!(gens(), before_again);
-        assert_eq!(grown(&team).len(), grown_after_ensure);
+        let log: HashMap<usize, ThreadId> = grown(&team).into_iter().map(|(t, p)| (p, t)).collect();
+        for (tid, scratch, panel, rank) in seen.into_inner().unwrap().into_iter().flatten() {
+            assert_eq!(log[&scratch], tid, "a slot is grown by its own participant");
+            if rank == 0 {
+                assert_eq!(log[&panel], tid, "a panel by its domain's rank 0");
+            }
+        }
     });
 }
 
@@ -745,6 +761,24 @@ fn has_workspace_matches_reserve_and_is_inherited_by_reborrow_split_and_fork() {
                 t.reserve(&req(4096, None)).unwrap_err(),
                 WorkspaceError::NoWorkspace
             );
+            t.reborrow()
+                .split(&[1, 1], |_, mut child| {
+                    assert!(!child.has_workspace());
+                    assert!(!child.reborrow().has_workspace());
+                    assert_eq!(
+                        child.reserve(&req(4096, None)).unwrap_err(),
+                        WorkspaceError::NoWorkspace
+                    );
+                })
+                .unwrap();
+            t.fork(2, |_, mut child| {
+                assert!(!child.has_workspace());
+                assert!(!child.reborrow().has_workspace());
+                assert_eq!(
+                    child.reserve(&req(4096, None)).unwrap_err(),
+                    WorkspaceError::NoWorkspace
+                );
+            });
         })
         .unwrap();
     Exec::serial()

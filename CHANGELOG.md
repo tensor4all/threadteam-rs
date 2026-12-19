@@ -7,6 +7,14 @@ All notable changes to `threadteam` are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.7.4] - 2026-12-19
+
+### Added
+
+- **`TeamExec::allocate_placed` (#136):** allocates caller-owned, NUMA-placed byte buffers.
+  The new `PlacedRequest`, `PlacedBytes`, and `PlacementAllocError` types describe requests,
+  expose the buffers and their placement, and report allocation failures. Existing APIs are unchanged.
+
 ## [0.7.3] - 2026-12-19
 
 This is a patch release that declares the MSRV and fixes building on Rust 1.89; nothing is removed or changed in
@@ -439,7 +447,8 @@ Checks behind the 0.7.0 entry:
 - Not verified: pinning on a multi-node host (see **Changed**), and no `v0.6.1` or `v0.7.0` tag exists yet, so the
   compare links below resolve once the release is tagged.
 
-[Unreleased]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.3...HEAD
+[Unreleased]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.4...HEAD
+[0.7.4]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.3...v0.7.4
 [0.7.3]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.0...v0.7.1

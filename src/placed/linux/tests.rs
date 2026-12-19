@@ -89,6 +89,40 @@ fn requires_persistent_team() {
 
 #[cfg(feature = "parallel")]
 #[test]
+fn public_allocator_on_a_placed_leader() {
+    use crate::{Pool, ProcBind};
+    let page = trusted_page_size().unwrap();
+    let team = Pool::builder()
+        .threads(1)
+        .proc_bind(&[ProcBind::Close])
+        .build()
+        .unwrap()
+        .into_team(1)
+        .unwrap();
+    team.exec(1)
+        .team(|mut t| {
+            let node = t.places()[0].node;
+            if node.is_unknown() {
+                assert!(matches!(
+                    t.allocate_placed(&[request(1, 7)], page),
+                    Err(UnknownNode { index: 0 })
+                ));
+                return;
+            }
+            let buf = t
+                .allocate_placed(&[request(1, 7)], page)
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(buf.node(), node);
+            assert_eq!(buf.mapped_bytes(), page);
+            assert_eq!(buf.as_bytes(), &[0; 7]);
+        })
+        .unwrap();
+}
+
+#[cfg(feature = "parallel")]
+#[test]
 fn sections_and_ownership() {
     use crate::{Pool, ProcBind};
     use std::sync::{

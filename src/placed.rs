@@ -97,6 +97,8 @@ impl TeamExec<'_> {
     ///
     /// This does not use the workspace budget or enforce OS memory policy.
     /// The cap bounds rounded mapping lengths, not physical commitment.
+    /// CPU verification samples each writer immediately before its stores;
+    /// it neither prevents migration nor verifies residency.
     ///
     /// # Examples
     ///

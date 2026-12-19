@@ -10,9 +10,9 @@ This file only records what is specific to `threadteam-rs`:
 
 ## Local facts
 
-- **MSRV**: none is declared — no `rust-version` in `Cargo.toml` and no `rust-toolchain.toml`. CI pins `stable`, and
-  `nightly` only in the `placement` lane that runs `cargo-public-api`, so there is no MSRV claim for CI to hold and
-  no `msrv` job.
+- **MSRV**: Rust 1.89, declared as `rust-version = "1.89"` in `Cargo.toml` (no `rust-toolchain.toml`). The `msrv`
+  CI lane installs toolchain `1.89.0` and builds and tests the crate with it. CI otherwise pins `stable`, and `nightly`
+  only in the `placement` lane that runs `cargo-public-api`.
 - **Feature combinations CI builds**: `cargo test --profile ci` (default, which is `parallel`), `cargo test --profile ci --all-features` and
   `cargo test --profile ci --no-default-features`, each on Linux and macOS; `clippy --all-targets` with `--all-features` and with
   `--no-default-features`; and a `loom` lane running `RUSTFLAGS="--cfg loom" cargo test --release --test loom_park`.
@@ -23,9 +23,7 @@ This file only records what is specific to `threadteam-rs`:
 
 ## Anything here that departs from the shared rules
 
-One does: the `msrv` gate is not run, because no `rust-version` is declared for it to hold CI to. Declaring one and
-adding the job is the way to close that gap; this file records the state and does not exempt the repository from the
-rest of the gates.
+None.
 
 This repository adds a `loom` model of the park/wake handshake and a `deny`/`cargo-public-api` placement check (no
 `rayon` type in the public API).

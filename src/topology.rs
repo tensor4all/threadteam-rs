@@ -1254,11 +1254,15 @@ fn probe_x86_cpuid_hybrid(cpus: &[usize]) -> Option<Vec<Vec<usize>>> {
     use core::arch::x86_64::__cpuid_count;
     use std::mem;
 
-    let max_leaf = __cpuid_count(0, 0).eax;
+    // SAFETY: `__cpuid_count` is an unsafe x86 intrinsic; CPUID leaf 0 is always present.
+    #[allow(unused_unsafe)]
+    let max_leaf = unsafe { __cpuid_count(0, 0).eax };
     if max_leaf < 0x1A {
         return None;
     }
-    let edx7 = __cpuid_count(7, 0).edx;
+    // SAFETY: `__cpuid_count` is an unsafe x86 intrinsic; CPUID leaf 7 is available after the check.
+    #[allow(unused_unsafe)]
+    let edx7 = unsafe { __cpuid_count(7, 0).edx };
     // CPUID.(EAX=07H, ECX=0):EDX[15] = Hybrid part.
     if (edx7 & (1 << 15)) == 0 {
         return None;
@@ -1305,7 +1309,9 @@ fn probe_x86_cpuid_hybrid(cpus: &[usize]) -> Option<Vec<Vec<usize>>> {
         if !ok {
             return None;
         }
-        let core_type = (__cpuid_count(0x1A, 0).eax >> 24) as u8;
+        // SAFETY: `__cpuid_count` is an unsafe x86 intrinsic; leaf 0x1A was checked above.
+        #[allow(unused_unsafe)]
+        let core_type = unsafe { (__cpuid_count(0x1A, 0).eax >> 24) as u8 };
         if core_type == 0 {
             return None;
         }

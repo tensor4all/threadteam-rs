@@ -7,6 +7,21 @@ All notable changes to `threadteam` are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-19
+
+This is a patch release that declares the MSRV and fixes building on Rust 1.89; nothing is removed or changed in
+signature.
+
+### Changed
+
+- **MSRV declared as Rust 1.89:** `Cargo.toml` sets `rust-version = "1.89"`, and CI has an MSRV job that builds and
+tests the crate with Rust 1.89.0.
+
+### Fixed
+
+- **Builds on Rust 1.89:** the three x86 `__cpuid_count` call sites in `src/topology.rs` are wrapped in `unsafe`
+blocks, where the intrinsic is unsafe on Rust 1.89; behaviour is unchanged.
+
 ## [0.7.2] - 2026-12-17
 
 This is a patch release that adds two methods (#129); nothing is removed or changed in signature.
@@ -424,7 +439,8 @@ Checks behind the 0.7.0 entry:
 - Not verified: pinning on a multi-node host (see **Changed**), and no `v0.6.1` or `v0.7.0` tag exists yet, so the
   compare links below resolve once the release is tagged.
 
-[Unreleased]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.2...HEAD
+[Unreleased]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.3...HEAD
+[0.7.3]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/tensor4all/threadteam-rs/compare/v0.6.1...v0.7.0

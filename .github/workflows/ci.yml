@@ -52,6 +52,16 @@ jobs:
       - name: No default features
         run: cargo test --profile ci --no-default-features
 
+  msrv:
+    name: msrv (1.89.0)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and test with Rust 1.89.0
+        run: cargo test --profile ci
+
   placement:
     name: placement rules
     runs-on: ubuntu-latest

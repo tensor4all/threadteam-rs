@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "threadteam"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "libc",
  "loom",

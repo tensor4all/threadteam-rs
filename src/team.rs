@@ -764,6 +764,12 @@ impl<'team> TeamExec<'team> {
         self.resolved().domain_index(p)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn node_locator(&self) -> impl Fn(usize) -> crate::NodeKey + Sync + use<'team> {
+        let awake = self.awake;
+        move |cpu| awake.map_or(crate::NodeKey::UNKNOWN, |a| a.placer.keys_of(cpu).0)
+    }
+
     /// This scope's resolved placement.
     pub(crate) fn resolved(&self) -> &Arc<Resolved> {
         self.map

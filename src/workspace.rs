@@ -44,19 +44,25 @@ pub(crate) fn page_size() -> usize {
     static PAGE: OnceLock<usize> = OnceLock::new();
     *PAGE.get_or_init(|| {
         #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-        {
-            // SAFETY: `sysconf` has no preconditions.
-            let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-            if p > 0 {
-                return p as usize;
-            }
-        }
+        return trusted_page_size().unwrap_or(4096);
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
         4096
     })
 }
 
+/// OS page size without a guessed fallback.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+pub(crate) fn trusted_page_size() -> Option<usize> {
+    static PAGE: OnceLock<Option<usize>> = OnceLock::new();
+    *PAGE.get_or_init(|| {
+        // SAFETY: sysconf has no preconditions.
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        usize::try_from(size).ok().filter(|&size| size > 0)
+    })
+}
+
 /// `bytes` fresh pages from the OS (`bytes` a multiple of the page size).
-fn os_alloc(bytes: usize) -> Option<NonNull<u8>> {
+pub(crate) fn os_alloc(bytes: usize) -> Option<NonNull<u8>> {
     if bytes == 0 {
         return None;
     }
@@ -92,7 +98,7 @@ fn os_alloc(bytes: usize) -> Option<NonNull<u8>> {
 /// # Safety
 ///
 /// `ptr` came from `os_alloc(bytes)` and is not used afterwards.
-unsafe fn os_free(ptr: NonNull<u8>, bytes: usize) {
+pub(crate) unsafe fn os_free(ptr: NonNull<u8>, bytes: usize) {
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     {
         libc::munmap(ptr.as_ptr().cast(), bytes);
@@ -105,7 +111,7 @@ unsafe fn os_free(ptr: NonNull<u8>, bytes: usize) {
     }
 }
 
-fn round_up(n: usize, to: usize) -> Option<usize> {
+pub(crate) fn round_up(n: usize, to: usize) -> Option<usize> {
     n.checked_add(to - 1).map(|v| v / to * to)
 }
 

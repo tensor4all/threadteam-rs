@@ -1138,6 +1138,12 @@ pair again, because `external` hands `S` back (threadteam-rs#54).
 `Pool::pin_skips` counts every root scope that could not be placed, as before.
 The doc-hidden `Pool::leader_moves` counter belonged to the nudge and is gone.
 
+### Caller-owned placed buffers
+
+On Linux, `TeamExec::allocate_placed` uses the current participant map to
+first-write caller-owned buffers in one setup section. These initialized
+bytes live outside the workspace. See [placed buffers](placed-buffers.md).
+
 ### Team workspace (threadteam-rs#103)
 
 The v1 specification (tensor4all-meta `docs/design/numa-workspace-v1.md`, §4) governs; where the issue text differs, the

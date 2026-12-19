@@ -56,6 +56,7 @@ mod exec;
 pub mod ledger;
 mod park;
 mod pin;
+mod placed;
 mod places;
 mod policy;
 mod pool;
@@ -71,6 +72,7 @@ mod topology;
 #[cfg(feature = "trace")]
 pub mod trace;
 mod track;
+pub use placed::{PlacedBytes, PlacedRequest, PlacementAllocError};
 mod workspace;
 
 pub use cost::{

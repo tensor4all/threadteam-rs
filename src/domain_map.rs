@@ -681,7 +681,7 @@ impl Placer {
     }
 
     /// The node, domain and performance class of OS CPU `cpu`.
-    fn keys_of(&self, cpu: usize) -> (NodeKey, DomainKey, PerfClass) {
+    pub(crate) fn keys_of(&self, cpu: usize) -> (NodeKey, DomainKey, PerfClass) {
         let t = &self.topology;
         let node = t
             .numa_domains()

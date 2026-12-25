@@ -309,6 +309,8 @@ pub(crate) struct WorkspaceStore {
     entries: AtomicUsize,
     /// The topology-derived cap ([`default_limit`]).
     default_limit: AtomicUsize,
+    /// The width of the team ([`Pool::into_team`](crate::Pool::into_team)).
+    team_width: AtomicUsize,
     /// `PoolBuilder::workspace_limit` / `Team::set_workspace_limit`.
     limit_override: Option<usize>,
     /// Serialises reservations' accounting (cold and warm: it is brief).
@@ -348,6 +350,7 @@ impl WorkspaceStore {
             retained: AtomicUsize::new(0),
             entries: AtomicUsize::new(0),
             default_limit: AtomicUsize::new(CAP_FLOOR),
+            team_width: AtomicUsize::new(workers.max(1)),
             limit_override,
             lock: Mutex::new(()),
             allow_allocs: AtomicUsize::new(usize::MAX),
@@ -358,6 +361,16 @@ impl WorkspaceStore {
 
     pub(crate) fn set_default_limit(&self, bytes: usize) {
         self.default_limit.store(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_team_width(&self, width: usize) {
+        self.team_width.store(width.max(1), Ordering::Relaxed);
+    }
+
+    /// The cap over the team's width, rounded down to pages: entries are page-rounded.
+    pub(crate) fn member_limit(&self) -> usize {
+        let share = self.limit() / self.team_width.load(Ordering::Relaxed);
+        share - share % page_size()
     }
 
     pub(crate) fn limit(&self) -> usize {

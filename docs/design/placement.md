@@ -1180,6 +1180,12 @@ specification wins. A `Team` owns a `WorkspaceStore` (`src/workspace.rs`).
   (sysfs `cache/index*/size`, or `Topology::from_cpu_sets` plus `with_l2_bytes`); an unknown size counts as zero. Under SNC
   a domain is the L3 cut at the node boundary and each cut reports the whole L3 size, so the sum counts such an L3 once per
   domain, which only raises the cap.
+* **Member limit.** `TeamExec::workspace_member_limit` is the cap over the team's width, rounded down to pages, on every
+  token of the team. Concurrent regions of one team that each reserve at most this much per participant do not run into
+  the cap together: a caller can decide from sizes, before a reservation, whether to use the workspace. The share is
+  that of the whole team because a narrow token does not know what its siblings reserve. The promise covers one
+  reservation at a time per participant, no `per_domain` part, and a team whose earlier reservations stayed within the
+  limit too: an entry held by a live reservation counts with its retained size, which may exceed the request.
 * **Not measured.** This project's workers have one NUMA node. The checks are deterministic: injected topologies,
   recording sections, an injected allocation failure. No node-placement or timing claim is made.
 

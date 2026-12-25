@@ -303,6 +303,7 @@ impl Pool {
         let domains: Vec<crate::DomainKey> = (0..topology.domain_count())
             .map(crate::DomainKey::from_index)
             .collect();
+        team.workspace.set_team_width(width);
         team.workspace
             .set_default_limit(default_limit(topology, &domains, width));
         Ok(team)

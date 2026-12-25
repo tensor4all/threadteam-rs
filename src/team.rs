@@ -711,6 +711,64 @@ impl<'team> TeamExec<'team> {
         self.ws.is_some()
     }
 
+    /// The largest [`per_member`](crate::WorkspaceReq::per_member) size that every participant
+    /// of the team can hold at once under the workspace's cap: the cap
+    /// ([`Team::workspace_stats`](crate::Team::workspace_stats)) over the width of the team,
+    /// rounded down to pages. `None` without a workspace.
+    ///
+    /// It is the same on every token of the team, [`split`](Self::split) and
+    /// [`fork`](Self::fork) children included, however narrow. So a caller can choose between
+    /// the workspace and storage of its own from sizes alone, before it reserves, and concurrent
+    /// children that each stay within the limit do not run into the cap together.
+    ///
+    /// That holds as long as
+    ///
+    /// - each participant is in one reservation at a time. A caller that reserves again below a
+    ///   live reservation has to count both, and the outer one with the size its entries have
+    ///   kept from earlier use, not with the size it asked for;
+    /// - no request has a [`per_domain`](crate::WorkspaceReq::per_domain) part: the limit leaves
+    ///   no room for panels;
+    /// - every reservation of the team stayed within the limit. Entries never shrink while they
+    ///   are in use, so one that grew beyond the limit takes the room of another.
+    ///   [`Team::clear_workspace`](crate::Team::clear_workspace) gives it back.
+    ///
+    /// The limit follows [`Team::set_workspace_limit`](crate::Team::set_workspace_limit): a token
+    /// taken later sees the new one. After lowering the cap, clear the workspace as well if it
+    /// may hold entries from before.
+    ///
+    /// A cap of less than one page per participant gives `Some(0)`. No request fits then, so the
+    /// comparison with a size needs no special case.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use threadteam::{Exec, Pool};
+    /// let pool = Pool::builder()
+    ///     .threads(2)
+    ///     .workspace_limit(8 << 20)
+    ///     .acquire_timeout(std::time::Duration::from_secs(10))
+    ///     .build()?;
+    /// let width = pool.width().get(); // 1 without the `parallel` feature
+    /// let mut team = pool.into_team(width).expect("an idle pool");
+    /// let share = Some((8 << 20) / width);
+    /// team.exec(width)
+    ///     .team(|t| assert_eq!(t.workspace_member_limit(), share))
+    ///     .unwrap();
+    /// // a token of one participant still has its share only
+    /// team.exec(1)
+    ///     .team(|t| assert_eq!(t.workspace_member_limit(), share))
+    ///     .unwrap();
+    /// team.set_workspace_limit(1);
+    /// team.exec(width)
+    ///     .team(|t| assert_eq!(t.workspace_member_limit(), Some(0)))
+    ///     .unwrap();
+    /// Exec::serial().team(|t| assert_eq!(t.workspace_member_limit(), None)).unwrap();
+    /// # Ok::<(), threadteam::Error>(())
+    /// ```
+    pub fn workspace_member_limit(&self) -> Option<usize> {
+        self.ws.as_ref().map(|ws| ws.store.member_limit())
+    }
+
     /// The place of every participant of this scope, in participant order;
     /// `len() == size()` (v1 specification §3.3).
     ///

@@ -1005,7 +1005,6 @@ fn audit_simultaneous_growth_with_idle_pages() {
             }
         });
         let stats = team.workspace_stats();
-        eprintln!("fork={fork} {stats:?}");
         if stats.retained_bytes > stats.limit {
             violations.push((fork, stats));
         }
@@ -1018,14 +1017,18 @@ fn audit_simultaneous_growth_with_idle_pages() {
 fn audit_committed(team: &Team) {
     let store = &team.workspace;
     let retained = store.retained.load(Ordering::Acquire);
-    let mut pending = 0usize;
+    let (mut bytes, mut pending) = (0usize, 0usize);
     for level in store.levels.iter().filter_map(OnceLock::get) {
         for e in level.slots.iter().chain(level.panels.iter()) {
-            pending += e.pending.load(Ordering::Acquire);
+            bytes += e.bytes();
+            let p = e.pending.load(Ordering::Acquire);
+            assert!(p == 0 || e.busy(), "an idle entry has pending growth");
+            pending += p;
         }
     }
-    assert_eq!(store.stats().retained_bytes, retained);
-    assert_eq!(store.committed.load(Ordering::Acquire), retained + pending);
+    assert_eq!(retained, bytes);
+    assert_eq!(store.stats().retained_bytes, bytes);
+    assert_eq!(store.committed.load(Ordering::Acquire), bytes + pending);
 }
 
 #[test]

@@ -158,7 +158,7 @@ pub enum WorkspaceError {
     /// entry.
     #[error(
         "the workspace needs {required} bytes, over the cap of {configured} bytes \
-         ({retained} bytes are retained)"
+         ({retained} bytes are retained; live reservations may also have pending growth)"
     )]
     ExceedsCap {
         /// The effective cap.
@@ -670,7 +670,9 @@ fn participant_view<'a>(
 /// [`WorkspaceReservation::run_with`] (`participant_view`: `Entry::grow`, the
 /// failure record, the early return, the per-entry check) on the real
 /// entries, with the caller supplying the barrier. Two participants share one
-/// domain; participant 0 grows the panel.
+/// domain; participant 0 grows the panel. Admission (`acquire`, which records
+/// pending growth) is outside this model, so these entries start with
+/// `pending == 0`.
 #[cfg(loom)]
 #[doc(hidden)]
 pub struct GrowModel {
@@ -1049,21 +1051,17 @@ impl Drop for WorkspaceReservation<'_> {
     fn drop(&mut self) {
         let map = self.team.resolved_arc();
         if let Some(geo) = Self::geometry(&self.ws, self.team.ids, &map) {
-            if self.grow {
-                // Some promised growth was never done: release it under the
-                // store lock. A warm reservation has no pending to release and
-                // stays lock-free here.
-                let store = self.ws.store;
-                let _guard = store.lock.lock().unwrap_or_else(PoisonError::into_inner);
-                geo.each(0, self.domain.map(|_| 0), |e, _| {
+            let store = self.ws.store;
+            let grow = self.grow;
+            // Some promised growth may be undelivered: release it under the
+            // store lock. A warm reservation has none and stays lock-free.
+            let _guard = grow.then(|| store.lock.lock().unwrap_or_else(PoisonError::into_inner));
+            geo.each(0, self.domain.map(|_| 0), |e, _| {
+                if grow {
                     store.release_pending(e);
-                    e.busy.store(false, Ordering::Release);
-                });
-            } else {
-                geo.each(0, self.domain.map(|_| 0), |e, _| {
-                    e.busy.store(false, Ordering::Release);
-                });
-            }
+                }
+                e.busy.store(false, Ordering::Release);
+            });
         }
     }
 }
@@ -1084,11 +1082,12 @@ impl TeamExec<'_> {
     ///
     /// It computes, for the region's placement, the entries each participant
     /// and domain borrows and the bytes they need against the cap
-    /// ([`Team::workspace_stats`](crate::Team::workspace_stats)). Over the cap,
-    /// it frees every idle entry and tries once more. On success the entries
-    /// stay held until the reservation drops; the first section of a
-    /// reservation with entries too small grows them
-    /// ([`WorkspaceReservation::run_with`]).
+    /// ([`Team::workspace_stats`](crate::Team::workspace_stats)), counting the
+    /// pending growth promised to live reservations as well as retained pages.
+    /// Over the cap, it frees every idle entry and tries once more. On success
+    /// the entries stay held and their pending growth is committed until the
+    /// reservation drops; the first section of a reservation with entries too
+    /// small grows them ([`WorkspaceReservation::run_with`]).
     ///
     /// # Errors
     ///
@@ -1143,8 +1142,8 @@ impl TeamExec<'_> {
 }
 
 impl WorkspaceStore {
-    /// The cap check and the claim of a reservation's entries (§4.5): returns
-    /// whether any entry must grow.
+    /// The cap check, the claim of a reservation's entries and the commitment
+    /// of their pending growth (§4.5): returns whether any entry must grow.
     fn acquire(
         &self,
         geo: &Geometry<'_>,

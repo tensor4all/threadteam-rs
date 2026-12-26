@@ -7,13 +7,6 @@ All notable changes to `threadteam` are recorded here. The format follows
 
 ## [Unreleased]
 
-### Fixed
-
-- **Workspace cap under concurrent reservations (#139):** reservation admission now counts the pending growth promised
-  to live reservations in addition to actual retained pages, evicting idle entries as needed so concurrent split/fork
-  children within the per-member limit stay within the cap. `WorkspaceStats::retained_bytes` remains the actual retained
-  bytes.
-
 ### Added
 
 - **`TeamExec::workspace_member_limit(&self) -> Option<usize>`:** the largest `per_member` size that every
@@ -21,6 +14,13 @@ All notable changes to `threadteam` are recorded here. The format follows
   pages. It is the same on every token of the team, `split` and `fork` children included, and `None` without a
   workspace. A caller can choose between the workspace and its own storage from sizes, before it reserves. Existing
   APIs are unchanged.
+
+### Fixed
+
+- **Workspace cap under concurrent reservations (#139):** reservation admission now counts the pending growth promised
+  to live reservations in addition to actual retained pages, evicting idle entries as needed so concurrent split/fork
+  children within the per-member limit stay within the cap. `WorkspaceStats::retained_bytes` remains the actual retained
+  bytes.
 
 ## [0.7.4] - 2026-12-19
 

@@ -1005,7 +1005,7 @@ fn audit_simultaneous_growth_with_idle_pages() {
             }
         });
         let stats = team.workspace_stats();
-        if stats.retained_bytes > stats.limit {
+        if stats.retained_bytes != 4 * MIB || stats.retained_bytes > stats.limit {
             violations.push((fork, stats));
         }
     }

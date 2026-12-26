@@ -263,11 +263,11 @@ impl Entry {
             unsafe { os_free(prev, old) };
         }
         let growth = need - old;
-        store.retained.fetch_add(growth, Ordering::AcqRel);
         // The growth was committed at acquire: move it from pending to
         // retained; `committed` (their sum) is unchanged.
-        let pending = self.pending.swap(0, Ordering::AcqRel);
-        debug_assert!(pending == 0 || pending == growth);
+        debug_assert_eq!(self.pending.load(Ordering::Acquire), growth);
+        self.pending.swap(0, Ordering::AcqRel);
+        store.retained.fetch_add(growth, Ordering::AcqRel);
         if old == 0 {
             store.entries.fetch_add(1, Ordering::AcqRel);
         }
@@ -699,6 +699,13 @@ impl GrowModel {
         };
         m.mine(0, |_| ());
         m.mine(1, |_| ());
+        let level = m.store.level(0).expect("depth 0");
+        for me in 0..2 {
+            let slot = m.store.slot(level, me, NodeKey::from_index(0));
+            m.store.commit_pending(slot, member);
+        }
+        let panel = m.store.panel(level, 0, DomainKey::from_index(0));
+        m.store.commit_pending(panel, domain);
         m
     }
 
@@ -1156,11 +1163,13 @@ impl WorkspaceStore {
     ) -> Result<bool, WorkspaceError> {
         let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         let limit = self.limit();
-        let (mut required, mut delta, mut held, mut short) = (0usize, 0usize, false, false);
+        let (mut required, mut delta, mut held, mut short, mut oversized) =
+            (0usize, 0usize, false, false, false);
         geo.each(member, domain, |e, need| {
             held |= e.busy();
             // Per entry: any entry below its need makes the section grow.
             short |= e.bytes() < need;
+            oversized |= e.bytes() > need;
             required = required.saturating_add(need);
             delta = delta.saturating_add(need.saturating_sub(e.bytes()));
         });
@@ -1187,6 +1196,14 @@ impl WorkspaceStore {
             // they survive), then retry.
             self.free_idle();
             if over(self.committed.load(Ordering::Acquire), delta) {
+                if !oversized {
+                    claim(false);
+                    return Err(WorkspaceError::ExceedsCap {
+                        configured: limit,
+                        retained: self.retained.load(Ordering::Acquire),
+                        required,
+                    });
+                }
                 // Too big entries of ours would shrink to the request: free
                 // them too, they regrow in full.
                 geo.each(member, domain, |e, _| e.free(self));

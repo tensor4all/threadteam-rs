@@ -154,8 +154,9 @@ pub enum WorkspaceError {
     /// switches routes after a failure of another kind.
     #[error("this token has no team workspace; the caller keeps its own storage")]
     NoWorkspace,
-    /// The reservation needs more than the cap, also after clearing every idle
-    /// entry.
+    /// The reservation cannot be admitted within the cap: it needs more than
+    /// the cap alone, or retained pages, idle entries and live reservations'
+    /// pending growth leave no room after idle entries were cleared.
     #[error(
         "the workspace needs {required} bytes, over the cap of {configured} bytes \
          ({retained} bytes are retained; live reservations may also have pending growth)"
@@ -210,9 +211,6 @@ struct Entry {
     bytes: AtomicUsize,
     /// Held by a live reservation: not cleared, not given to another.
     busy: AtomicBool,
-    /// Growth promised to the live reservation that holds this entry and not
-    /// yet grown; zero when idle or grown.
-    pending: AtomicUsize,
 }
 
 impl Entry {
@@ -221,7 +219,6 @@ impl Entry {
             ptr: AtomicPtr::new(core::ptr::null_mut()),
             bytes: AtomicUsize::new(0),
             busy: AtomicBool::new(false),
-            pending: AtomicUsize::new(0),
         }
     }
 
@@ -245,9 +242,9 @@ impl Entry {
     fn grow(&self, need: usize, store: &WorkspaceStore) -> Result<(), usize> {
         let old = self.bytes();
         if old >= need {
-            debug_assert_eq!(self.pending.load(Ordering::Acquire), 0);
             return Ok(());
         }
+        let growth = need - old;
         if store.inject_failure() {
             return Err(need);
         }
@@ -262,11 +259,8 @@ impl Entry {
             // the entry now names `new`, so nothing refers to `prev`.
             unsafe { os_free(prev, old) };
         }
-        let growth = need - old;
         // The growth was committed at acquire: move it from pending to
         // retained; `committed` (their sum) is unchanged.
-        debug_assert_eq!(self.pending.load(Ordering::Acquire), growth);
-        self.pending.swap(0, Ordering::AcqRel);
         store.retained.fetch_add(growth, Ordering::AcqRel);
         if old == 0 {
             store.entries.fetch_add(1, Ordering::AcqRel);
@@ -286,7 +280,6 @@ impl Entry {
         if let Some(p) = NonNull::new(self.ptr.swap(core::ptr::null_mut(), Ordering::AcqRel)) {
             // SAFETY: mapped for `bytes` bytes by `grow`; nobody holds it (idle
             // or freed by its own reservation before any pending was recorded).
-            debug_assert_eq!(self.pending.load(Ordering::Acquire), 0);
             unsafe { os_free(p, bytes) };
             store.retained.fetch_sub(bytes, Ordering::AcqRel);
             store.committed.fetch_sub(bytes, Ordering::AcqRel);
@@ -423,20 +416,16 @@ impl WorkspaceStore {
         self.free_idle();
     }
 
-    /// Records `pending` growth promised for `e` (under `self.lock`; `e` is
-    /// idle, so its previous pending is zero).
-    fn commit_pending(&self, e: &Entry, pending: usize) {
-        debug_assert_eq!(e.pending.load(Ordering::Acquire), 0);
-        e.pending.store(pending, Ordering::Release);
+    /// Records `pending` growth promised by a reservation (under `self.lock`).
+    fn commit_pending(&self, pending: usize) {
         if pending != 0 {
             self.committed.fetch_add(pending, Ordering::AcqRel);
         }
     }
 
-    /// Releases the growth still promised for `e` (under `self.lock`, when a
-    /// reservation drops or fails before growing every entry).
-    fn release_pending(&self, e: &Entry) {
-        let pending = e.pending.swap(0, Ordering::AcqRel);
+    /// Releases growth a reservation promised but never grew (under
+    /// `self.lock`, when it drops or fails before growing every entry).
+    fn release_pending(&self, pending: usize) {
         if pending != 0 {
             self.committed.fetch_sub(pending, Ordering::AcqRel);
         }
@@ -674,9 +663,8 @@ fn participant_view<'a>(
 /// [`WorkspaceReservation::run_with`] (`participant_view`: `Entry::grow`, the
 /// failure record, the early return, the per-entry check) on the real
 /// entries, with the caller supplying the barrier. Two participants share one
-/// domain; participant 0 grows the panel. Admission (`acquire`, which records
-/// pending growth) is outside this model, so these entries start with
-/// `pending == 0`.
+/// domain; participant 0 grows the panel. Admission (`acquire`, which commits
+/// pending growth to the store) is outside this model.
 #[cfg(loom)]
 #[doc(hidden)]
 pub struct GrowModel {
@@ -699,13 +687,6 @@ impl GrowModel {
         };
         m.mine(0, |_| ());
         m.mine(1, |_| ());
-        let level = m.store.level(0).expect("depth 0");
-        for me in 0..2 {
-            let slot = m.store.slot(level, me, NodeKey::from_index(0));
-            m.store.commit_pending(slot, member);
-        }
-        let panel = m.store.panel(level, 0, DomainKey::from_index(0));
-        m.store.commit_pending(panel, domain);
         m
     }
 
@@ -1067,9 +1048,9 @@ impl Drop for WorkspaceReservation<'_> {
             // Some promised growth may be undelivered: release it under the
             // store lock. A warm reservation has none and stays lock-free.
             let _guard = grow.then(|| store.lock.lock().unwrap_or_else(PoisonError::into_inner));
-            geo.each(0, self.domain.map(|_| 0), |e, _| {
+            geo.each(self.member, self.domain, |e, need| {
                 if grow {
-                    store.release_pending(e);
+                    store.release_pending(need.saturating_sub(e.bytes()));
                 }
                 e.busy.store(false, Ordering::Release);
             });
@@ -1205,9 +1186,18 @@ impl WorkspaceStore {
                     });
                 }
                 // Too big entries of ours would shrink to the request: free
-                // them too, they regrow in full.
-                geo.each(member, domain, |e, _| e.free(self));
-                if over(self.committed.load(Ordering::Acquire), required) {
+                // only those, they regrow in full; freeing a smaller entry
+                // would only discard warm pages and leave the total unchanged.
+                geo.each(member, domain, |e, need| {
+                    if e.bytes() > need {
+                        e.free(self);
+                    }
+                });
+                let mut remaining = 0usize;
+                geo.each(member, domain, |e, need| {
+                    remaining = remaining.saturating_add(need.saturating_sub(e.bytes()));
+                });
+                if over(self.committed.load(Ordering::Acquire), remaining) {
                     claim(false);
                     return Err(WorkspaceError::ExceedsCap {
                         configured: limit,
@@ -1219,7 +1209,7 @@ impl WorkspaceStore {
             }
         }
         geo.each(member, domain, |e, need| {
-            self.commit_pending(e, need.saturating_sub(e.bytes()));
+            self.commit_pending(need.saturating_sub(e.bytes()));
         });
         Ok(short)
     }

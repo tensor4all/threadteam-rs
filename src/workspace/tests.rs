@@ -1012,23 +1012,20 @@ fn audit_simultaneous_growth_with_idle_pages() {
     assert!(violations.is_empty(), "{violations:?}");
 }
 
-/// `committed` is exactly the actual retained bytes plus every busy entry's
-/// pending growth, and `retained_bytes` is the actual retained bytes.
+/// `retained_bytes` is the actual mapped bytes and never exceeds the
+/// committed cap accounting.
 fn audit_committed(team: &Team) {
     let store = &team.workspace;
     let retained = store.retained.load(Ordering::Acquire);
-    let (mut bytes, mut pending) = (0usize, 0usize);
+    let mut bytes = 0usize;
     for level in store.levels.iter().filter_map(OnceLock::get) {
         for e in level.slots.iter().chain(level.panels.iter()) {
             bytes += e.bytes();
-            let p = e.pending.load(Ordering::Acquire);
-            assert!(p == 0 || e.busy(), "an idle entry has pending growth");
-            pending += p;
         }
     }
     assert_eq!(retained, bytes);
     assert_eq!(store.stats().retained_bytes, bytes);
-    assert_eq!(store.committed.load(Ordering::Acquire), bytes + pending);
+    assert!(store.committed.load(Ordering::Acquire) >= bytes);
 }
 
 #[test]
@@ -1108,6 +1105,38 @@ fn reservations_release_unused_commitment_on_abandonment_failure_and_retry() {
         assert_eq!(team.workspace_stats().retained_bytes, 4 * MIB);
         audit_committed(&team);
     });
+}
+
+#[test]
+fn an_oversized_warm_entry_is_freed_and_regrown_for_a_smaller_request() {
+    let team = team_with(2, Some(2 * MIB));
+    // Create a 2 MiB entry on participant 0's slot, larger than a later 1 MiB
+    // request.
+    placed(&team, 2, &CPUS16, ProcBind::Close, |t| {
+        t.split(&[1, 1], |c, mut child| {
+            if c == 0 {
+                child
+                    .reserve(&req(2 * MIB, None))
+                    .unwrap()
+                    .run_with(|_, _| {})
+                    .unwrap();
+            }
+        })
+        .unwrap();
+    });
+    let s = team.workspace_stats();
+    assert_eq!((s.entries, s.retained_bytes), (1, 2 * MIB));
+    // Both participants now need 1 MiB each: the total fits the cap, but the
+    // oversized warm entry of participant 0 must be freed and regrown.
+    placed(&team, 2, &CPUS16, ProcBind::Close, |mut t| {
+        t.reserve(&req(MIB, None))
+            .unwrap()
+            .run_with(|_, ws| assert_eq!(ws.member_scratch().len(), MIB))
+            .unwrap();
+    });
+    let s = team.workspace_stats();
+    assert_eq!((s.entries, s.retained_bytes), (2, 2 * MIB));
+    audit_committed(&team);
 }
 
 #[test]

@@ -730,8 +730,9 @@ impl<'team> TeamExec<'team> {
     /// - no request has a [`per_domain`](crate::WorkspaceReq::per_domain) part: the limit leaves
     ///   no room for panels;
     /// - every reservation of the team stayed within the limit. Entries never shrink while they
-    ///   are in use, so one that grew beyond the limit takes the room of another.
-    ///   [`Team::clear_workspace`](crate::Team::clear_workspace) gives it back.
+    ///   are in use, so one that grew beyond the limit takes the room of another until it is
+    ///   idle and evicted under pressure (a later request smaller than that entry frees and
+    ///   regrows it), or [`Team::clear_workspace`](crate::Team::clear_workspace) gives it back.
     ///
     /// The limit follows [`Team::set_workspace_limit`](crate::Team::set_workspace_limit): a token
     /// taken later sees the new one. After lowering the cap, clear the workspace as well if it

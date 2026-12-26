@@ -1045,6 +1045,24 @@ fn reservations_release_unused_commitment_on_abandonment_failure_and_retry() {
         assert_eq!(team.workspace.committed.load(Ordering::Acquire), 0);
         audit_committed(&team);
 
+        // A live reservation's un-grown promise refuses a nested request even
+        // with zero actual retained bytes.
+        let parent = t.reserve(&r).unwrap();
+        parent
+            .split(&[2, 2], |_, mut child| {
+                assert_eq!(
+                    child.reserve(&req(MIB, None)).unwrap_err(),
+                    WorkspaceError::ExceedsCap {
+                        configured: 4 * MIB,
+                        retained: 0,
+                        required: 2 * MIB,
+                    }
+                );
+            })
+            .unwrap();
+        assert_eq!(team.workspace.committed.load(Ordering::Acquire), 0);
+        audit_committed(&team);
+
         // A partial allocation failure keeps the promise exact: one entry is
         // actually retained, the rest is still pending.
         team.fail_workspace_alloc_after(Some(1));

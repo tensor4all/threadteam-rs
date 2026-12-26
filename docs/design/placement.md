@@ -1162,7 +1162,7 @@ specification wins. A `Team` owns a `WorkspaceStore` (`src/workspace.rs`).
   against the cap under one mutex, including the pending growth promised to live reservations, marks them held and
   allocates no workspace pages (the depth's level metadata is allocated lazily on first use). Warm, it reads each
   entry's size (no dispatch, no allocation). Over the cap it frees every idle entry (never one held by a live
-  reservation) and retries once.
+  reservation) and retries once; if its own entries are larger than the request, it may free and regrow them too.
   `TeamExec::has_workspace` reports whether `reserve` on the token can avoid `WorkspaceError::NoWorkspace`; it is
   stable for the token's life and inherited unchanged by `reborrow`, `split` and `fork` children.
 * **Grow.** `WorkspaceReservation::ensure` runs the grow phase on its own when called ahead of time: a cold call

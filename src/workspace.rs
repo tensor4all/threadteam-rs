@@ -163,8 +163,8 @@ pub enum WorkspaceError {
     ExceedsCap {
         /// The effective cap.
         configured: usize,
-        /// Bytes actually retained (mapped pages) after the idle entries were
-        /// cleared. Admission also counts pending growth of live reservations.
+        /// Bytes actually retained (mapped pages) at the refusal. Admission
+        /// also counts pending growth of live reservations.
         retained: usize,
         /// Bytes the reservation needs in total (entries rounded to pages).
         required: usize,
@@ -245,6 +245,7 @@ impl Entry {
     fn grow(&self, need: usize, store: &WorkspaceStore) -> Result<(), usize> {
         let old = self.bytes();
         if old >= need {
+            debug_assert_eq!(self.pending.load(Ordering::Acquire), 0);
             return Ok(());
         }
         if store.inject_failure() {
@@ -285,6 +286,7 @@ impl Entry {
         if let Some(p) = NonNull::new(self.ptr.swap(core::ptr::null_mut(), Ordering::AcqRel)) {
             // SAFETY: mapped for `bytes` bytes by `grow`; nobody holds it (idle
             // or freed by its own reservation before any pending was recorded).
+            debug_assert_eq!(self.pending.load(Ordering::Acquire), 0);
             unsafe { os_free(p, bytes) };
             store.retained.fetch_sub(bytes, Ordering::AcqRel);
             store.committed.fetch_sub(bytes, Ordering::AcqRel);
@@ -319,9 +321,11 @@ pub(crate) struct WorkspaceStore {
     levels: [OnceLock<Level>; MAX_DEPTH],
     /// Actual mapped bytes (the `retained_bytes` statistic).
     retained: AtomicUsize,
-    /// `retained` plus pending growth committed to live reservations. All
-    /// changes are serialised by `lock`, except that `grow` moves bytes from
-    /// pending to retained without changing their sum.
+    /// `retained` plus pending growth committed to live reservations. On
+    /// concurrent paths (`acquire`, cold `Drop`, and `free_idle` from
+    /// `acquire`) changes are serialised by `lock`; `grow` moves bytes from
+    /// pending to retained without changing their sum, and `clear`/`set_limit`
+    /// run under `&mut self`.
     committed: AtomicUsize,
     entries: AtomicUsize,
     /// The topology-derived cap ([`default_limit`]).

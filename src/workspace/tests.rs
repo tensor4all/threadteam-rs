@@ -785,3 +785,214 @@ fn has_workspace_matches_reserve_and_is_inherited_by_reborrow_split_and_fork() {
         .team(|t| assert!(!t.has_workspace()))
         .unwrap();
 }
+
+#[test]
+fn the_member_limit_is_the_share_of_the_team_on_every_token() {
+    // The pool is wider than the team: the team's width counts.
+    let pool = Pool::builder()
+        .threads(6)
+        .workspace_limit(8 * MIB + 5)
+        .acquire_timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let mut team = pool.into_team(4).expect("an idle pool");
+    let check = |team: &Team, want: usize| {
+        for width in [1, 2, 4] {
+            team.exec(width)
+                .team(|mut t| {
+                    assert_eq!(t.workspace_member_limit(), Some(want));
+                    assert_eq!(t.reborrow().workspace_member_limit(), Some(want));
+                    t.reborrow()
+                        .split(&vec![1; width], |_, child| {
+                            assert_eq!(child.workspace_member_limit(), Some(want));
+                        })
+                        .unwrap();
+                    t.fork(width, |_, child| {
+                        assert_eq!(child.workspace_member_limit(), Some(want));
+                    });
+                })
+                .unwrap();
+        }
+    };
+    check(&team, 2 * MIB);
+    // A token taken later sees the new cap; the share is whole pages.
+    let page = page_size();
+    team.set_workspace_limit(4 * (3 * page) + 4 * page - 1);
+    check(&team, 3 * page);
+
+    let pool = Pool::builder().threads(1).build().unwrap();
+    Exec::new(&pool, 1)
+        .unwrap()
+        .team(|t| assert_eq!(t.workspace_member_limit(), None))
+        .unwrap();
+    Exec::serial()
+        .team(|t| assert_eq!(t.workspace_member_limit(), None))
+        .unwrap();
+}
+
+#[test]
+fn a_cap_below_a_page_per_participant_gives_a_member_limit_of_zero() {
+    let page = page_size();
+    let team = team_with(2, Some(2 * page - 1));
+    team.exec(2)
+        .team(|mut t| {
+            assert_eq!(t.workspace_member_limit(), Some(0));
+            // The smallest request is over it, and is indeed refused.
+            assert!(matches!(
+                t.reserve(&req(1, None)),
+                Err(WorkspaceError::ExceedsCap { .. })
+            ));
+        })
+        .unwrap();
+}
+
+/// Reserves `size` in this scope and in no other, and keeps it until every one of `all` scopes
+/// holds its own. A refusal is returned after the wait, so that it cannot hang the others.
+fn hold_together(t: &mut TeamExec<'_>, size: usize, all: &std::sync::Barrier) -> bool {
+    let mut held = t.reserve(&req(size, None));
+    let ran = match &mut held {
+        Ok(r) => r
+            .run_with(|_, ws| assert!(ws.member_scratch().len() >= size))
+            .is_ok(),
+        Err(_) => false,
+    };
+    all.wait();
+    ran
+}
+
+/// Two halves of `team`, placed on `cpus`, reserve the member limit at the same time.
+fn halves_fit(team: &Team, cpus: &[usize], fork: bool) -> bool {
+    let (all, fits) = (std::sync::Barrier::new(2), AtomicUsize::new(0));
+    placed(team, 4, cpus, ProcBind::Close, |t| {
+        let size = t.workspace_member_limit().unwrap();
+        let half = |_: usize, mut child: TeamExec<'_>| {
+            assert_eq!(child.size().get(), 2);
+            if hold_together(&mut child, size, &all) {
+                fits.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        if fork {
+            t.fork(2, half);
+        } else {
+            t.split(&[2, 2], half).unwrap();
+        }
+    });
+    fits.into_inner() == 2
+}
+
+/// The whole team reserves the member limit on `cpus`, and releases it.
+fn fill(team: &Team, cpus: &[usize]) {
+    placed(team, 4, cpus, ProcBind::Close, |mut t| {
+        let size = t.workspace_member_limit().unwrap();
+        t.reserve(&req(size, None))
+            .unwrap()
+            .run_with(|_, _| {})
+            .unwrap();
+    });
+    let s = team.workspace_stats();
+    assert_eq!((s.entries, s.retained_bytes), (4, s.limit));
+}
+
+#[test]
+fn two_halves_at_the_member_limit_fit_in_a_full_workspace() {
+    for fork in [false, true] {
+        for _ in 0..20 {
+            let team = team_with(4, Some(4 * MIB));
+            // The same places: the halves take the entries the whole team left.
+            fill(&team, &CPUS16[..8]);
+            assert!(halves_fit(&team, &CPUS16[..8], fork));
+            // The other node: they need new ones, and the idle ones have to make room.
+            assert!(halves_fit(&team, &CPUS16[8..], fork));
+            assert_eq!(team.workspace_stats().retained_bytes, 4 * MIB);
+        }
+    }
+}
+
+#[test]
+fn two_halves_at_the_member_limit_fit_after_a_nested_level_filled_the_workspace() {
+    for fork in [false, true] {
+        let team = team_with(4, Some(4 * MIB));
+        // Entries of the first level (a page each) and of the second (the rest).
+        placed(&team, 4, &CPUS16, ProcBind::Close, |mut t| {
+            let outer = t.reserve(&req(1, None)).unwrap();
+            outer
+                .split(&[2, 2], |_, mut child| {
+                    let size = MIB - page_size();
+                    child
+                        .reserve(&req(size, None))
+                        .unwrap()
+                        .run_with(|_, _| {})
+                        .unwrap();
+                })
+                .unwrap();
+        });
+        assert!(team.workspace_stats().retained_bytes >= 4 * (MIB - page_size()));
+        assert!(halves_fit(&team, &CPUS16, fork));
+    }
+}
+
+#[test]
+fn an_entry_beyond_the_member_limit_takes_the_room_of_another_until_cleared() {
+    // Outside the promise: one participant took the whole cap before.
+    let mut team = team_with(2, Some(2 * MIB));
+    placed(&team, 2, &CPUS16, ProcBind::Close, |t| {
+        t.split(&[1, 1], |c, mut child| {
+            if c == 0 {
+                child
+                    .reserve(&req(2 * MIB, None))
+                    .unwrap()
+                    .run_with(|_, _| {})
+                    .unwrap();
+            }
+        })
+        .unwrap();
+    });
+    // The leader holds its slot first, so that the other child cannot clear it as idle.
+    let second_fits = |team: &Team| {
+        let (held, done) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        let fits = AtomicUsize::new(0);
+        placed(team, 2, &CPUS16, ProcBind::Close, |t| {
+            assert_eq!(t.workspace_member_limit(), Some(MIB));
+            t.split(&[1, 1], |c, mut child| {
+                if c == 0 {
+                    let own = child.reserve(&req(MIB, None));
+                    held.wait();
+                    done.wait();
+                    drop(own.unwrap());
+                } else {
+                    held.wait();
+                    let ok = child.reserve(&req(MIB, None)).is_ok();
+                    done.wait();
+                    fits.store(ok.into(), Ordering::SeqCst);
+                }
+            })
+            .unwrap();
+        });
+        fits.into_inner() == 1
+    };
+    assert!(!second_fits(&team));
+    team.clear_workspace();
+    assert!(second_fits(&team));
+}
+
+#[test]
+fn a_live_outer_reservation_counts_with_what_its_entries_kept() {
+    // Outside the promise: a small outer reservation on slots that grew to the limit before.
+    let team = team_with(2, Some(2 * MIB));
+    placed(&team, 2, &CPUS16, ProcBind::Close, |mut t| {
+        let size = t.workspace_member_limit().unwrap();
+        t.reserve(&req(size, None))
+            .unwrap()
+            .run_with(|_, _| {})
+            .unwrap();
+        t.reserve(&req(1, None))
+            .unwrap()
+            .split(&[2], |_, mut child| {
+                assert!(matches!(
+                    child.reserve(&req(1, None)),
+                    Err(WorkspaceError::ExceedsCap { .. })
+                ));
+            })
+            .unwrap();
+    });
+}

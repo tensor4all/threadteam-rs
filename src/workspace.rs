@@ -158,12 +158,13 @@ pub enum WorkspaceError {
     /// entry.
     #[error(
         "the workspace needs {required} bytes, over the cap of {configured} bytes \
-         ({retained} bytes are held by live reservations)"
+         ({retained} bytes are retained)"
     )]
     ExceedsCap {
         /// The effective cap.
         configured: usize,
-        /// Bytes still retained after the idle entries were cleared.
+        /// Bytes actually retained (mapped pages) after the idle entries were
+        /// cleared. Admission also counts pending growth of live reservations.
         retained: usize,
         /// Bytes the reservation needs in total (entries rounded to pages).
         required: usize,
@@ -209,6 +210,9 @@ struct Entry {
     bytes: AtomicUsize,
     /// Held by a live reservation: not cleared, not given to another.
     busy: AtomicBool,
+    /// Growth promised to the live reservation that holds this entry and not
+    /// yet grown; zero when idle or grown.
+    pending: AtomicUsize,
 }
 
 impl Entry {
@@ -217,6 +221,7 @@ impl Entry {
             ptr: AtomicPtr::new(core::ptr::null_mut()),
             bytes: AtomicUsize::new(0),
             busy: AtomicBool::new(false),
+            pending: AtomicUsize::new(0),
         }
     }
 
@@ -256,7 +261,12 @@ impl Entry {
             // the entry now names `new`, so nothing refers to `prev`.
             unsafe { os_free(prev, old) };
         }
-        store.retained.fetch_add(need - old, Ordering::AcqRel);
+        let growth = need - old;
+        store.retained.fetch_add(growth, Ordering::AcqRel);
+        // The growth was committed at acquire: move it from pending to
+        // retained; `committed` (their sum) is unchanged.
+        let pending = self.pending.swap(0, Ordering::AcqRel);
+        debug_assert!(pending == 0 || pending == growth);
         if old == 0 {
             store.entries.fetch_add(1, Ordering::AcqRel);
         }
@@ -273,9 +283,11 @@ impl Entry {
     fn free(&self, store: &WorkspaceStore) {
         let bytes = self.bytes.swap(0, Ordering::AcqRel);
         if let Some(p) = NonNull::new(self.ptr.swap(core::ptr::null_mut(), Ordering::AcqRel)) {
-            // SAFETY: mapped for `bytes` bytes by `grow`; nobody holds it (idle).
+            // SAFETY: mapped for `bytes` bytes by `grow`; nobody holds it (idle
+            // or freed by its own reservation before any pending was recorded).
             unsafe { os_free(p, bytes) };
             store.retained.fetch_sub(bytes, Ordering::AcqRel);
+            store.committed.fetch_sub(bytes, Ordering::AcqRel);
             store.entries.fetch_sub(1, Ordering::AcqRel);
         }
     }
@@ -305,7 +317,12 @@ pub(crate) struct WorkspaceStore {
     /// Domain keys plus one for `Unknown`.
     domains: usize,
     levels: [OnceLock<Level>; MAX_DEPTH],
+    /// Actual mapped bytes (the `retained_bytes` statistic).
     retained: AtomicUsize,
+    /// `retained` plus pending growth committed to live reservations. All
+    /// changes are serialised by `lock`, except that `grow` moves bytes from
+    /// pending to retained without changing their sum.
+    committed: AtomicUsize,
     entries: AtomicUsize,
     /// The topology-derived cap ([`default_limit`]).
     default_limit: AtomicUsize,
@@ -348,6 +365,7 @@ impl WorkspaceStore {
             domains: domains + 1,
             levels: [const { OnceLock::new() }; MAX_DEPTH],
             retained: AtomicUsize::new(0),
+            committed: AtomicUsize::new(0),
             entries: AtomicUsize::new(0),
             default_limit: AtomicUsize::new(CAP_FLOOR),
             team_width: AtomicUsize::new(workers.max(1)),
@@ -401,11 +419,31 @@ impl WorkspaceStore {
         self.free_idle();
     }
 
+    /// Records `pending` growth promised for `e` (under `self.lock`; `e` is
+    /// idle, so its previous pending is zero).
+    fn commit_pending(&self, e: &Entry, pending: usize) {
+        debug_assert_eq!(e.pending.load(Ordering::Acquire), 0);
+        e.pending.store(pending, Ordering::Release);
+        if pending != 0 {
+            self.committed.fetch_add(pending, Ordering::AcqRel);
+        }
+    }
+
+    /// Releases the growth still promised for `e` (under `self.lock`, when a
+    /// reservation drops or fails before growing every entry).
+    fn release_pending(&self, e: &Entry) {
+        let pending = e.pending.swap(0, Ordering::AcqRel);
+        if pending != 0 {
+            self.committed.fetch_sub(pending, Ordering::AcqRel);
+        }
+    }
+
     /// Frees every entry no live reservation holds. Callers: `clear`/`set_limit`
-    /// (`&mut Team` or `&mut self`: no reservation can exist), and `acquire`
-    /// under `self.lock` after it has claimed its own entries. A reservation
-    /// claims (`busy`) its entries under that same lock before any grow, and
-    /// only a claimed entry is grown, so an idle entry is never racing a grow.
+    /// (`&mut Team` or `&mut self`: no reservation can exist, so pending is
+    /// zero and `committed == retained`), and `acquire` under `self.lock` after
+    /// it has claimed its own entries. A reservation claims (`busy`) its
+    /// entries under that same lock before any grow, and only a claimed entry
+    /// is grown, so an idle entry is never racing a grow.
     fn free_idle(&self) {
         for level in self.levels.iter().filter_map(OnceLock::get) {
             for e in level.slots.iter().chain(level.panels.iter()) {
@@ -1011,9 +1049,21 @@ impl Drop for WorkspaceReservation<'_> {
     fn drop(&mut self) {
         let map = self.team.resolved_arc();
         if let Some(geo) = Self::geometry(&self.ws, self.team.ids, &map) {
-            geo.each(0, self.domain.map(|_| 0), |e, _| {
-                e.busy.store(false, Ordering::Release);
-            });
+            if self.grow {
+                // Some promised growth was never done: release it under the
+                // store lock. A warm reservation has no pending to release and
+                // stays lock-free here.
+                let store = self.ws.store;
+                let _guard = store.lock.lock().unwrap_or_else(PoisonError::into_inner);
+                geo.each(0, self.domain.map(|_| 0), |e, _| {
+                    store.release_pending(e);
+                    e.busy.store(false, Ordering::Release);
+                });
+            } else {
+                geo.each(0, self.domain.map(|_| 0), |e, _| {
+                    e.busy.store(false, Ordering::Release);
+                });
+            }
         }
     }
 }
@@ -1116,39 +1166,41 @@ impl WorkspaceStore {
                 "an entry is held by a live reservation",
             ));
         }
-        let over = |retained: usize, delta: usize| retained.saturating_add(delta) > limit;
-        let retained = self.retained.load(Ordering::Acquire);
+        let over = |committed: usize, need: usize| committed.saturating_add(need) > limit;
         if required > limit {
             // The request alone does not fit: nothing to clear can help.
             return Err(WorkspaceError::ExceedsCap {
                 configured: limit,
-                retained,
+                retained: self.retained.load(Ordering::Acquire),
                 required,
             });
         }
         let claim = |on: bool| geo.each(member, domain, |e, _| e.busy.store(on, Ordering::Release));
         claim(true);
-        if over(retained, delta) {
-            // Retained idle entries block it: clear the unused ones (this
-            // reservation's own are held now, so they survive), then retry.
+        // `committed` includes pending growth promised to live reservations.
+        if over(self.committed.load(Ordering::Acquire), delta) {
+            // Retained idle entries or other reservations' commitments block
+            // it: clear the idle ones (this reservation's own are held now, so
+            // they survive), then retry.
             self.free_idle();
-            let retained = self.retained.load(Ordering::Acquire);
-            if over(retained, delta) {
+            if over(self.committed.load(Ordering::Acquire), delta) {
                 // Too big entries of ours would shrink to the request: free
                 // them too, they regrow in full.
                 geo.each(member, domain, |e, _| e.free(self));
-                let retained = self.retained.load(Ordering::Acquire);
-                if over(retained, required) {
+                if over(self.committed.load(Ordering::Acquire), required) {
                     claim(false);
                     return Err(WorkspaceError::ExceedsCap {
                         configured: limit,
-                        retained,
+                        retained: self.retained.load(Ordering::Acquire),
                         required,
                     });
                 }
                 short = true;
             }
         }
+        geo.each(member, domain, |e, need| {
+            self.commit_pending(e, need.saturating_sub(e.bytes()));
+        });
         Ok(short)
     }
 }

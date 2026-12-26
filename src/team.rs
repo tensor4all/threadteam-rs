@@ -725,7 +725,8 @@ impl<'team> TeamExec<'team> {
     ///
     /// - each participant is in one reservation at a time. A caller that reserves again below a
     ///   live reservation has to count both, and the outer one with the size its entries have
-    ///   kept from earlier use, not with the size it asked for;
+    ///   kept from earlier use, not with the size it asked for (live reservations also count any
+    ///   growth they still have pending);
     /// - no request has a [`per_domain`](crate::WorkspaceReq::per_domain) part: the limit leaves
     ///   no room for panels;
     /// - every reservation of the team stayed within the limit. Entries never shrink while they

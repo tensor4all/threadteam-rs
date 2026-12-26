@@ -158,7 +158,7 @@ pub enum WorkspaceError {
     /// the cap alone, or retained pages, idle entries and live reservations'
     /// pending growth leave no room after idle entries were cleared.
     #[error(
-        "the workspace needs {required} bytes, over the cap of {configured} bytes \
+        "the workspace cannot admit {required} bytes under the cap of {configured} bytes \
          ({retained} bytes are retained; live reservations may also have pending growth)"
     )]
     ExceedsCap {
@@ -244,7 +244,6 @@ impl Entry {
         if old >= need {
             return Ok(());
         }
-        let growth = need - old;
         if store.inject_failure() {
             return Err(need);
         }
@@ -261,7 +260,7 @@ impl Entry {
         }
         // The growth was committed at acquire: move it from pending to
         // retained; `committed` (their sum) is unchanged.
-        store.retained.fetch_add(growth, Ordering::AcqRel);
+        store.retained.fetch_add(need - old, Ordering::AcqRel);
         if old == 0 {
             store.entries.fetch_add(1, Ordering::AcqRel);
         }
@@ -274,14 +273,17 @@ impl Entry {
         Ok(())
     }
 
-    /// Gives the pages back (an idle entry only).
+    /// Gives the pages back (an idle entry, or a busy entry its own reservation
+    /// frees under pressure before it has committed any pending growth).
     fn free(&self, store: &WorkspaceStore) {
         let bytes = self.bytes.swap(0, Ordering::AcqRel);
         if let Some(p) = NonNull::new(self.ptr.swap(core::ptr::null_mut(), Ordering::AcqRel)) {
-            // SAFETY: mapped for `bytes` bytes by `grow`; nobody holds it (idle
-            // or freed by its own reservation before any pending was recorded).
+            // SAFETY: mapped for `bytes` bytes by `grow`; nobody else uses it
+            // (idle, or freed by its own reservation under the store lock).
             unsafe { os_free(p, bytes) };
             store.retained.fetch_sub(bytes, Ordering::AcqRel);
+            // Only actual retained bytes: an idle entry has no pending growth,
+            // and an own busy entry is freed before its pending is committed.
             store.committed.fetch_sub(bytes, Ordering::AcqRel);
             store.entries.fetch_sub(1, Ordering::AcqRel);
         }
@@ -414,21 +416,6 @@ impl WorkspaceStore {
     pub(crate) fn clear(&self) {
         // `Team::clear_workspace` takes `&mut Team`: every entry is idle.
         self.free_idle();
-    }
-
-    /// Records `pending` growth promised by a reservation (under `self.lock`).
-    fn commit_pending(&self, pending: usize) {
-        if pending != 0 {
-            self.committed.fetch_add(pending, Ordering::AcqRel);
-        }
-    }
-
-    /// Releases growth a reservation promised but never grew (under
-    /// `self.lock`, when it drops or fails before growing every entry).
-    fn release_pending(&self, pending: usize) {
-        if pending != 0 {
-            self.committed.fetch_sub(pending, Ordering::AcqRel);
-        }
     }
 
     /// Frees every entry no live reservation holds. Callers: `clear`/`set_limit`
@@ -1050,7 +1037,10 @@ impl Drop for WorkspaceReservation<'_> {
             let _guard = grow.then(|| store.lock.lock().unwrap_or_else(PoisonError::into_inner));
             geo.each(self.member, self.domain, |e, need| {
                 if grow {
-                    store.release_pending(need.saturating_sub(e.bytes()));
+                    let pending = need.saturating_sub(e.bytes());
+                    if pending != 0 {
+                        store.committed.fetch_sub(pending, Ordering::AcqRel);
+                    }
                 }
                 e.busy.store(false, Ordering::Release);
             });
@@ -1170,6 +1160,7 @@ impl WorkspaceStore {
         }
         let claim = |on: bool| geo.each(member, domain, |e, _| e.busy.store(on, Ordering::Release));
         claim(true);
+        let mut pending = delta;
         // `committed` includes pending growth promised to live reservations.
         if over(self.committed.load(Ordering::Acquire), delta) {
             // Retained idle entries or other reservations' commitments block
@@ -1206,11 +1197,12 @@ impl WorkspaceStore {
                     });
                 }
                 short = true;
+                pending = remaining;
             }
         }
-        geo.each(member, domain, |e, need| {
-            self.commit_pending(need.saturating_sub(e.bytes()));
-        });
+        if pending != 0 {
+            self.committed.fetch_add(pending, Ordering::AcqRel);
+        }
         Ok(short)
     }
 }

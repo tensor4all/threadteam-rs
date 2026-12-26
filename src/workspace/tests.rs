@@ -991,9 +991,9 @@ fn audit_simultaneous_growth_with_idle_pages() {
         placed(&team, 4, &CPUS16[8..], ProcBind::Close, |t| {
             let half = |_: usize, mut child: TeamExec<'_>| {
                 let size = child.workspace_member_limit().unwrap();
-                assert_eq!(size, MIB);
                 let held = child.reserve(&req(size, None));
                 both_reserved.wait();
+                assert_eq!(size, MIB);
                 held.unwrap()
                     .run_with(|_, ws| assert!(ws.member_scratch().len() >= size))
                     .unwrap();
@@ -1017,15 +1017,20 @@ fn audit_simultaneous_growth_with_idle_pages() {
 fn audit_committed(team: &Team) {
     let store = &team.workspace;
     let retained = store.retained.load(Ordering::Acquire);
-    let mut bytes = 0usize;
+    let (mut bytes, mut busy) = (0usize, false);
     for level in store.levels.iter().filter_map(OnceLock::get) {
         for e in level.slots.iter().chain(level.panels.iter()) {
             bytes += e.bytes();
+            busy |= e.busy();
         }
     }
+    let committed = store.committed.load(Ordering::Acquire);
     assert_eq!(retained, bytes);
-    assert_eq!(store.stats().retained_bytes, bytes);
-    assert!(store.committed.load(Ordering::Acquire) >= bytes);
+    assert!(committed >= bytes);
+    assert!(committed <= store.limit());
+    if !busy {
+        assert_eq!(committed, bytes, "no live reservation holds pending growth");
+    }
 }
 
 #[test]

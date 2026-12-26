@@ -20,7 +20,7 @@ All notable changes to `threadteam` are recorded here. The format follows
 - **Workspace cap under concurrent reservations (#139):** reservation admission now counts the pending growth promised
   to live reservations in addition to actual retained pages, evicting idle entries as needed so concurrent split/fork
   children within the per-member limit stay within the cap. `WorkspaceStats::retained_bytes` remains the actual retained
-  bytes.
+  bytes. A later request on an idle oversized entry smaller than that entry may free and regrow it.
 
 ## [0.7.4] - 2026-12-19
 

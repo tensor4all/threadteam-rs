@@ -154,16 +154,18 @@ pub enum WorkspaceError {
     /// switches routes after a failure of another kind.
     #[error("this token has no team workspace; the caller keeps its own storage")]
     NoWorkspace,
-    /// The reservation needs more than the cap, also after clearing every idle
-    /// entry.
+    /// The reservation cannot be admitted within the cap: it needs more than
+    /// the cap alone, or retained pages, idle entries and live reservations'
+    /// pending growth leave no room after idle entries were cleared.
     #[error(
-        "the workspace needs {required} bytes, over the cap of {configured} bytes \
-         ({retained} bytes are held by live reservations)"
+        "the workspace cannot admit {required} bytes under the cap of {configured} bytes \
+         ({retained} bytes are retained; live reservations may also have pending growth)"
     )]
     ExceedsCap {
         /// The effective cap.
         configured: usize,
-        /// Bytes still retained after the idle entries were cleared.
+        /// Bytes actually retained (mapped pages) at the refusal. Admission
+        /// also counts pending growth of live reservations.
         retained: usize,
         /// Bytes the reservation needs in total (entries rounded to pages).
         required: usize,
@@ -256,6 +258,8 @@ impl Entry {
             // the entry now names `new`, so nothing refers to `prev`.
             unsafe { os_free(prev, old) };
         }
+        // The growth was committed at acquire: move it from pending to
+        // retained; `committed` (their sum) is unchanged.
         store.retained.fetch_add(need - old, Ordering::AcqRel);
         if old == 0 {
             store.entries.fetch_add(1, Ordering::AcqRel);
@@ -269,13 +273,18 @@ impl Entry {
         Ok(())
     }
 
-    /// Gives the pages back (an idle entry only).
+    /// Gives the pages back (an idle entry, or a busy entry its own reservation
+    /// frees under pressure before it has committed any pending growth).
     fn free(&self, store: &WorkspaceStore) {
         let bytes = self.bytes.swap(0, Ordering::AcqRel);
         if let Some(p) = NonNull::new(self.ptr.swap(core::ptr::null_mut(), Ordering::AcqRel)) {
-            // SAFETY: mapped for `bytes` bytes by `grow`; nobody holds it (idle).
+            // SAFETY: mapped for `bytes` bytes by `grow`; nobody else uses it
+            // (idle, or freed by its own reservation under the store lock).
             unsafe { os_free(p, bytes) };
             store.retained.fetch_sub(bytes, Ordering::AcqRel);
+            // Only actual retained bytes: an idle entry has no pending growth,
+            // and an own busy entry is freed before its pending is committed.
+            store.committed.fetch_sub(bytes, Ordering::AcqRel);
             store.entries.fetch_sub(1, Ordering::AcqRel);
         }
     }
@@ -305,7 +314,14 @@ pub(crate) struct WorkspaceStore {
     /// Domain keys plus one for `Unknown`.
     domains: usize,
     levels: [OnceLock<Level>; MAX_DEPTH],
+    /// Actual mapped bytes (the `retained_bytes` statistic).
     retained: AtomicUsize,
+    /// `retained` plus pending growth committed to live reservations. On
+    /// concurrent paths (`acquire`, cold `Drop`, and `free_idle` from
+    /// `acquire`) changes are serialised by `lock`; `grow` moves bytes from
+    /// pending to retained without changing their sum, and `clear`/`set_limit`
+    /// run under `&mut self`.
+    committed: AtomicUsize,
     entries: AtomicUsize,
     /// The topology-derived cap ([`default_limit`]).
     default_limit: AtomicUsize,
@@ -348,6 +364,7 @@ impl WorkspaceStore {
             domains: domains + 1,
             levels: [const { OnceLock::new() }; MAX_DEPTH],
             retained: AtomicUsize::new(0),
+            committed: AtomicUsize::new(0),
             entries: AtomicUsize::new(0),
             default_limit: AtomicUsize::new(CAP_FLOOR),
             team_width: AtomicUsize::new(workers.max(1)),
@@ -402,10 +419,11 @@ impl WorkspaceStore {
     }
 
     /// Frees every entry no live reservation holds. Callers: `clear`/`set_limit`
-    /// (`&mut Team` or `&mut self`: no reservation can exist), and `acquire`
-    /// under `self.lock` after it has claimed its own entries. A reservation
-    /// claims (`busy`) its entries under that same lock before any grow, and
-    /// only a claimed entry is grown, so an idle entry is never racing a grow.
+    /// (`&mut Team` or `&mut self`: no reservation can exist, so pending is
+    /// zero and `committed == retained`), and `acquire` under `self.lock` after
+    /// it has claimed its own entries. A reservation claims (`busy`) its
+    /// entries under that same lock before any grow, and only a claimed entry
+    /// is grown, so an idle entry is never racing a grow.
     fn free_idle(&self) {
         for level in self.levels.iter().filter_map(OnceLock::get) {
             for e in level.slots.iter().chain(level.panels.iter()) {
@@ -632,7 +650,8 @@ fn participant_view<'a>(
 /// [`WorkspaceReservation::run_with`] (`participant_view`: `Entry::grow`, the
 /// failure record, the early return, the per-entry check) on the real
 /// entries, with the caller supplying the barrier. Two participants share one
-/// domain; participant 0 grows the panel.
+/// domain; participant 0 grows the panel. Admission (`acquire`, which commits
+/// pending growth to the store) is outside this model.
 #[cfg(loom)]
 #[doc(hidden)]
 pub struct GrowModel {
@@ -1011,7 +1030,18 @@ impl Drop for WorkspaceReservation<'_> {
     fn drop(&mut self) {
         let map = self.team.resolved_arc();
         if let Some(geo) = Self::geometry(&self.ws, self.team.ids, &map) {
-            geo.each(0, self.domain.map(|_| 0), |e, _| {
+            let store = self.ws.store;
+            let grow = self.grow;
+            // Some promised growth may be undelivered: release it under the
+            // store lock. A warm reservation has none and stays lock-free.
+            let _guard = grow.then(|| store.lock.lock().unwrap_or_else(PoisonError::into_inner));
+            geo.each(self.member, self.domain, |e, need| {
+                if grow {
+                    let pending = need.saturating_sub(e.bytes());
+                    if pending != 0 {
+                        store.committed.fetch_sub(pending, Ordering::AcqRel);
+                    }
+                }
                 e.busy.store(false, Ordering::Release);
             });
         }
@@ -1034,11 +1064,12 @@ impl TeamExec<'_> {
     ///
     /// It computes, for the region's placement, the entries each participant
     /// and domain borrows and the bytes they need against the cap
-    /// ([`Team::workspace_stats`](crate::Team::workspace_stats)). Over the cap,
-    /// it frees every idle entry and tries once more. On success the entries
-    /// stay held until the reservation drops; the first section of a
-    /// reservation with entries too small grows them
-    /// ([`WorkspaceReservation::run_with`]).
+    /// ([`Team::workspace_stats`](crate::Team::workspace_stats)), counting the
+    /// pending growth promised to live reservations as well as retained pages.
+    /// Over the cap, it frees every idle entry and tries once more. On success
+    /// the entries stay held and their pending growth is committed until the
+    /// reservation drops; the first section of a reservation with entries too
+    /// small grows them ([`WorkspaceReservation::run_with`]).
     ///
     /// # Errors
     ///
@@ -1093,8 +1124,8 @@ impl TeamExec<'_> {
 }
 
 impl WorkspaceStore {
-    /// The cap check and the claim of a reservation's entries (§4.5): returns
-    /// whether any entry must grow.
+    /// The cap check, the claim of a reservation's entries and the commitment
+    /// of their pending growth (§4.5): returns whether any entry must grow.
     fn acquire(
         &self,
         geo: &Geometry<'_>,
@@ -1103,11 +1134,13 @@ impl WorkspaceStore {
     ) -> Result<bool, WorkspaceError> {
         let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         let limit = self.limit();
-        let (mut required, mut delta, mut held, mut short) = (0usize, 0usize, false, false);
+        let (mut required, mut delta, mut held, mut short, mut oversized) =
+            (0usize, 0usize, false, false, false);
         geo.each(member, domain, |e, need| {
             held |= e.busy();
             // Per entry: any entry below its need makes the section grow.
             short |= e.bytes() < need;
+            oversized |= e.bytes() > need;
             required = required.saturating_add(need);
             delta = delta.saturating_add(need.saturating_sub(e.bytes()));
         });
@@ -1116,38 +1149,59 @@ impl WorkspaceStore {
                 "an entry is held by a live reservation",
             ));
         }
-        let over = |retained: usize, delta: usize| retained.saturating_add(delta) > limit;
-        let retained = self.retained.load(Ordering::Acquire);
+        let over = |committed: usize, need: usize| committed.saturating_add(need) > limit;
         if required > limit {
             // The request alone does not fit: nothing to clear can help.
             return Err(WorkspaceError::ExceedsCap {
                 configured: limit,
-                retained,
+                retained: self.retained.load(Ordering::Acquire),
                 required,
             });
         }
         let claim = |on: bool| geo.each(member, domain, |e, _| e.busy.store(on, Ordering::Release));
         claim(true);
-        if over(retained, delta) {
-            // Retained idle entries block it: clear the unused ones (this
-            // reservation's own are held now, so they survive), then retry.
+        let mut pending = delta;
+        // `committed` includes pending growth promised to live reservations.
+        if over(self.committed.load(Ordering::Acquire), delta) {
+            // Retained idle entries or other reservations' commitments block
+            // it: clear the idle ones (this reservation's own are held now, so
+            // they survive), then retry.
             self.free_idle();
-            let retained = self.retained.load(Ordering::Acquire);
-            if over(retained, delta) {
-                // Too big entries of ours would shrink to the request: free
-                // them too, they regrow in full.
-                geo.each(member, domain, |e, _| e.free(self));
-                let retained = self.retained.load(Ordering::Acquire);
-                if over(retained, required) {
+            if over(self.committed.load(Ordering::Acquire), delta) {
+                if !oversized {
                     claim(false);
                     return Err(WorkspaceError::ExceedsCap {
                         configured: limit,
-                        retained,
+                        retained: self.retained.load(Ordering::Acquire),
+                        required,
+                    });
+                }
+                // Too big entries of ours would shrink to the request: free
+                // only those, they regrow in full; freeing a smaller entry
+                // would only discard warm pages and leave the total unchanged.
+                geo.each(member, domain, |e, need| {
+                    if e.bytes() > need {
+                        e.free(self);
+                    }
+                });
+                let mut remaining = 0usize;
+                geo.each(member, domain, |e, need| {
+                    remaining = remaining.saturating_add(need.saturating_sub(e.bytes()));
+                });
+                if over(self.committed.load(Ordering::Acquire), remaining) {
+                    claim(false);
+                    return Err(WorkspaceError::ExceedsCap {
+                        configured: limit,
+                        retained: self.retained.load(Ordering::Acquire),
                         required,
                     });
                 }
                 short = true;
+                pending = remaining;
             }
+        }
+        if pending != 0 {
+            self.committed.fetch_add(pending, Ordering::AcqRel);
         }
         Ok(short)
     }

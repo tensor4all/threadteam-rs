@@ -976,6 +976,175 @@ fn an_entry_beyond_the_member_limit_takes_the_room_of_another_until_cleared() {
 }
 
 #[test]
+fn audit_simultaneous_growth_with_idle_pages() {
+    let mut violations = Vec::new();
+    for fork in [false, true] {
+        let team = team_with(4, Some(4 * MIB));
+        placed(&team, 4, &CPUS16[..8], ProcBind::Close, |mut t| {
+            t.reserve(&req(MIB / 2, None))
+                .unwrap()
+                .run_with(|_, _| {})
+                .unwrap();
+        });
+        assert_eq!(team.workspace_stats().retained_bytes, 2 * MIB);
+        let both_reserved = std::sync::Barrier::new(2);
+        placed(&team, 4, &CPUS16[8..], ProcBind::Close, |t| {
+            let half = |_: usize, mut child: TeamExec<'_>| {
+                let size = child.workspace_member_limit().unwrap();
+                let held = child.reserve(&req(size, None));
+                both_reserved.wait();
+                assert_eq!(size, MIB);
+                held.unwrap()
+                    .run_with(|_, ws| assert!(ws.member_scratch().len() >= size))
+                    .unwrap();
+            };
+            if fork {
+                t.fork(2, half);
+            } else {
+                t.split(&[2, 2], half).unwrap();
+            }
+        });
+        let stats = team.workspace_stats();
+        if stats.retained_bytes != 4 * MIB || stats.retained_bytes > stats.limit {
+            violations.push((fork, stats));
+        }
+    }
+    assert!(violations.is_empty(), "{violations:?}");
+}
+
+/// `retained_bytes` is the actual mapped bytes and never exceeds the
+/// committed cap accounting.
+fn audit_committed(team: &Team) {
+    let store = &team.workspace;
+    let retained = store.retained.load(Ordering::Acquire);
+    let (mut bytes, mut busy) = (0usize, false);
+    for level in store.levels.iter().filter_map(OnceLock::get) {
+        for e in level.slots.iter().chain(level.panels.iter()) {
+            bytes += e.bytes();
+            busy |= e.busy();
+        }
+    }
+    let committed = store.committed.load(Ordering::Acquire);
+    assert_eq!(retained, bytes);
+    assert!(committed >= bytes);
+    assert!(committed <= store.limit());
+    if !busy {
+        assert_eq!(committed, bytes, "no live reservation holds pending growth");
+    }
+}
+
+#[test]
+fn reservations_release_unused_commitment_on_abandonment_failure_and_retry() {
+    let team = team_with(4, Some(4 * MIB));
+    let r = req(MIB, None);
+    placed(&team, 4, &CPUS16[..8], ProcBind::Close, |mut t| {
+        // An abandoned reservation commits the cap without growing anything.
+        let held = t.reserve(&r).unwrap();
+        assert_eq!(team.workspace_stats().retained_bytes, 0);
+        assert_eq!(team.workspace.committed.load(Ordering::Acquire), 4 * MIB);
+        audit_committed(&team);
+        drop(held);
+        assert_eq!(team.workspace.committed.load(Ordering::Acquire), 0);
+        audit_committed(&team);
+
+        // A live reservation's un-grown promise refuses a nested request even
+        // with zero actual retained bytes.
+        let parent = t.reserve(&r).unwrap();
+        parent
+            .split(&[2, 2], |_, mut child| {
+                assert_eq!(
+                    child.reserve(&req(MIB, None)).unwrap_err(),
+                    WorkspaceError::ExceedsCap {
+                        configured: 4 * MIB,
+                        retained: 0,
+                        required: 2 * MIB,
+                    }
+                );
+            })
+            .unwrap();
+        assert_eq!(team.workspace.committed.load(Ordering::Acquire), 0);
+        audit_committed(&team);
+
+        // A partial allocation failure keeps the promise exact: one entry is
+        // actually retained, the rest is still pending.
+        team.fail_workspace_alloc_after(Some(1));
+        let mut res = t.reserve(&r).unwrap();
+        let err = res.run_with(|_, _| panic!("consumer must not run"));
+        assert_eq!(err, Err(WorkspaceError::Alloc { bytes: MIB }));
+        assert_eq!(team.workspace_stats().retained_bytes, MIB);
+        assert_eq!(team.workspace.committed.load(Ordering::Acquire), 4 * MIB);
+        audit_committed(&team);
+        team.fail_workspace_alloc_after(None);
+        // Retrying the same reservation grows only the missing entries.
+        res.run_with(|_, ws| assert_eq!(ws.member_scratch().len(), MIB))
+            .unwrap();
+        assert_eq!(team.workspace_stats().retained_bytes, 4 * MIB);
+        assert_eq!(team.workspace.committed.load(Ordering::Acquire), 4 * MIB);
+        audit_committed(&team);
+        drop(res);
+        assert_eq!(team.workspace.committed.load(Ordering::Acquire), 4 * MIB);
+        audit_committed(&team);
+    });
+
+    // Dropping a partially grown reservation releases its unused promise; a
+    // later full reservation fits without double counting.
+    let team = team_with(4, Some(4 * MIB));
+    placed(&team, 4, &CPUS16[..8], ProcBind::Close, |mut t| {
+        team.fail_workspace_alloc_after(Some(1));
+        let mut res = t.reserve(&r).unwrap();
+        assert_eq!(
+            res.run_with(|_, _| {}),
+            Err(WorkspaceError::Alloc { bytes: MIB })
+        );
+        assert_eq!(team.workspace_stats().retained_bytes, MIB);
+        assert_eq!(team.workspace.committed.load(Ordering::Acquire), 4 * MIB);
+        drop(res);
+        assert_eq!(team.workspace_stats().retained_bytes, MIB);
+        assert_eq!(team.workspace.committed.load(Ordering::Acquire), MIB);
+        audit_committed(&team);
+        team.fail_workspace_alloc_after(None);
+        t.reserve(&r)
+            .unwrap()
+            .run_with(|_, ws| assert_eq!(ws.member_scratch().len(), MIB))
+            .unwrap();
+        assert_eq!(team.workspace_stats().retained_bytes, 4 * MIB);
+        audit_committed(&team);
+    });
+}
+
+#[test]
+fn an_oversized_warm_entry_is_freed_and_regrown_for_a_smaller_request() {
+    let team = team_with(2, Some(2 * MIB));
+    // Create a 2 MiB entry on participant 0's slot, larger than a later 1 MiB
+    // request.
+    placed(&team, 2, &CPUS16, ProcBind::Close, |t| {
+        t.split(&[1, 1], |c, mut child| {
+            if c == 0 {
+                child
+                    .reserve(&req(2 * MIB, None))
+                    .unwrap()
+                    .run_with(|_, _| {})
+                    .unwrap();
+            }
+        })
+        .unwrap();
+    });
+    let s = team.workspace_stats();
+    assert_eq!((s.entries, s.retained_bytes), (1, 2 * MIB));
+    // Both participants now need 1 MiB each: the total fits the cap, but the
+    // oversized warm entry of participant 0 must be freed and regrown.
+    placed(&team, 2, &CPUS16, ProcBind::Close, |mut t| {
+        t.reserve(&req(MIB, None))
+            .unwrap()
+            .run_with(|_, ws| assert_eq!(ws.member_scratch().len(), MIB))
+            .unwrap();
+    });
+    let s = team.workspace_stats();
+    assert_eq!((s.entries, s.retained_bytes), (2, 2 * MIB));
+    audit_committed(&team);
+}
+
+#[test]
 fn a_live_outer_reservation_counts_with_what_its_entries_kept() {
     // Outside the promise: a small outer reservation on slots that grew to the limit before.
     let team = team_with(2, Some(2 * MIB));

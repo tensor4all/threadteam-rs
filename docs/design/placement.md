@@ -1159,9 +1159,10 @@ specification wins. A `Team` owns a `WorkspaceStore` (`src/workspace.rs`).
   reservations above a region (`WorkspaceReservation::split` / `fork`), so a nested reservation never takes an ancestor's
   live entry. A participant re-pinned to another node takes another entry; the old one is retained until the cap needs it.
 * **Reserve.** `TeamExec::reserve` runs on the leader: it validates the request, sums the bytes the region's entries need
-  against the cap under one mutex, marks them held and allocates no workspace pages (the depth's level metadata is
-  allocated lazily on first use). Warm, it reads each entry's size (no dispatch, no allocation). Over the cap it frees
-  every idle entry (never one held by a live reservation) and retries once.
+  against the cap under one mutex, including the pending growth promised to live reservations, marks them held and
+  allocates no workspace pages (the depth's level metadata is allocated lazily on first use). Warm, it reads each
+  entry's size (no dispatch, no allocation). Over the cap it frees every idle entry (never one held by a live
+  reservation) and retries once; if its own entries are larger than the request, it may free and regrow them too.
   `TeamExec::has_workspace` reports whether `reserve` on the token can avoid `WorkspaceError::NoWorkspace`; it is
   stable for the token's life and inherited unchanged by `reborrow`, `split` and `fork` children.
 * **Grow.** `WorkspaceReservation::ensure` runs the grow phase on its own when called ahead of time: a cold call
@@ -1185,7 +1186,8 @@ specification wins. A `Team` owns a `WorkspaceStore` (`src/workspace.rs`).
   the cap together: a caller can decide from sizes, before a reservation, whether to use the workspace. The share is
   that of the whole team because a narrow token does not know what its siblings reserve. The promise covers one
   reservation at a time per participant, no `per_domain` part, and a team whose earlier reservations stayed within the
-  limit too: an entry held by a live reservation counts with its retained size, which may exceed the request.
+  limit too: an entry held by a live reservation counts with its retained size (which may exceed the request) and any
+  growth it still has pending.
 * **Not measured.** This project's workers have one NUMA node. The checks are deterministic: injected topologies,
   recording sections, an injected allocation failure. No node-placement or timing claim is made.
 

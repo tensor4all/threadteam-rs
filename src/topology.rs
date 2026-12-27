@@ -27,6 +27,26 @@ use std::path::{Path, PathBuf};
 /// A set of OS CPU ids, ascending, without duplicates.
 type CpuSet = Box<[usize]>;
 
+/// The local CPUID hybrid state observed while reading sysfs, so `detect`
+/// knows whether its affinity-migrating leaf `0x1A` scan can run.
+enum CpuidProbe {
+    /// The sysfs path did not run the local CPUID check.
+    NotProbed,
+    /// CPUID is disabled or does not advertise a hybrid part: skip the scan.
+    Skip,
+    /// CPUID is enabled and advertises a hybrid part: scan for classes.
+    Classify,
+}
+
+struct SysfsResult {
+    topology: Topology,
+    #[cfg_attr(
+        not(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64"))),
+        allow(dead_code)
+    )]
+    cpuid: CpuidProbe,
+}
+
 /// The largest OS CPU id this module reads, plus one. Larger ids in a sysfs
 /// list are ignored, as `pin` does.
 const MAX_CPUS: usize = 1024;
@@ -183,7 +203,9 @@ impl Topology {
     /// and probes core performance classes from `/sys/devices/cpu_core/cpus`
     /// and `/sys/devices/cpu_atom/cpus`, `cpu/cpu*/cpu_capacity`, and on
     /// hybrid x86 hosts CPUID leaf `0x1A` when sysfs does not distinguish
-    /// classes. On Apple targets it reads `hw.nperflevels` and
+    /// classes (if the CPUID status query is unavailable, classification is
+    /// skipped and cache sizes are read per CPU). On Apple targets it reads
+    /// `hw.nperflevels` and
     /// `hw.perflevelN.logicalcpu` into [`perf_class_counts`](Self::perf_class_counts).
     /// When probing fails, or off Linux, the machine is one socket, one NUMA
     /// domain and one cache domain over CPUs `0..n`, `n` the available
@@ -194,10 +216,19 @@ impl Topology {
     /// Reads files and allocates: call it once, at setup.
     pub fn detect() -> Topology {
         #[cfg(target_os = "linux")]
-        if let Ok(mut topology) = Topology::from_sysfs(Path::new("/sys/devices/system")) {
+        if let Ok(result) = Topology::from_sysfs_impl(Path::new("/sys/devices/system"), true) {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            let mut topology = result.topology;
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            let topology = result.topology;
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             if topology.perf_class_counts.len() == 1 {
-                if let Some(classes) = probe_x86_cpuid_hybrid(&topology.cpus) {
+                let classes = match result.cpuid {
+                    CpuidProbe::Skip => None,
+                    CpuidProbe::Classify => probe_x86_cpuid_hybrid_classified(&topology.cpus),
+                    CpuidProbe::NotProbed => probe_x86_cpuid_hybrid(&topology.cpus),
+                };
+                if let Some(classes) = classes {
                     topology.set_perf_classes(classes);
                 }
             }
@@ -224,12 +255,15 @@ impl Topology {
     /// * `cpu/cpu*/topology/core_cpus_list`, else `thread_siblings_list`: the
     ///   cores; when `cpu/smt/active` is `0`, every CPU is its own core;
     /// * `cpu/cpu*/cache/index*/{level,type,shared_cpu_list}`: the last-level
-    ///   cache, the `Unified` cache of the highest `level`.
+    ///   cache, the highest `Unified` cache with a readable sharing list (its
+    ///   size is the highest `Unified` cache with a parseable, positive size,
+    ///   chosen independently).
     ///
     /// The CPUs are those with a `cpu/cpu*/topology` directory, else those the
     /// nodes list. A level whose files are missing collapses into the next
     /// coarser one: no NUMA nodes gives one domain per socket, no last-level
-    /// cache one cache domain per NUMA domain, no package id one socket.
+    /// cache one cache domain per NUMA domain, no package id one socket. No
+    /// core data gives one core per CPU.
     ///
     /// # Errors
     ///
@@ -237,7 +271,21 @@ impl Topology {
     /// not partition the CPUs (a CPU in two nodes, a node naming a CPU that
     /// does not exist).
     pub fn from_sysfs(root: impl AsRef<Path>) -> Result<Topology, TopologyError> {
-        let root = root.as_ref();
+        Self::from_sysfs_impl(root.as_ref(), false)
+            .map(|SysfsResult { topology, cpuid: _ }| topology)
+    }
+
+    fn from_sysfs_impl(root: &Path, host_root: bool) -> Result<SysfsResult, TopologyError> {
+        let display_root = root;
+        let resolved = std::fs::canonicalize(root).ok();
+        let root = resolved.as_deref().unwrap_or(root);
+        let pmu_root = if display_root.parent().is_some_and(|devices| {
+            devices.join("cpu_core").is_dir() || devices.join("cpu_atom").is_dir()
+        }) {
+            display_root
+        } else {
+            root
+        };
         let cpu_dirs = numbered(&root.join("cpu"), "cpu");
         let active: Vec<(usize, PathBuf)> = cpu_dirs
             .into_iter()
@@ -268,15 +316,16 @@ impl Topology {
         if cpus.is_empty() {
             return Err(TopologyError::new(format!(
                 "no CPU under {}",
-                root.display()
+                display_root.display()
             )));
         }
 
         let probe_cpus = canonical(cpus.clone());
-        let hybrid = probe_sysfs_intel_hybrid(root, &probe_cpus);
-        let pmu_present = root.parent().is_some_and(|devices| {
-            devices.join("cpu_core/cpus").is_file() || devices.join("cpu_atom/cpus").is_file()
+        let sysfs_hybrid = probe_sysfs_intel_hybrid(pmu_root, &probe_cpus);
+        let hybrid_devices = pmu_root.parent().is_some_and(|devices| {
+            devices.join("cpu_core").is_dir() || devices.join("cpu_atom").is_dir()
         });
+        let incomplete_pmu = hybrid_devices && sysfs_hybrid.is_none();
 
         let smt_disabled = read_trimmed(&root.join("cpu/smt/active"))
             .and_then(|s| s.parse::<u32>().ok())
@@ -289,42 +338,57 @@ impl Topology {
         let mut package_of: Vec<Option<usize>> = vec![None; MAX_CPUS];
         let mut capacities: Vec<(usize, u64)> = Vec::new();
         let mut reading_capacity = true;
+        let mut capacity_signal = false;
+        let duplicate_cpus = active_cpus.windows(2).any(|pair| pair[0] == pair[1]);
         let mut cores: Vec<Vec<usize>> = Vec::new();
         for (cpu, dir) in &active {
             let topo = dir.join("topology");
             if all_packages {
-                if let Some(pkg) = package_of[*cpu] {
-                    if topo.join("physical_package_id").is_file() {
-                        packages.push((pkg, *cpu));
-                    } else {
-                        all_packages = false;
-                    }
-                } else {
-                    match read_trimmed(&topo.join("physical_package_id"))
+                let package = if duplicate_cpus {
+                    read_trimmed(&topo.join("physical_package_id"))
                         .and_then(|s| s.parse::<usize>().ok())
-                    {
-                        Some(pkg) => {
-                            packages.push((pkg, *cpu));
-                            package_of[*cpu] = Some(pkg);
-                            if let Some(list) = read_trimmed(&topo.join("core_siblings_list")) {
-                                for c in parse_cpulist(&list) {
-                                    if active_cpus.binary_search(&c).is_ok()
-                                        && package_of[c].is_none()
-                                    {
-                                        package_of[c] = Some(pkg);
-                                    }
+                } else if let Some(pkg) = package_of[*cpu] {
+                    topo.join("physical_package_id").is_file().then_some(pkg)
+                } else {
+                    let pkg = read_trimmed(&topo.join("physical_package_id"))
+                        .and_then(|s| s.parse::<usize>().ok());
+                    if let Some(pkg) = pkg {
+                        package_of[*cpu] = Some(pkg);
+                        if let Some(list) = read_trimmed(&topo.join("core_siblings_list")) {
+                            for c in parse_cpulist(&list) {
+                                if active_cpus.binary_search(&c).is_ok() && package_of[c].is_none()
+                                {
+                                    package_of[c] = Some(pkg);
                                 }
                             }
                         }
-                        None => all_packages = false,
                     }
+                    pkg
+                };
+                match package {
+                    Some(pkg) => packages.push((pkg, *cpu)),
+                    None => all_packages = false,
                 }
             }
-            if reading_capacity {
+            if reading_capacity || duplicate_cpus {
                 match read_trimmed(&dir.join("cpu_capacity")).and_then(|s| s.parse::<u64>().ok()) {
-                    Some(cap) => capacities.push((*cpu, cap)),
-                    None => reading_capacity = false,
+                    Some(cap) => {
+                        capacities.push((*cpu, cap));
+                        capacity_signal = true;
+                    }
+                    None => {
+                        if !capacity_signal && dir.join("cpu_capacity").is_file() {
+                            capacity_signal = true;
+                        }
+                        if !duplicate_cpus {
+                            reading_capacity = false;
+                        }
+                    }
                 }
+            } else if !capacity_signal && dir.join("cpu_capacity").is_file() {
+                // A capacity file after the first gap means the capacity data
+                // is partial and cannot establish core kinds.
+                capacity_signal = true;
             }
             if all_cores {
                 match read_trimmed(&topo.join("core_cpus_list"))
@@ -341,52 +405,42 @@ impl Topology {
         let mut l2_sizes: Vec<(usize, usize)> = Vec::new();
         let mut groups: Vec<CacheGroup> = Vec::new();
         let mut group_of: Vec<Option<usize>> = vec![None; MAX_CPUS];
-        let l2_classes = hybrid
-            .clone()
-            .or_else(|| classes_from_capacities(&active_cpus, &capacities));
-        // Incomplete hybrid PMU files do not prove a homogeneous L2 layout;
-        // read every CPU in full rather than reuse another CPU's L2 size.
-        let allow_group_reuse = !(pmu_present && hybrid.is_none());
-        let class_of = |cpu: usize| -> usize {
-            match &l2_classes {
-                Some(classes) => classes
-                    .iter()
-                    .position(|set| set.binary_search(&cpu).is_ok())
-                    .unwrap_or(0),
-                None => 0,
-            }
+        let capacity_classes = classes_from_capacities(&probe_cpus, &capacities);
+        let (host_hybrid, cpuid) = if sysfs_hybrid.is_none() && !incomplete_pmu {
+            probe_host_x86_hybrid(root, host_root)
+        } else {
+            (false, CpuidProbe::NotProbed)
         };
+        // Only PMU lists or CPUID establish core kinds for L2 reuse; capacity
+        // classes are kept for placement, but capacity can put different core
+        // kinds in one bucket. Incomplete hybrid PMU files, capacity data with
+        // no core-kind signal, and a hybrid host with no class data at all
+        // must not copy one core kind's L2 size to another. Duplicate CPU
+        // directory ids also disable reuse so each directory is walked in
+        // full.
+        let allow_group_reuse = !incomplete_pmu
+            && !capacity_signal
+            && sysfs_hybrid.is_none()
+            && !host_hybrid
+            && !duplicate_cpus;
         for (cpu, dir) in &active {
             let cache_dir = dir.join("cache");
-            let class = class_of(*cpu);
-            let mut shape_ok = false;
             if let Some(gid) = group_of[*cpu] {
                 let group = &groups[gid];
-                shape_ok = group.shape.matches(&cache_dir);
-                if shape_ok {
-                    if let Some(&(_, l2)) = group.l2_by_class.iter().find(|&&(c, _)| c == class) {
-                        caches.push(group.shared.clone());
-                        if let Some(bytes) = group.llc_bytes {
-                            llc_sizes.push((*cpu, bytes));
-                        }
-                        if let Some(bytes) = l2 {
-                            l2_sizes.push((*cpu, bytes));
-                        }
-                        continue;
+                if group.shape.matches(&cache_dir) {
+                    if let Some(bytes) = group.llc_bytes {
+                        llc_sizes.push((*cpu, bytes));
                     }
+                    if let Some(bytes) = group.l2_bytes {
+                        l2_sizes.push((*cpu, bytes));
+                    }
+                    continue;
                 }
             }
             let walk = walk_cache(dir);
             if let Some(shared) = &walk.last_shared {
                 caches.push(shared.clone());
-                if let Some(gid) = group_of[*cpu] {
-                    if shape_ok {
-                        let group = &mut groups[gid];
-                        if !group.l2_by_class.iter().any(|&(c, _)| c == class) {
-                            group.l2_by_class.push((class, walk.l2_bytes));
-                        }
-                    }
-                } else {
+                if group_of[*cpu].is_none() {
                     // Reuse the walk across the sharing group only when the
                     // last-level size came from that same shared cache (or
                     // there is no size to reuse at all).
@@ -395,16 +449,21 @@ impl Topology {
                         (Some(_), None) => walk.l2_bytes.is_none(),
                         _ => false,
                     };
-                    let has_member = shared
-                        .iter()
-                        .any(|&c| active_cpus.binary_search(&c).is_ok() && group_of[c].is_none());
-                    if allow_group_reuse && reusable_sizes && has_member {
+                    let has_member = shared.iter().any(|&c| {
+                        c != *cpu && active_cpus.binary_search(&c).is_ok() && group_of[c].is_none()
+                    });
+                    if allow_group_reuse && reusable_sizes && has_member && walk.complete {
                         let gid = groups.len();
+                        let CacheWalk {
+                            last_bytes,
+                            l2_bytes,
+                            shape,
+                            ..
+                        } = walk;
                         groups.push(CacheGroup {
-                            shared: shared.clone(),
-                            llc_bytes: walk.last_bytes,
-                            l2_by_class: vec![(class, walk.l2_bytes)],
-                            shape: walk.shape.clone(),
+                            llc_bytes: last_bytes,
+                            l2_bytes,
+                            shape,
                         });
                         for &c in shared {
                             if active_cpus.binary_search(&c).is_ok() && group_of[c].is_none() {
@@ -456,12 +515,10 @@ impl Topology {
         };
         topology.cache_bytes = kept(llc_sizes);
         topology.l2_bytes = kept(l2_sizes);
-        if let Some(classes) =
-            hybrid.or_else(|| classes_from_capacities(&topology.cpus, &capacities))
-        {
+        if let Some(classes) = sysfs_hybrid.or(capacity_classes) {
             topology.set_perf_classes(classes);
         }
-        Ok(topology)
+        Ok(SysfsResult { topology, cpuid })
     }
 
     /// A topology from its sets directly, for tests that inject a machine:
@@ -1179,17 +1236,45 @@ fn refine(fine: &[CpuSet], coarse: &[CpuSet]) -> Vec<CpuSet> {
     out
 }
 
-/// The existence of the cache index directories and files a [`walk_cache`]
-/// consulted, so a covered CPU can reuse the walk only when its cache tree
-/// has the same shape (a missing or extra file is read in full instead).
-#[derive(Clone)]
+/// The cache index directories of a [`walk_cache`], so a covered CPU can
+/// reuse the walk only when its cache tree has the same shape: the same index
+/// directories and all four attribute files in each of them.
 struct CacheShape {
     index_ids: Vec<usize>,
-    files: Vec<(String, bool)>,
+}
+
+fn dir_readable(dir: &Path) -> bool {
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        if !std::fs::metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+            return false;
+        }
+        let Ok(path) = CString::new(dir.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `path` is a valid NUL-terminated path, `AT_FDCWD` names the
+        // current directory, and `faccessat` only checks the calling thread's
+        // effective access rights.
+        unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::R_OK, libc::AT_EACCESS) == 0 }
+    }
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    {
+        let _ = dir;
+        true
+    }
 }
 
 impl CacheShape {
     fn matches(&self, cache_dir: &Path) -> bool {
+        if !dir_readable(cache_dir) {
+            return false;
+        }
+        // Sparse indices beyond the representative's highest + 1 are the
+        // documented reuse assumption; a covered CPU's tree is checked through
+        // that bound.
         let max = self.index_ids.iter().copied().max().unwrap_or(0);
         for id in 0..=max.saturating_add(1) {
             let expected = self.index_ids.binary_search(&id).is_ok();
@@ -1198,9 +1283,12 @@ impl CacheShape {
                 return false;
             }
         }
-        for (rel, expected) in &self.files {
-            if cache_dir.join(rel).is_file() != *expected {
-                return false;
+        for &id in &self.index_ids {
+            let index = cache_dir.join(format!("index{id}"));
+            for attr in ["type", "level", "size", "shared_cpu_list"] {
+                if !index.join(attr).is_file() {
+                    return false;
+                }
             }
         }
         true
@@ -1214,13 +1302,13 @@ struct CacheWalk {
     last_bytes: Option<usize>,
     last_bytes_index: Option<usize>,
     l2_bytes: Option<usize>,
+    complete: bool,
     shape: CacheShape,
 }
 
 struct CacheGroup {
-    shared: Vec<usize>,
     llc_bytes: Option<usize>,
-    l2_by_class: Vec<(usize, Option<usize>)>,
+    l2_bytes: Option<usize>,
     shape: CacheShape,
 }
 
@@ -1231,27 +1319,30 @@ fn walk_cache(dir: &Path) -> CacheWalk {
     let cache = dir.join("cache");
     let indices = numbered(&cache, "index");
     let index_ids: Vec<usize> = indices.iter().map(|&(id, _)| id).collect();
-    let mut files: Vec<(String, bool)> = Vec::new();
+    let complete = !indices.is_empty()
+        && indices.iter().all(|(_, index)| {
+            ["type", "level", "size", "shared_cpu_list"]
+                .into_iter()
+                .all(|attr| index.join(attr).is_file())
+        });
     struct Unified {
-        level: Option<u32>,
+        level: u32,
         size: Option<usize>,
         shared: Option<Vec<usize>>,
     }
     let mut unified: Vec<(usize, Unified)> = Vec::new();
-    let mut data: Vec<(usize, PathBuf)> = Vec::new();
+    let mut data: Vec<PathBuf> = Vec::new();
     for (id, index) in indices {
         let type_text = read_trimmed(&index.join("type"));
-        files.push((format!("index{id}/type"), type_text.is_some()));
         match type_text.as_deref() {
             Some("Unified") => {
-                let level_text = read_trimmed(&index.join("level"));
-                files.push((format!("index{id}/level"), level_text.is_some()));
-                let level = level_text.and_then(|s| s.parse::<u32>().ok());
+                let level = read_trimmed(&index.join("level")).and_then(|s| s.parse::<u32>().ok());
+                let Some(level) = level else {
+                    continue;
+                };
                 let size_text = read_trimmed(&index.join("size"));
-                files.push((format!("index{id}/size"), size_text.is_some()));
                 let size = size_text.and_then(|s| parse_cache_size(&s));
                 let shared_text = read_trimmed(&index.join("shared_cpu_list"));
-                files.push((format!("index{id}/shared_cpu_list"), shared_text.is_some()));
                 let shared = shared_text.map(|s| parse_cpulist(&s));
                 unified.push((
                     id,
@@ -1262,13 +1353,13 @@ fn walk_cache(dir: &Path) -> CacheWalk {
                     },
                 ));
             }
-            Some("Data") => data.push((id, index)),
+            Some("Data") => data.push(index),
             _ => {}
         }
     }
     let last_shared_entry = unified
         .iter()
-        .filter_map(|(id, u)| Some((*id, u.level?, u.shared.as_ref()?)))
+        .filter_map(|(id, u)| Some((*id, u.level, u.shared.as_ref()?)))
         .max_by_key(|&(_, level, _)| level);
     let (last_shared_index, last_shared) = match last_shared_entry {
         Some((id, _, shared)) => (Some(id), Some(shared.clone())),
@@ -1276,7 +1367,7 @@ fn walk_cache(dir: &Path) -> CacheWalk {
     };
     let last_bytes_entry = unified
         .iter()
-        .filter_map(|(id, u)| Some((*id, u.level?, u.size?)))
+        .filter_map(|(id, u)| Some((*id, u.level, u.size?)))
         .max_by_key(|&(_, level, _)| level);
     let (last_bytes_index, last_bytes) = match last_bytes_entry {
         Some((id, _, bytes)) => (Some(id), Some(bytes)),
@@ -1285,7 +1376,7 @@ fn walk_cache(dir: &Path) -> CacheWalk {
     let unified_l2 = unified
         .iter()
         .filter_map(|(_, u)| {
-            if u.level? != 2 {
+            if u.level != 2 {
                 return None;
             }
             u.size
@@ -1295,15 +1386,13 @@ fn walk_cache(dir: &Path) -> CacheWalk {
         Some(bytes) => Some(bytes),
         None => {
             let mut best = None;
-            for (id, index) in data {
+            for index in data {
                 let level_text = read_trimmed(&index.join("level"));
-                files.push((format!("index{id}/level"), level_text.is_some()));
                 let level = level_text.and_then(|s| s.parse::<u32>().ok());
                 if level != Some(2) {
                     continue;
                 }
                 let size_text = read_trimmed(&index.join("size"));
-                files.push((format!("index{id}/size"), size_text.is_some()));
                 if let Some(bytes) = size_text.and_then(|s| parse_cache_size(&s)) {
                     best = Some(bytes);
                 }
@@ -1317,7 +1406,8 @@ fn walk_cache(dir: &Path) -> CacheWalk {
         last_bytes,
         last_bytes_index,
         l2_bytes,
-        shape: CacheShape { index_ids, files },
+        complete,
+        shape: CacheShape { index_ids },
     }
 }
 
@@ -1403,7 +1493,7 @@ fn l2_cache_bytes(dir: &Path) -> Option<usize> {
 
 #[cfg(test)]
 thread_local! {
-    /// `(files opened, directory listings)` of the current test thread.
+    /// `(file open attempts, directory listing attempts)` of the current test thread.
     static SYSFS_STATS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
@@ -1543,12 +1633,106 @@ fn classes_from_capacities(cpus: &[usize], capacities: &[(usize, u64)]) -> Optio
     Some(classes)
 }
 
+/// Whether the thread may execute CPUID: Linux `ARCH_GET_CPUID` returns the
+/// enabled bit directly (0 or 1); an error is treated as disabled.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn x86_cpuid_enabled() -> bool {
+    const ARCH_GET_CPUID: libc::c_long = 0x1011;
+    // SAFETY: `arch_prctl(ARCH_GET_CPUID)` only reads the thread's state.
+    let rc = unsafe { libc::syscall(libc::SYS_arch_prctl, ARCH_GET_CPUID, 0 as libc::c_ulong) };
+    rc == 1
+}
+
+/// The status cannot be queried through libc on 32-bit x86; assume CPUID is
+/// enabled as before.
+#[cfg(all(target_os = "linux", target_arch = "x86"))]
+fn x86_cpuid_enabled() -> bool {
+    true
+}
+
+/// Whether CPUID advertises a hybrid x86 part (leaf 7 bit 15). The caller
+/// must have checked [`x86_cpuid_enabled`].
+#[cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")))]
+fn x86_hybrid_advertised() -> bool {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::__cpuid_count;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::__cpuid_count;
+
+    // SAFETY: `__cpuid_count` is an unsafe x86 intrinsic; CPUID leaf 0 is always present.
+    #[allow(unused_unsafe)]
+    let max_leaf = unsafe { __cpuid_count(0, 0).eax };
+    if max_leaf < 7 {
+        return false;
+    }
+    // SAFETY: `__cpuid_count` is an unsafe x86 intrinsic; leaf 7 exists after the check.
+    #[allow(unused_unsafe)]
+    let edx7 = unsafe { __cpuid_count(7, 0).edx };
+    (edx7 & (1 << 15)) != 0
+}
+
+/// Whether `root/cpu` is on a live sysfs filesystem (also when bind-mounted
+/// at an alternate path), not a recorded fixture tree.
+#[cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")))]
+fn is_live_sysfs(root: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    const SYSFS_MAGIC: u64 = 0x6265_6572;
+    let cpu = root.join("cpu");
+    let Ok(path) = CString::new(cpu.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: zeroed `statfs` is valid output for `statfs`, and `path` is a
+    // valid NUL-terminated path.
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(path.as_ptr(), &mut stat) } != 0 {
+        return false;
+    }
+    stat.f_type as u64 == SYSFS_MAGIC
+}
+
+/// Returns whether the host is a hybrid x86 part without touching the calling
+/// thread's affinity mask, and whether `detect` should still run the leaf
+/// `0x1A` classification scan. CPUID describes the running host, so it is
+/// consulted only for the host's own sysfs root, never for a fixture tree.
+#[cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")))]
+fn probe_host_x86_hybrid(root: &Path, host_root: bool) -> (bool, CpuidProbe) {
+    if !host_root && !is_live_sysfs(root) {
+        return (false, CpuidProbe::Skip);
+    }
+    if !x86_cpuid_enabled() {
+        // Without CPUID the core kinds cannot be established; walk every CPU
+        // rather than reuse one core kind's L2 size for another.
+        return (true, CpuidProbe::Skip);
+    }
+    if !x86_hybrid_advertised() {
+        return (false, CpuidProbe::Skip);
+    }
+    (true, CpuidProbe::Classify)
+}
+
+#[cfg(not(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64"))))]
+fn probe_host_x86_hybrid(_root: &Path, _host_root: bool) -> (bool, CpuidProbe) {
+    (false, CpuidProbe::Skip)
+}
+
 /// Probes Intel hybrid core types via CPUID leaf `0x1A` (`EAX[31:24]`: `0x40`
 /// Core, `0x20` Atom) on Linux x86/x86_64 when CPUID leaf `0x07` bit 15
 /// advertises a hybrid part and every CPU in `cpus` is in the calling thread's
 /// affinity mask. Restores the calling thread's affinity mask before returning.
 #[cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")))]
 fn probe_x86_cpuid_hybrid(cpus: &[usize]) -> Option<Vec<Vec<usize>>> {
+    if !x86_cpuid_enabled() || !x86_hybrid_advertised() {
+        return None;
+    }
+    probe_x86_cpuid_hybrid_classified(cpus)
+}
+
+/// Classifies CPUs when the caller already checked CPUID is enabled and the
+/// hybrid bit is advertised.
+#[cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")))]
+fn probe_x86_cpuid_hybrid_classified(cpus: &[usize]) -> Option<Vec<Vec<usize>>> {
     #[cfg(target_arch = "x86")]
     use core::arch::x86::__cpuid_count;
     #[cfg(target_arch = "x86_64")]
@@ -1559,13 +1743,6 @@ fn probe_x86_cpuid_hybrid(cpus: &[usize]) -> Option<Vec<Vec<usize>>> {
     #[allow(unused_unsafe)]
     let max_leaf = unsafe { __cpuid_count(0, 0).eax };
     if max_leaf < 0x1A {
-        return None;
-    }
-    // SAFETY: `__cpuid_count` is an unsafe x86 intrinsic; CPUID leaf 7 is available after the check.
-    #[allow(unused_unsafe)]
-    let edx7 = unsafe { __cpuid_count(7, 0).edx };
-    // CPUID.(EAX=07H, ECX=0):EDX[15] = Hybrid part.
-    if (edx7 & (1 << 15)) == 0 {
         return None;
     }
 

@@ -874,7 +874,12 @@ fn from_sysfs_matches_the_reference_on_a_host_with_smt() {
 #[test]
 fn from_sysfs_matches_the_reference_on_a_hybrid_cpu() {
     let tree = hybrid_tree("hybrid");
-    let t = assert_matches_reference(&tree.0.join("system"));
+    reset_sysfs_stats();
+    let new = Topology::from_sysfs(tree.0.join("system")).unwrap();
+    assert_eq!(sysfs_stats().1, 10, "cpu, node, and per-CPU cache walks");
+    let old = reference_from_sysfs(&tree.0.join("system")).unwrap();
+    assert_eq!(new, old);
+    let t = new;
     assert_eq!(t.perf_class_counts(), &[4, 4]);
     assert_eq!(t.l2_bytes(CoreId::new(0)), Some(2 << 20));
     assert_eq!(t.l2_bytes(CoreId::new(4)), Some(512 << 10));
@@ -888,6 +893,15 @@ fn from_sysfs_matches_the_reference_on_a_hybrid_cpu() {
     assert_eq!(t.l2_bytes(CoreId::new(0)), Some(2 << 20));
     assert_eq!(t.l2_bytes(CoreId::new(4)), Some(512 << 10));
 
+    // Both PMU lists missing still leaves the hybrid device nodes, which do
+    // not prove a homogeneous L2 layout either.
+    let no_lists = hybrid_tree("hybrid-no-pmu-lists");
+    no_lists.remove("cpu_core/cpus");
+    no_lists.remove("cpu_atom/cpus");
+    let t = assert_matches_reference(&no_lists.0.join("system"));
+    assert_eq!(t.l2_bytes(CoreId::new(0)), Some(2 << 20));
+    assert_eq!(t.l2_bytes(CoreId::new(4)), Some(512 << 10));
+
     // Missing L3 size falls back to the private L2 per CPU, not one L2 size
     // for the whole sharing group.
     let no_l3_size = hybrid_tree("hybrid-no-l3-size");
@@ -897,6 +911,81 @@ fn from_sysfs_matches_the_reference_on_a_hybrid_cpu() {
     let t = assert_matches_reference(&no_l3_size.0.join("system"));
     assert_eq!(t.cache_bytes(CoreId::new(0)), Some(2 << 20));
     assert_eq!(t.cache_bytes(CoreId::new(4)), Some(512 << 10));
+
+    // The Atom CPUs expose a different cache tree shape than the Core
+    // representative (L3 at index0 without a size, Data at index3); each
+    // Atom CPU keeps its own fallback size instead of the Core's L3 size.
+    let reordered = hybrid_tree("hybrid-reordered-atom");
+    for cpu in 4..8 {
+        let cache = reordered.0.join(format!("system/cpu/cpu{cpu}/cache"));
+        std::fs::rename(cache.join("index0"), cache.join("swap")).unwrap();
+        std::fs::rename(cache.join("index3"), cache.join("index0")).unwrap();
+        std::fs::rename(cache.join("swap"), cache.join("index3")).unwrap();
+        reordered.remove(&format!("system/cpu/cpu{cpu}/cache/index0/size"));
+    }
+    let t = assert_matches_reference(&reordered.0.join("system"));
+    assert_eq!(t.cache_bytes(CoreId::new(0)), Some(16 << 20));
+    for cpu in 4..8 {
+        assert_eq!(t.cache_bytes(CoreId::new(cpu)), Some(512 << 10));
+    }
+
+    // A noncanonical root alias resolves to the same tree, including the
+    // PMU sibling files; a nonexistent component before `..` does not.
+    let aliased = hybrid_tree("hybrid-root-alias");
+    let canonical = aliased.0.join("system");
+    let alias = canonical.join("cpu/..");
+    assert_eq!(
+        Topology::from_sysfs(&alias),
+        reference_from_sysfs(&canonical)
+    );
+    let missing = canonical.join("nonexistent/..");
+    assert!(Topology::from_sysfs(&missing)
+        .unwrap_err()
+        .to_string()
+        .contains("no CPU under"));
+
+    // Partial cpu_capacity data cannot establish core kinds: the L2 sizes
+    // stay per CPU even without PMU device nodes.
+    let partial_capacity = hybrid_tree("hybrid-partial-capacity");
+    std::fs::remove_dir_all(partial_capacity.0.join("cpu_core")).unwrap();
+    std::fs::remove_dir_all(partial_capacity.0.join("cpu_atom")).unwrap();
+    for cpu in 0..7 {
+        let capacity = if cpu < 4 { 1024 } else { 512 };
+        partial_capacity.write(
+            &format!("system/cpu/cpu{cpu}/cpu_capacity"),
+            &format!("{capacity}\n"),
+        );
+    }
+    let t = assert_matches_reference(&partial_capacity.0.join("system"));
+    assert_eq!(t.l2_bytes(CoreId::new(0)), Some(2 << 20));
+    assert_eq!(t.l2_bytes(CoreId::new(4)), Some(512 << 10));
+    assert_eq!(t.l2_bytes(CoreId::new(7)), Some(512 << 10));
+
+    // An empty cpu_capacity file on the first CPU is still a capacity signal,
+    // even when every later CPU lacks the file.
+    let empty_capacity = hybrid_tree("hybrid-empty-capacity");
+    std::fs::remove_dir_all(empty_capacity.0.join("cpu_core")).unwrap();
+    std::fs::remove_dir_all(empty_capacity.0.join("cpu_atom")).unwrap();
+    empty_capacity.write("system/cpu/cpu0/cpu_capacity", "\n");
+    let t = assert_matches_reference(&empty_capacity.0.join("system"));
+    assert_eq!(t.l2_bytes(CoreId::new(0)), Some(2 << 20));
+    assert_eq!(t.l2_bytes(CoreId::new(4)), Some(512 << 10));
+
+    // Complete capacity data that puts different core kinds in one bucket is
+    // not a core-kind signal for L2 sizes.
+    let same_bucket = hybrid_tree("hybrid-capacity-same-bucket");
+    std::fs::remove_dir_all(same_bucket.0.join("cpu_core")).unwrap();
+    std::fs::remove_dir_all(same_bucket.0.join("cpu_atom")).unwrap();
+    for cpu in 0..8 {
+        let capacity = if cpu == 0 || cpu == 4 { 768 } else { 1024 };
+        same_bucket.write(
+            &format!("system/cpu/cpu{cpu}/cpu_capacity"),
+            &format!("{capacity}\n"),
+        );
+    }
+    let t = assert_matches_reference(&same_bucket.0.join("system"));
+    assert_eq!(t.l2_bytes(CoreId::new(0)), Some(2 << 20));
+    assert_eq!(t.l2_bytes(CoreId::new(4)), Some(512 << 10));
 }
 
 #[test]
@@ -1029,4 +1118,126 @@ fn from_sysfs_matches_the_reference_with_missing_files() {
     let t = assert_matches_reference(&extra.0);
     assert_eq!(t.cache_bytes(CoreId::new(3)), Some(64 << 20));
     assert_eq!(t.cache_bytes(CoreId::new(0)), Some(36 << 20));
+
+    // A same-class peer whose Data L1 and Unified L2 indices are swapped and
+    // whose L2 size file is missing differs in a slot the representative did
+    // not read; its shape still differs, so it is walked in full.
+    let swapped = fake_sysfs("swapped-index", true, true);
+    let cache = swapped.0.join("cpu/cpu3/cache");
+    std::fs::rename(cache.join("index0"), cache.join("swap")).unwrap();
+    std::fs::rename(cache.join("index2"), cache.join("index0")).unwrap();
+    std::fs::rename(cache.join("swap"), cache.join("index2")).unwrap();
+    swapped.remove("cpu/cpu3/cache/index0/size");
+    let t = assert_matches_reference(&swapped.0);
+    assert_eq!(t.l2_bytes(CoreId::new(3)), None);
+
+    // A representative with a missing attribute does not seed reuse, so a
+    // peer missing the same numbered file after a swap is still walked.
+    let both_missing = fake_sysfs("swapped-missing-both", true, true);
+    both_missing.remove("cpu/cpu0/cache/index0/size");
+    let cache = both_missing.0.join("cpu/cpu3/cache");
+    std::fs::rename(cache.join("index0"), cache.join("swap")).unwrap();
+    std::fs::rename(cache.join("index2"), cache.join("index0")).unwrap();
+    std::fs::rename(cache.join("swap"), cache.join("index2")).unwrap();
+    both_missing.remove("cpu/cpu3/cache/index0/size");
+    let t = assert_matches_reference(&both_missing.0);
+    assert_eq!(t.l2_bytes(CoreId::new(3)), None);
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let dst = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &dst);
+        } else {
+            std::fs::copy(entry.path(), &dst).unwrap();
+        }
+    }
+}
+
+#[test]
+fn from_sysfs_handles_duplicate_cpu_directory_ids() {
+    let tree = fake_sysfs("duplicate-cpu-id", true, true);
+    copy_dir(&tree.0.join("cpu/cpu0"), &tree.0.join("cpu/cpu00"));
+    // cpu00 also parses as CPU 0 but has a different L3 size; reusing the
+    // group cached for cpu0 would skip this second directory's walk.
+    tree.write("cpu/cpu00/cache/index3/size", "48M\n");
+    let t = assert_matches_reference(&tree.0);
+    assert_eq!(t.cpus(), r(0, 7).as_slice());
+    let mut sizes: Vec<(usize, usize)> = t.cache_bytes.to_vec();
+    sizes.sort_unstable();
+    assert!(sizes.contains(&(0, 36 << 20)));
+    assert!(sizes.contains(&(0, 48 << 20)));
+}
+
+#[cfg(unix)]
+#[test]
+fn from_sysfs_follows_a_symlinked_root_to_sibling_pmu_dirs() {
+    let tree = hybrid_tree("symlink-pmu");
+    let canonical = tree.0.join("system");
+    let link_dir = TempTree::new("symlink-pmu-link");
+    let link = link_dir.0.join("system");
+    std::os::unix::fs::symlink(&canonical, &link).unwrap();
+    let t = Topology::from_sysfs(&link).unwrap();
+    assert_eq!(t, reference_from_sysfs(&canonical).unwrap());
+    assert_eq!(t.perf_class_counts(), &[4, 4]);
+    assert_eq!(t.l2_bytes(CoreId::new(0)), Some(2 << 20));
+    assert_eq!(t.l2_bytes(CoreId::new(4)), Some(512 << 10));
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[test]
+fn from_sysfs_does_not_reuse_an_unreadable_cache_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tree = fake_sysfs("unreadable-cache", true, true);
+    let cache = tree.0.join("cpu/cpu3/cache");
+    std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&cache).is_ok() {
+        // A privileged runner bypasses directory permissions.
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    assert!(!dir_readable(&cache));
+    let new = Topology::from_sysfs(&tree.0);
+    let old = reference_from_sysfs(&tree.0);
+    std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let t = new.unwrap();
+    assert_eq!(t, old.unwrap());
+    assert_eq!(t.cache_bytes(CoreId::new(3)), None);
+    assert_eq!(t.cache_bytes(CoreId::new(0)), Some(36 << 20));
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn x86_cpuid_enabled_reflects_arch_prctl() {
+    const ARCH_SET_CPUID: libc::c_long = 0x1012;
+    struct RestoreCpuid;
+    impl Drop for RestoreCpuid {
+        fn drop(&mut self) {
+            // SAFETY: restores CPUID for the calling thread.
+            unsafe {
+                libc::syscall(libc::SYS_arch_prctl, ARCH_SET_CPUID, 1 as libc::c_ulong);
+            }
+        }
+    }
+    if !x86_cpuid_enabled() {
+        return;
+    }
+    let _ = Topology::detect();
+    let _ = x86_hybrid_advertised();
+    assert!(x86_cpuid_enabled());
+    // SAFETY: `arch_prctl(ARCH_SET_CPUID)` only affects the calling thread.
+    let rc = unsafe { libc::syscall(libc::SYS_arch_prctl, ARCH_SET_CPUID, 0 as libc::c_ulong) };
+    if rc != 0 {
+        return;
+    }
+    let guard = RestoreCpuid;
+    let disabled = !x86_cpuid_enabled();
+    let _ = Topology::detect();
+    assert!(disabled);
+    drop(guard);
+    assert!(x86_cpuid_enabled());
 }

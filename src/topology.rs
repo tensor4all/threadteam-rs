@@ -239,48 +239,11 @@ impl Topology {
     pub fn from_sysfs(root: impl AsRef<Path>) -> Result<Topology, TopologyError> {
         let root = root.as_ref();
         let cpu_dirs = numbered(&root.join("cpu"), "cpu");
-        let mut cpus: Vec<usize> = Vec::new();
-        let mut packages: Vec<(usize, usize)> = Vec::new();
-        let mut cores: Vec<Vec<usize>> = Vec::new();
-        let mut caches: Vec<Vec<usize>> = Vec::new();
-        let mut all_packages = true;
-        let mut all_cores = true;
-        let mut all_caches = true;
-        let mut llc_sizes: Vec<(usize, usize)> = Vec::new();
-        let mut l2_sizes: Vec<(usize, usize)> = Vec::new();
-        let mut capacities: Vec<(usize, u64)> = Vec::new();
-        for (cpu, dir) in &cpu_dirs {
-            let topo = dir.join("topology");
-            if !topo.is_dir() {
-                continue;
-            }
-            cpus.push(*cpu);
-            if let Some(bytes) = last_level_cache_bytes(dir) {
-                llc_sizes.push((*cpu, bytes));
-            }
-            if let Some(bytes) = l2_cache_bytes(dir) {
-                l2_sizes.push((*cpu, bytes));
-            }
-            if let Some(cap) =
-                read_trimmed(&dir.join("cpu_capacity")).and_then(|s| s.parse::<u64>().ok())
-            {
-                capacities.push((*cpu, cap));
-            }
-            match read_trimmed(&topo.join("physical_package_id")).and_then(|s| s.parse().ok()) {
-                Some(package) => packages.push((package, *cpu)),
-                None => all_packages = false,
-            }
-            match read_trimmed(&topo.join("core_cpus_list"))
-                .or_else(|| read_trimmed(&topo.join("thread_siblings_list")))
-            {
-                Some(list) => cores.push(parse_cpulist(&list)),
-                None => all_cores = false,
-            }
-            match last_level_cache(dir) {
-                Some(set) => caches.push(set),
-                None => all_caches = false,
-            }
-        }
+        let active: Vec<(usize, PathBuf)> = cpu_dirs
+            .into_iter()
+            .filter(|(_, dir)| dir.join("topology").is_dir())
+            .collect();
+        let active_cpus: Vec<usize> = active.iter().map(|(cpu, _)| *cpu).collect();
 
         let nodes: Vec<(usize, Vec<usize>)> = numbered(&root.join("node"), "node")
             .into_iter()
@@ -291,17 +254,153 @@ impl Topology {
             .filter(|(_, cpus)| !cpus.is_empty())
             .collect();
 
+        let mut cpus = active_cpus.clone();
+        let mut all_packages = true;
+        let mut all_cores = true;
+        let mut all_caches = true;
         if cpus.is_empty() {
             cpus = nodes.iter().flat_map(|(_, c)| c.iter().copied()).collect();
             all_packages = false;
             all_cores = false;
             all_caches = false;
         }
-        if cpus.is_empty() {
-            return Err(TopologyError::new(format!(
-                "no CPU under {}",
-                root.display()
-            )));
+
+        let probe_cpus = canonical(cpus.clone());
+        let hybrid = if probe_cpus.is_empty() {
+            None
+        } else {
+            probe_sysfs_intel_hybrid(root, &probe_cpus)
+        };
+
+        let smt_disabled = read_trimmed(&root.join("cpu/smt/active"))
+            .and_then(|s| s.parse::<u32>().ok())
+            == Some(0);
+
+        let mut packages: Vec<(usize, usize)> = Vec::new();
+        let mut package_of: Vec<Option<usize>> = vec![None; MAX_CPUS];
+        let mut capacities: Vec<(usize, u64)> = Vec::new();
+        let mut reading_capacity = true;
+        let mut cores: Vec<Vec<usize>> = Vec::new();
+        for (cpu, dir) in &active {
+            let topo = dir.join("topology");
+            if all_packages {
+                if let Some(pkg) = package_of[*cpu] {
+                    if topo.join("physical_package_id").is_file() {
+                        packages.push((pkg, *cpu));
+                    } else {
+                        all_packages = false;
+                    }
+                } else {
+                    match read_trimmed(&topo.join("physical_package_id"))
+                        .and_then(|s| s.parse::<usize>().ok())
+                    {
+                        Some(pkg) => {
+                            packages.push((pkg, *cpu));
+                            package_of[*cpu] = Some(pkg);
+                            if let Some(list) = read_trimmed(&topo.join("core_siblings_list")) {
+                                for c in parse_cpulist(&list) {
+                                    if c < MAX_CPUS
+                                        && active_cpus.binary_search(&c).is_ok()
+                                        && package_of[c].is_none()
+                                    {
+                                        package_of[c] = Some(pkg);
+                                    }
+                                }
+                            }
+                        }
+                        None => all_packages = false,
+                    }
+                }
+            }
+            if reading_capacity {
+                match read_trimmed(&dir.join("cpu_capacity")).and_then(|s| s.parse::<u64>().ok())
+                {
+                    Some(cap) => capacities.push((*cpu, cap)),
+                    None => reading_capacity = false,
+                }
+            }
+            if smt_disabled {
+                cores.push(vec![*cpu]);
+            } else if all_cores {
+                match read_trimmed(&topo.join("core_cpus_list"))
+                    .or_else(|| read_trimmed(&topo.join("thread_siblings_list")))
+                {
+                    Some(list) => cores.push(parse_cpulist(&list)),
+                    None => all_cores = false,
+                }
+            }
+        }
+
+        let mut caches: Vec<Vec<usize>> = Vec::new();
+        let mut llc_sizes: Vec<(usize, usize)> = Vec::new();
+        let mut l2_sizes: Vec<(usize, usize)> = Vec::new();
+        let mut groups: Vec<CacheGroup> = Vec::new();
+        let mut group_of: Vec<Option<usize>> = vec![None; MAX_CPUS];
+        let class_of = |cpu: usize| -> usize {
+            match &hybrid {
+                Some(classes) => classes
+                    .iter()
+                    .position(|set| set.binary_search(&cpu).is_ok())
+                    .unwrap_or(0),
+                None => 0,
+            }
+        };
+        for (cpu, dir) in &active {
+            let cache_dir = dir.join("cache");
+            let class = class_of(*cpu);
+            if let Some(gid) = group_of[*cpu] {
+                let group = &groups[gid];
+                if group.shape.matches(&cache_dir) {
+                    if let Some(&(_, l2)) = group.l2_by_class.iter().find(|&&(c, _)| c == class) {
+                        caches.push(group.shared.clone());
+                        if let Some(bytes) = group.llc_bytes {
+                            llc_sizes.push((*cpu, bytes));
+                        }
+                        if let Some(bytes) = l2 {
+                            l2_sizes.push((*cpu, bytes));
+                        }
+                        continue;
+                    }
+                }
+            }
+            let walk = walk_cache(dir);
+            let shape_matches = group_of[*cpu]
+                .map_or(false, |gid| groups[gid].shape.matches(&cache_dir));
+            if let Some(shared) = &walk.last_shared {
+                caches.push(shared.clone());
+                if let Some(gid) = group_of[*cpu] {
+                    if shape_matches {
+                        let group = &mut groups[gid];
+                        if !group.l2_by_class.iter().any(|&(c, _)| c == class) {
+                            group.l2_by_class.push((class, walk.l2_bytes));
+                        }
+                    }
+                } else {
+                    let gid = groups.len();
+                    groups.push(CacheGroup {
+                        shared: shared.clone(),
+                        llc_bytes: walk.last_bytes,
+                        l2_by_class: vec![(class, walk.l2_bytes)],
+                        shape: walk.shape.clone(),
+                    });
+                    for &c in shared {
+                        if c < MAX_CPUS
+                            && active_cpus.binary_search(&c).is_ok()
+                            && group_of[c].is_none()
+                        {
+                            group_of[c] = Some(gid);
+                        }
+                    }
+                }
+            } else {
+                all_caches = false;
+            }
+            if let Some(bytes) = walk.last_bytes {
+                llc_sizes.push((*cpu, bytes));
+            }
+            if let Some(bytes) = walk.l2_bytes {
+                l2_sizes.push((*cpu, bytes));
+            }
         }
 
         let sockets = all_packages.then(|| {
@@ -336,8 +435,8 @@ impl Topology {
         };
         topology.cache_bytes = kept(llc_sizes);
         topology.l2_bytes = kept(l2_sizes);
-        if let Some(classes) = probe_sysfs_intel_hybrid(root, &topology.cpus)
-            .or_else(|| classes_from_capacities(&topology.cpus, &capacities))
+        if let Some(classes) =
+            hybrid.or_else(|| classes_from_capacities(&topology.cpus, &capacities))
         {
             topology.set_perf_classes(classes);
         }
@@ -1059,8 +1158,134 @@ fn refine(fine: &[CpuSet], coarse: &[CpuSet]) -> Vec<CpuSet> {
     out
 }
 
+/// The existence of the cache index directories and files a [`walk_cache`]
+/// consulted, so a covered CPU can reuse the walk only when its cache tree
+/// has the same shape (a missing or extra file is read in full instead).
+#[derive(Clone)]
+struct CacheShape {
+    index_ids: Vec<usize>,
+    files: Vec<(String, bool)>,
+}
+
+impl CacheShape {
+    fn matches(&self, cache_dir: &Path) -> bool {
+        let max = self.index_ids.iter().copied().max().unwrap_or(0);
+        for id in 0..=max.saturating_add(1) {
+            let expected = self.index_ids.binary_search(&id).is_ok();
+            let actual = cache_dir.join(format!("index{id}")).is_dir();
+            if actual != expected {
+                return false;
+            }
+        }
+        for (rel, expected) in &self.files {
+            if cache_dir.join(rel).is_file() != *expected {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// The facts one walk of a CPU's `cache/index*` yields.
+struct CacheWalk {
+    last_shared: Option<Vec<usize>>,
+    last_bytes: Option<usize>,
+    l2_bytes: Option<usize>,
+    shape: CacheShape,
+}
+
+struct CacheGroup {
+    shared: Vec<usize>,
+    llc_bytes: Option<usize>,
+    l2_by_class: Vec<(usize, Option<usize>)>,
+    shape: CacheShape,
+}
+
+/// Walks `dir/cache/index*` once and derives the three cache facts separately:
+/// the highest `Unified` cache with a usable sharing list, the highest with a
+/// usable size, and the L2 size (preferring `Unified` over `Data`).
+fn walk_cache(dir: &Path) -> CacheWalk {
+    let cache = dir.join("cache");
+    let indices = numbered(&cache, "index");
+    let index_ids: Vec<usize> = indices.iter().map(|&(id, _)| id).collect();
+    let mut files: Vec<(String, bool)> = Vec::new();
+    struct Unified {
+        level: Option<u32>,
+        size: Option<usize>,
+        shared: Option<Vec<usize>>,
+    }
+    let mut unified: Vec<(usize, Unified)> = Vec::new();
+    let mut data: Vec<(usize, PathBuf)> = Vec::new();
+    for (id, index) in indices {
+        let type_text = read_trimmed(&index.join("type"));
+        files.push((format!("index{id}/type"), type_text.is_some()));
+        match type_text.as_deref() {
+            Some("Unified") => {
+                let level_text = read_trimmed(&index.join("level"));
+                files.push((format!("index{id}/level"), level_text.is_some()));
+                let level = level_text.and_then(|s| s.parse::<u32>().ok());
+                let size_text = read_trimmed(&index.join("size"));
+                files.push((format!("index{id}/size"), size_text.is_some()));
+                let size = size_text.and_then(|s| parse_cache_size(&s));
+                let shared_text = read_trimmed(&index.join("shared_cpu_list"));
+                files.push((format!("index{id}/shared_cpu_list"), shared_text.is_some()));
+                let shared = shared_text.map(|s| parse_cpulist(&s));
+                unified.push((id, Unified { level, size, shared }));
+            }
+            Some("Data") => data.push((id, index)),
+            _ => {}
+        }
+    }
+    let last_shared = unified
+        .iter()
+        .filter_map(|(_, u)| Some((u.level?, u.shared.as_ref()?)))
+        .max_by_key(|&(level, _)| level)
+        .map(|(_, shared)| shared.clone());
+    let last_bytes = unified
+        .iter()
+        .filter_map(|(_, u)| Some((u.level?, u.size?)))
+        .max_by_key(|&(level, _)| level)
+        .map(|(_, bytes)| bytes);
+    let unified_l2 = unified
+        .iter()
+        .filter_map(|(_, u)| {
+            if u.level? != 2 {
+                return None;
+            }
+            u.size
+        })
+        .last();
+    let l2_bytes = match unified_l2 {
+        Some(bytes) => Some(bytes),
+        None => {
+            let mut best = None;
+            for (id, index) in data {
+                let level_text = read_trimmed(&index.join("level"));
+                files.push((format!("index{id}/level"), level_text.is_some()));
+                let level = level_text.and_then(|s| s.parse::<u32>().ok());
+                if level != Some(2) {
+                    continue;
+                }
+                let size_text = read_trimmed(&index.join("size"));
+                files.push((format!("index{id}/size"), size_text.is_some()));
+                if let Some(bytes) = size_text.and_then(|s| parse_cache_size(&s)) {
+                    best = Some(bytes);
+                }
+            }
+            best
+        }
+    };
+    CacheWalk {
+        last_shared,
+        last_bytes,
+        l2_bytes,
+        shape: CacheShape { index_ids, files },
+    }
+}
+
 /// The CPUs that share the last-level unified cache of the CPU at `dir`
 /// (`cpu/cpuN`): the `Unified` `cache/index*` of the highest `level`.
+#[cfg(test)]
 fn last_level_cache(dir: &Path) -> Option<Vec<usize>> {
     numbered(&dir.join("cache"), "index")
         .into_iter()
@@ -1096,6 +1321,7 @@ fn parse_cache_size(s: &str) -> Option<usize> {
 }
 
 /// The size of the last-level unified cache of the CPU at `dir`.
+#[cfg(test)]
 fn last_level_cache_bytes(dir: &Path) -> Option<usize> {
     numbered(&dir.join("cache"), "index")
         .into_iter()
@@ -1115,6 +1341,7 @@ fn last_level_cache_bytes(dir: &Path) -> Option<usize> {
 
 /// The size of the level-2 cache of the CPU at `dir`: the `Unified` one when
 /// the CPU exposes it, else the `Data` one, whatever the index order.
+#[cfg(test)]
 fn l2_cache_bytes(dir: &Path) -> Option<usize> {
     numbered(&dir.join("cache"), "index")
         .into_iter()
@@ -1136,8 +1363,42 @@ fn l2_cache_bytes(dir: &Path) -> Option<usize> {
         .map(|(_, bytes)| bytes)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// `(files opened, directory listings)` of the current test thread.
+    static SYSFS_STATS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+fn bump_file_read() {
+    SYSFS_STATS.with(|s| {
+        let (files, listings) = s.get();
+        s.set((files + 1, listings));
+    });
+}
+
+#[cfg(test)]
+fn bump_dir_listing() {
+    SYSFS_STATS.with(|s| {
+        let (files, listings) = s.get();
+        s.set((files, listings + 1));
+    });
+}
+
+#[cfg(test)]
+fn reset_sysfs_stats() {
+    SYSFS_STATS.with(|s| s.set((0, 0)));
+}
+
+#[cfg(test)]
+fn sysfs_stats() -> (usize, usize) {
+    SYSFS_STATS.with(|s| s.get())
+}
+
 /// The entries `<prefix><n>` of `dir`, by ascending `n`.
 fn numbered(dir: &Path, prefix: &str) -> Vec<(usize, PathBuf)> {
+    #[cfg(test)]
+    bump_dir_listing();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -1159,6 +1420,8 @@ fn numbered(dir: &Path, prefix: &str) -> Vec<(usize, PathBuf)> {
 }
 
 fn read_trimmed(path: &Path) -> Option<String> {
+    #[cfg(test)]
+    bump_file_read();
     std::fs::read_to_string(path)
         .ok()
         .map(|s| s.trim().to_owned())

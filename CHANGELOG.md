@@ -7,6 +7,8 @@ All notable changes to `threadteam` are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.7.5] - 2026-12-27
+
 ### Added
 
 - **`TeamExec::workspace_member_limit(&self) -> Option<usize>`:** the largest `per_member` size that every
@@ -462,7 +464,8 @@ Checks behind the 0.7.0 entry:
 - Not verified: pinning on a multi-node host (see **Changed**), and no `v0.6.1` or `v0.7.0` tag exists yet, so the
   compare links below resolve once the release is tagged.
 
-[Unreleased]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.4...HEAD
+[Unreleased]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.5...HEAD
+[0.7.5]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.4...v0.7.5
 [0.7.4]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.3...v0.7.4
 [0.7.3]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.1...v0.7.2

@@ -313,8 +313,7 @@ impl Topology {
                 }
             }
             if reading_capacity {
-                match read_trimmed(&dir.join("cpu_capacity")).and_then(|s| s.parse::<u64>().ok())
-                {
+                match read_trimmed(&dir.join("cpu_capacity")).and_then(|s| s.parse::<u64>().ok()) {
                     Some(cap) => capacities.push((*cpu, cap)),
                     None => reading_capacity = false,
                 }
@@ -364,8 +363,8 @@ impl Topology {
                 }
             }
             let walk = walk_cache(dir);
-            let shape_matches = group_of[*cpu]
-                .map_or(false, |gid| groups[gid].shape.matches(&cache_dir));
+            let shape_matches =
+                group_of[*cpu].is_some_and(|gid| groups[gid].shape.matches(&cache_dir));
             if let Some(shared) = &walk.last_shared {
                 caches.push(shared.clone());
                 if let Some(gid) = group_of[*cpu] {
@@ -1230,7 +1229,14 @@ fn walk_cache(dir: &Path) -> CacheWalk {
                 let shared_text = read_trimmed(&index.join("shared_cpu_list"));
                 files.push((format!("index{id}/shared_cpu_list"), shared_text.is_some()));
                 let shared = shared_text.map(|s| parse_cpulist(&s));
-                unified.push((id, Unified { level, size, shared }));
+                unified.push((
+                    id,
+                    Unified {
+                        level,
+                        size,
+                        shared,
+                    },
+                ));
             }
             Some("Data") => data.push((id, index)),
             _ => {}
@@ -1254,7 +1260,7 @@ fn walk_cache(dir: &Path) -> CacheWalk {
             }
             u.size
         })
-        .last();
+        .next_back();
     let l2_bytes = match unified_l2 {
         Some(bytes) => Some(bytes),
         None => {

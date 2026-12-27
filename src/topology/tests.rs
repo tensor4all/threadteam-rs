@@ -168,12 +168,204 @@ impl TempTree {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     }
+
+    fn remove(&self, rel: &str) {
+        std::fs::remove_file(self.0.join(rel)).unwrap();
+    }
 }
 
 impl Drop for TempTree {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// The previous `from_sysfs` implementation, kept as the oracle for the
+/// equality tests (it reads every file on every CPU).
+fn reference_from_sysfs(root: &Path) -> Result<Topology, TopologyError> {
+    let cpu_dirs = numbered(&root.join("cpu"), "cpu");
+    let mut cpus: Vec<usize> = Vec::new();
+    let mut packages: Vec<(usize, usize)> = Vec::new();
+    let mut cores: Vec<Vec<usize>> = Vec::new();
+    let mut caches: Vec<Vec<usize>> = Vec::new();
+    let mut all_packages = true;
+    let mut all_cores = true;
+    let mut all_caches = true;
+    let mut llc_sizes: Vec<(usize, usize)> = Vec::new();
+    let mut l2_sizes: Vec<(usize, usize)> = Vec::new();
+    let mut capacities: Vec<(usize, u64)> = Vec::new();
+    for (cpu, dir) in &cpu_dirs {
+        let topo = dir.join("topology");
+        if !topo.is_dir() {
+            continue;
+        }
+        cpus.push(*cpu);
+        if let Some(bytes) = last_level_cache_bytes(dir) {
+            llc_sizes.push((*cpu, bytes));
+        }
+        if let Some(bytes) = l2_cache_bytes(dir) {
+            l2_sizes.push((*cpu, bytes));
+        }
+        if let Some(cap) =
+            read_trimmed(&dir.join("cpu_capacity")).and_then(|s| s.parse::<u64>().ok())
+        {
+            capacities.push((*cpu, cap));
+        }
+        match read_trimmed(&topo.join("physical_package_id")).and_then(|s| s.parse().ok()) {
+            Some(package) => packages.push((package, *cpu)),
+            None => all_packages = false,
+        }
+        match read_trimmed(&topo.join("core_cpus_list"))
+            .or_else(|| read_trimmed(&topo.join("thread_siblings_list")))
+        {
+            Some(list) => cores.push(parse_cpulist(&list)),
+            None => all_cores = false,
+        }
+        match last_level_cache(dir) {
+            Some(set) => caches.push(set),
+            None => all_caches = false,
+        }
+    }
+
+    let nodes: Vec<(usize, Vec<usize>)> = numbered(&root.join("node"), "node")
+        .into_iter()
+        .filter_map(|(id, dir)| {
+            let list = read_trimmed(&dir.join("cpulist"))?;
+            Some((id, parse_cpulist(&list)))
+        })
+        .filter(|(_, cpus)| !cpus.is_empty())
+        .collect();
+
+    if cpus.is_empty() {
+        cpus = nodes.iter().flat_map(|(_, c)| c.iter().copied()).collect();
+        all_packages = false;
+        all_cores = false;
+        all_caches = false;
+    }
+    if cpus.is_empty() {
+        return Err(TopologyError::new(format!(
+            "no CPU under {}",
+            root.display()
+        )));
+    }
+
+    let sockets = all_packages.then(|| {
+        let mut ids: Vec<usize> = packages.iter().map(|&(p, _)| p).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.iter()
+            .map(|&id| {
+                packages
+                    .iter()
+                    .filter(|&&(p, _)| p == id)
+                    .map(|&(_, c)| c)
+                    .collect()
+            })
+            .collect()
+    });
+    let mut topology = Topology::assemble(
+        cpus,
+        sockets,
+        (!nodes.is_empty()).then_some(nodes),
+        all_caches.then_some(caches),
+        all_cores.then_some(cores),
+    )?;
+    let kept = |sizes: Vec<(usize, usize)>| -> Box<[(usize, usize)]> {
+        sizes
+            .into_iter()
+            .filter(|(c, _)| topology.cpus.binary_search(c).is_ok())
+            .collect()
+    };
+    topology.cache_bytes = kept(llc_sizes);
+    topology.l2_bytes = kept(l2_sizes);
+    if let Some(classes) = probe_sysfs_intel_hybrid(root, &topology.cpus)
+        .or_else(|| classes_from_capacities(&topology.cpus, &capacities))
+    {
+        topology.set_perf_classes(classes);
+    }
+    Ok(topology)
+}
+
+fn assert_matches_reference(root: &Path) -> Topology {
+    let new = Topology::from_sysfs(root);
+    let old = reference_from_sysfs(root);
+    assert_eq!(new, old);
+    new.unwrap()
+}
+
+/// The 2 x 9242 sysfs tree from threadteam-rs#142, rebuilt from the issue's
+/// listing (1,830 files) under `tree/system`.
+fn tree_9242(name: &str) -> TempTree {
+    let tree = TempTree::new(name);
+    let sys = "system";
+    for (node, range) in [(0, "0-23"), (1, "24-47"), (2, "48-71"), (3, "72-95")] {
+        tree.write(
+            &format!("{sys}/node/node{node}/cpulist"),
+            &format!("{range}\n"),
+        );
+    }
+    tree.write(&format!("{sys}/cpu/online"), "0-95\n");
+    tree.write(&format!("{sys}/cpu/smt/active"), "0\n");
+    for cpu in 0..96usize {
+        let d = format!("{sys}/cpu/cpu{cpu}");
+        let topo = format!("{d}/topology");
+        let (siblings, package) = if cpu < 48 { ("0-47", 0) } else { ("48-95", 1) };
+        tree.write(
+            &format!("{topo}/core_siblings_list"),
+            &format!("{siblings}\n"),
+        );
+        tree.write(
+            &format!("{topo}/physical_package_id"),
+            &format!("{package}\n"),
+        );
+        tree.write(&format!("{topo}/core_cpus_list"), &format!("{cpu}\n"));
+        let base = cpu / 24 * 24;
+        for (index, level, ty, size, shared) in [
+            (0, 1, "Data", "32K", cpu.to_string()),
+            (1, 1, "Instruction", "32K", cpu.to_string()),
+            (2, 2, "Unified", "1024K", cpu.to_string()),
+            (3, 3, "Unified", "36608K", format!("{base}-{}", base + 23)),
+        ] {
+            let idx = format!("{d}/cache/index{index}");
+            tree.write(&format!("{idx}/level"), &format!("{level}\n"));
+            tree.write(&format!("{idx}/type"), &format!("{ty}\n"));
+            tree.write(&format!("{idx}/size"), &format!("{size}\n"));
+            tree.write(&format!("{idx}/shared_cpu_list"), &format!("{shared}\n"));
+        }
+    }
+    tree
+}
+
+/// A hybrid x86 tree: CPUs 0-3 (Core) and 4-7 (Atom) share one LLC but have
+/// different L2 sizes, distinguished by `cpu_core/cpus` and `cpu_atom/cpus`.
+fn hybrid_tree(name: &str) -> TempTree {
+    let tree = TempTree::new(name);
+    tree.write("cpu_core/cpus", "0-3\n");
+    tree.write("cpu_atom/cpus", "4-7\n");
+    let sys = "system";
+    tree.write(&format!("{sys}/node/node0/cpulist"), "0-7\n");
+    tree.write(&format!("{sys}/cpu/smt/active"), "0\n");
+    for cpu in 0..8usize {
+        let d = format!("{sys}/cpu/cpu{cpu}");
+        let topo = format!("{d}/topology");
+        tree.write(&format!("{topo}/physical_package_id"), "0\n");
+        tree.write(&format!("{topo}/core_siblings_list"), "0-7\n");
+        tree.write(&format!("{topo}/core_cpus_list"), &format!("{cpu}\n"));
+        let l2 = if cpu < 4 { "2048K" } else { "512K" };
+        for (index, level, ty, size, shared) in [
+            (0, 1, "Data", "32K", cpu.to_string()),
+            (1, 1, "Instruction", "32K", cpu.to_string()),
+            (2, 2, "Unified", l2, cpu.to_string()),
+            (3, 3, "Unified", "16384K", "0-7".to_string()),
+        ] {
+            let idx = format!("{d}/cache/index{index}");
+            tree.write(&format!("{idx}/level"), &format!("{level}\n"));
+            tree.write(&format!("{idx}/type"), &format!("{ty}\n"));
+            tree.write(&format!("{idx}/size"), &format!("{size}\n"));
+            tree.write(&format!("{idx}/shared_cpu_list"), &format!("{shared}\n"));
+        }
+    }
+    tree
 }
 
 /// Eight CPUs: one package, two nodes `{0-3}` `{4-7}`, cores `{c, c + 2}`
@@ -271,13 +463,27 @@ fn l2_dir(name: &str, caches: &[(&str, &str)]) -> TempTree {
 fn the_l2_prefers_the_unified_cache_whatever_the_index_order() {
     let a = l2_dir("l2-data-first", &[("Data", "256K"), ("Unified", "2048K")]);
     assert_eq!(l2_cache_bytes(&a.0), Some(2 << 20));
+    assert_eq!(walk_cache(&a.0).l2_bytes, Some(2 << 20));
     let b = l2_dir(
         "l2-unified-first",
         &[("Unified", "2048K"), ("Data", "256K")],
     );
     assert_eq!(l2_cache_bytes(&b.0), Some(2 << 20));
+    assert_eq!(walk_cache(&b.0).l2_bytes, Some(2 << 20));
     let c = l2_dir("l2-data-only", &[("Instruction", "64K"), ("Data", "256K")]);
     assert_eq!(l2_cache_bytes(&c.0), Some(256 << 10));
+    assert_eq!(walk_cache(&c.0).l2_bytes, Some(256 << 10));
+    // Equal preference: the later index wins, in both the old helper and the
+    // production walk.
+    let u = l2_dir(
+        "l2-unified-tie",
+        &[("Unified", "1024K"), ("Unified", "2048K")],
+    );
+    assert_eq!(l2_cache_bytes(&u.0), Some(2 << 20));
+    assert_eq!(walk_cache(&u.0).l2_bytes, Some(2 << 20));
+    let d = l2_dir("l2-data-tie", &[("Data", "256K"), ("Data", "512K")]);
+    assert_eq!(l2_cache_bytes(&d.0), Some(512 << 10));
+    assert_eq!(walk_cache(&d.0).l2_bytes, Some(512 << 10));
 }
 
 #[test]
@@ -324,7 +530,9 @@ fn from_sysfs_falls_back_to_thread_siblings_and_collapses_a_missing_cache() {
 #[test]
 fn from_sysfs_of_an_empty_tree_is_an_error() {
     let tree = TempTree::new("empty");
-    assert!(Topology::from_sysfs(&tree.0).is_err());
+    let err = Topology::from_sysfs(&tree.0).unwrap_err();
+    assert!(err.to_string().contains("no CPU under"));
+    assert_eq!(Topology::from_sysfs(&tree.0), reference_from_sysfs(&tree.0));
 }
 
 #[test]
@@ -622,4 +830,203 @@ fn detect_reports_nonempty_perf_class_counts() {
         let counts: Vec<usize> = t.perf_classes().map(|(_, cpus)| cpus.len()).collect();
         assert_eq!(counts.as_slice(), t.perf_class_counts());
     }
+}
+
+#[test]
+fn from_sysfs_matches_the_reference_on_the_9242_tree_and_counts_reads() {
+    let tree = tree_9242("9242");
+    let root = tree.0.join("system");
+    reset_sysfs_stats();
+    let new = Topology::from_sysfs(&root).unwrap();
+    let after = sysfs_stats();
+    reset_sysfs_stats();
+    let old = reference_from_sysfs(&root).unwrap();
+    let before = sysfs_stats();
+    assert_eq!(new, old);
+    assert_eq!(before, (2597, 290), "previous implementation");
+    assert_eq!(after, (51, 6), "one cache walk per LLC group");
+    assert_eq!(new.cpus().len(), 96);
+    assert_eq!(new.socket_count(), 2);
+    assert_eq!(new.node_count(), 4);
+    assert_eq!(new.domain_count(), 4);
+    assert_eq!(new.l2_bytes(CoreId::new(0)), Some(1 << 20));
+    assert_eq!(new.cache_bytes(CoreId::new(95)), Some(36608 << 10));
+}
+
+#[test]
+fn from_sysfs_matches_the_reference_on_a_host_with_smt() {
+    let tree = fake_sysfs("smt", true, true);
+    tree.write("cpu/smt/active", "1\n");
+    for cpu in 0..8 {
+        tree.write(
+            &format!("cpu/cpu{cpu}/topology/core_siblings_list"),
+            "0-7\n",
+        );
+    }
+    let t = assert_matches_reference(&tree.0);
+    assert_eq!(
+        sets(t.cores()),
+        vec![vec![0, 2], vec![1, 3], vec![4, 6], vec![5, 7]]
+    );
+    assert_eq!(t.l2_bytes(CoreId::new(0)), Some(1 << 20));
+}
+
+#[test]
+fn from_sysfs_matches_the_reference_on_a_hybrid_cpu() {
+    let tree = hybrid_tree("hybrid");
+    let t = assert_matches_reference(&tree.0.join("system"));
+    assert_eq!(t.perf_class_counts(), &[4, 4]);
+    assert_eq!(t.l2_bytes(CoreId::new(0)), Some(2 << 20));
+    assert_eq!(t.l2_bytes(CoreId::new(4)), Some(512 << 10));
+    assert_eq!(t.cache_bytes(CoreId::new(7)), Some(16 << 20));
+    assert_eq!(t.domain_count(), 1);
+
+    // Incomplete PMU files do not prove a homogeneous L2 layout.
+    let partial = hybrid_tree("hybrid-partial-pmu");
+    partial.remove("cpu_atom/cpus");
+    let t = assert_matches_reference(&partial.0.join("system"));
+    assert_eq!(t.l2_bytes(CoreId::new(0)), Some(2 << 20));
+    assert_eq!(t.l2_bytes(CoreId::new(4)), Some(512 << 10));
+
+    // Missing L3 size falls back to the private L2 per CPU, not one L2 size
+    // for the whole sharing group.
+    let no_l3_size = hybrid_tree("hybrid-no-l3-size");
+    for cpu in 0..8 {
+        no_l3_size.remove(&format!("system/cpu/cpu{cpu}/cache/index3/size"));
+    }
+    let t = assert_matches_reference(&no_l3_size.0.join("system"));
+    assert_eq!(t.cache_bytes(CoreId::new(0)), Some(2 << 20));
+    assert_eq!(t.cache_bytes(CoreId::new(4)), Some(512 << 10));
+}
+
+#[test]
+fn from_sysfs_matches_the_reference_on_a_restricted_container_tree() {
+    let tree = TempTree::new("container");
+    tree.write("node/node0/cpulist", "4-7\n");
+    tree.write("cpu/online", "4-7\n");
+    tree.write("cpu/smt/active", "1\n");
+    for cpu in 4..8usize {
+        let base = 4 + (cpu - 4) / 2 * 2;
+        let sibling = base + (cpu - base + 1) % 2;
+        let core = format!("{},{}", cpu.min(sibling), cpu.max(sibling));
+        let d = format!("cpu/cpu{cpu}");
+        tree.write(&format!("{d}/topology/physical_package_id"), "0\n");
+        tree.write(&format!("{d}/topology/core_siblings_list"), "4-7\n");
+        tree.write(
+            &format!("{d}/topology/core_cpus_list"),
+            &format!("{core}\n"),
+        );
+        for (index, level, ty, shared) in [
+            (0, 1, "Data", core.clone()),
+            (1, 1, "Instruction", core.clone()),
+            (2, 2, "Unified", core.clone()),
+            (3, 3, "Unified", "4-7".to_string()),
+        ] {
+            let idx = format!("{d}/cache/index{index}");
+            tree.write(&format!("{idx}/level"), &format!("{level}\n"));
+            tree.write(&format!("{idx}/type"), &format!("{ty}\n"));
+            tree.write(
+                &format!("{idx}/size"),
+                if level == 3 { "36M\n" } else { "1024K\n" },
+            );
+            tree.write(&format!("{idx}/shared_cpu_list"), &format!("{shared}\n"));
+        }
+    }
+    let t = assert_matches_reference(&tree.0);
+    assert_eq!(t.cpus(), &[4, 5, 6, 7]);
+    assert_eq!(t.node_count(), 1);
+    assert_eq!(t.domain_count(), 1);
+    assert_eq!(t.cores().len(), 2);
+}
+
+#[test]
+fn from_sysfs_matches_the_reference_with_offline_cpus() {
+    let tree = TempTree::new("offline");
+    tree.write("node/node0/cpulist", "0-7\n");
+    tree.write("cpu/online", "0-5\n");
+    tree.write("cpu/smt/active", "0\n");
+    for cpu in 0..8usize {
+        let d = format!("cpu/cpu{cpu}");
+        tree.write(&format!("{d}/topology/physical_package_id"), "0\n");
+        tree.write(&format!("{d}/topology/core_siblings_list"), "0-7\n");
+        tree.write(&format!("{d}/topology/core_cpus_list"), &format!("{cpu}\n"));
+        if cpu < 6 {
+            for (index, level, ty, shared) in [
+                (0, 1, "Data", cpu.to_string()),
+                (1, 1, "Instruction", cpu.to_string()),
+                (2, 2, "Unified", cpu.to_string()),
+                (3, 3, "Unified", "0-7".to_string()),
+            ] {
+                let idx = format!("{d}/cache/index{index}");
+                tree.write(&format!("{idx}/level"), &format!("{level}\n"));
+                tree.write(&format!("{idx}/type"), &format!("{ty}\n"));
+                tree.write(
+                    &format!("{idx}/size"),
+                    if level == 3 { "36M\n" } else { "1024K\n" },
+                );
+                tree.write(&format!("{idx}/shared_cpu_list"), &format!("{shared}\n"));
+            }
+        }
+    }
+    let t = assert_matches_reference(&tree.0);
+    assert_eq!(t.cpus(), &[0, 1, 2, 3, 4, 5, 6, 7]);
+    // The offline CPUs have no cache directory, so the cache level collapses.
+    assert_eq!(t.domain_count(), 1);
+    assert_eq!(t.l2_bytes(CoreId::new(0)), Some(1 << 20));
+    assert_eq!(t.l2_bytes(CoreId::new(6)), None);
+}
+
+#[test]
+fn from_sysfs_matches_the_reference_with_missing_files() {
+    // Missing top-level LLC size on every CPU: the size falls back to L2 while
+    // the sharing list still comes from the top Unified cache.
+    let uniform = fake_sysfs("missing-size-all", true, true);
+    for cpu in 0..8 {
+        uniform.remove(&format!("cpu/cpu{cpu}/cache/index3/size"));
+    }
+    let t = assert_matches_reference(&uniform.0);
+    assert_eq!(t.cache_bytes(CoreId::new(0)), Some(1 << 20));
+    assert_eq!(caches(&t), vec![(0, r(0, 3)), (1, r(4, 7))]);
+
+    // One covered CPU missing that file: it is walked on its own.
+    let partial = fake_sysfs("missing-size-one", true, true);
+    partial.remove("cpu/cpu3/cache/index3/size");
+    let t = assert_matches_reference(&partial.0);
+    assert_eq!(t.cache_bytes(CoreId::new(3)), Some(1 << 20));
+    assert_eq!(t.cache_bytes(CoreId::new(0)), Some(36 << 20));
+
+    // Missing core files on one CPU collapse the core level.
+    let no_core = fake_sysfs("missing-core", false, true);
+    no_core.remove("cpu/cpu2/topology/thread_siblings_list");
+    let t = assert_matches_reference(&no_core.0);
+    assert_eq!(t.cores().len(), 8);
+
+    // Missing package id on a CPU covered by core_siblings_list collapses
+    // the socket level even when two packages exist.
+    let no_pkg = fake_sysfs("missing-pkg", true, true);
+    for cpu in 0..8 {
+        let (siblings, package) = if cpu < 4 { ("0-3", "0") } else { ("4-7", "1") };
+        no_pkg.write(
+            &format!("cpu/cpu{cpu}/topology/core_siblings_list"),
+            &format!("{siblings}\n"),
+        );
+        no_pkg.write(
+            &format!("cpu/cpu{cpu}/topology/physical_package_id"),
+            &format!("{package}\n"),
+        );
+    }
+    no_pkg.remove("cpu/cpu3/topology/physical_package_id");
+    let t = assert_matches_reference(&no_pkg.0);
+    assert_eq!(t.socket_count(), 1);
+
+    // A covered CPU with an extra higher cache index is walked in full.
+    let extra = fake_sysfs("extra-index", true, true);
+    let idx = "cpu/cpu3/cache/index4";
+    extra.write(&format!("{idx}/level"), "4\n");
+    extra.write(&format!("{idx}/type"), "Unified\n");
+    extra.write(&format!("{idx}/size"), "64M\n");
+    extra.write(&format!("{idx}/shared_cpu_list"), "0-3\n");
+    let t = assert_matches_reference(&extra.0);
+    assert_eq!(t.cache_bytes(CoreId::new(3)), Some(64 << 20));
+    assert_eq!(t.cache_bytes(CoreId::new(0)), Some(36 << 20));
 }

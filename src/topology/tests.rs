@@ -463,13 +463,27 @@ fn l2_dir(name: &str, caches: &[(&str, &str)]) -> TempTree {
 fn the_l2_prefers_the_unified_cache_whatever_the_index_order() {
     let a = l2_dir("l2-data-first", &[("Data", "256K"), ("Unified", "2048K")]);
     assert_eq!(l2_cache_bytes(&a.0), Some(2 << 20));
+    assert_eq!(walk_cache(&a.0).l2_bytes, Some(2 << 20));
     let b = l2_dir(
         "l2-unified-first",
         &[("Unified", "2048K"), ("Data", "256K")],
     );
     assert_eq!(l2_cache_bytes(&b.0), Some(2 << 20));
+    assert_eq!(walk_cache(&b.0).l2_bytes, Some(2 << 20));
     let c = l2_dir("l2-data-only", &[("Instruction", "64K"), ("Data", "256K")]);
     assert_eq!(l2_cache_bytes(&c.0), Some(256 << 10));
+    assert_eq!(walk_cache(&c.0).l2_bytes, Some(256 << 10));
+    // Equal preference: the later index wins, in both the old helper and the
+    // production walk.
+    let u = l2_dir(
+        "l2-unified-tie",
+        &[("Unified", "1024K"), ("Unified", "2048K")],
+    );
+    assert_eq!(l2_cache_bytes(&u.0), Some(2 << 20));
+    assert_eq!(walk_cache(&u.0).l2_bytes, Some(2 << 20));
+    let d = l2_dir("l2-data-tie", &[("Data", "256K"), ("Data", "512K")]);
+    assert_eq!(l2_cache_bytes(&d.0), Some(512 << 10));
+    assert_eq!(walk_cache(&d.0).l2_bytes, Some(512 << 10));
 }
 
 #[test]
@@ -516,7 +530,9 @@ fn from_sysfs_falls_back_to_thread_siblings_and_collapses_a_missing_cache() {
 #[test]
 fn from_sysfs_of_an_empty_tree_is_an_error() {
     let tree = TempTree::new("empty");
-    assert!(Topology::from_sysfs(&tree.0).is_err());
+    let err = Topology::from_sysfs(&tree.0).unwrap_err();
+    assert!(err.to_string().contains("no CPU under"));
+    assert_eq!(Topology::from_sysfs(&tree.0), reference_from_sysfs(&tree.0));
 }
 
 #[test]
@@ -864,6 +880,23 @@ fn from_sysfs_matches_the_reference_on_a_hybrid_cpu() {
     assert_eq!(t.l2_bytes(CoreId::new(4)), Some(512 << 10));
     assert_eq!(t.cache_bytes(CoreId::new(7)), Some(16 << 20));
     assert_eq!(t.domain_count(), 1);
+
+    // Incomplete PMU files do not prove a homogeneous L2 layout.
+    let partial = hybrid_tree("hybrid-partial-pmu");
+    partial.remove("cpu_atom/cpus");
+    let t = assert_matches_reference(&partial.0.join("system"));
+    assert_eq!(t.l2_bytes(CoreId::new(0)), Some(2 << 20));
+    assert_eq!(t.l2_bytes(CoreId::new(4)), Some(512 << 10));
+
+    // Missing L3 size falls back to the private L2 per CPU, not one L2 size
+    // for the whole sharing group.
+    let no_l3_size = hybrid_tree("hybrid-no-l3-size");
+    for cpu in 0..8 {
+        no_l3_size.remove(&format!("system/cpu/cpu{cpu}/cache/index3/size"));
+    }
+    let t = assert_matches_reference(&no_l3_size.0.join("system"));
+    assert_eq!(t.cache_bytes(CoreId::new(0)), Some(2 << 20));
+    assert_eq!(t.cache_bytes(CoreId::new(4)), Some(512 << 10));
 }
 
 #[test]
@@ -969,15 +1002,31 @@ fn from_sysfs_matches_the_reference_with_missing_files() {
     assert_eq!(t.cores().len(), 8);
 
     // Missing package id on a CPU covered by core_siblings_list collapses
-    // the socket level.
+    // the socket level even when two packages exist.
     let no_pkg = fake_sysfs("missing-pkg", true, true);
     for cpu in 0..8 {
+        let (siblings, package) = if cpu < 4 { ("0-3", "0") } else { ("4-7", "1") };
         no_pkg.write(
             &format!("cpu/cpu{cpu}/topology/core_siblings_list"),
-            "0-7\n",
+            &format!("{siblings}\n"),
+        );
+        no_pkg.write(
+            &format!("cpu/cpu{cpu}/topology/physical_package_id"),
+            &format!("{package}\n"),
         );
     }
     no_pkg.remove("cpu/cpu3/topology/physical_package_id");
     let t = assert_matches_reference(&no_pkg.0);
     assert_eq!(t.socket_count(), 1);
+
+    // A covered CPU with an extra higher cache index is walked in full.
+    let extra = fake_sysfs("extra-index", true, true);
+    let idx = "cpu/cpu3/cache/index4";
+    extra.write(&format!("{idx}/level"), "4\n");
+    extra.write(&format!("{idx}/type"), "Unified\n");
+    extra.write(&format!("{idx}/size"), "64M\n");
+    extra.write(&format!("{idx}/shared_cpu_list"), "0-3\n");
+    let t = assert_matches_reference(&extra.0);
+    assert_eq!(t.cache_bytes(CoreId::new(3)), Some(64 << 20));
+    assert_eq!(t.cache_bytes(CoreId::new(0)), Some(36 << 20));
 }

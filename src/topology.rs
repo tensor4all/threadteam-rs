@@ -222,7 +222,7 @@ impl Topology {
     /// * `node/node*/cpulist`: the NUMA domains;
     /// * `cpu/cpu*/topology/physical_package_id`: the sockets;
     /// * `cpu/cpu*/topology/core_cpus_list`, else `thread_siblings_list`: the
-    ///   cores;
+    ///   cores; when `cpu/smt/active` is `0`, every CPU is its own core;
     /// * `cpu/cpu*/cache/index*/{level,type,shared_cpu_list}`: the last-level
     ///   cache, the `Unified` cache of the highest `level`.
     ///
@@ -265,16 +265,25 @@ impl Topology {
             all_caches = false;
         }
 
+        if cpus.is_empty() {
+            return Err(TopologyError::new(format!(
+                "no CPU under {}",
+                root.display()
+            )));
+        }
+
         let probe_cpus = canonical(cpus.clone());
-        let hybrid = if probe_cpus.is_empty() {
-            None
-        } else {
-            probe_sysfs_intel_hybrid(root, &probe_cpus)
-        };
+        let hybrid = probe_sysfs_intel_hybrid(root, &probe_cpus);
+        let pmu_present = root.parent().is_some_and(|devices| {
+            devices.join("cpu_core/cpus").is_file() || devices.join("cpu_atom/cpus").is_file()
+        });
 
         let smt_disabled = read_trimmed(&root.join("cpu/smt/active"))
             .and_then(|s| s.parse::<u32>().ok())
             == Some(0);
+        if smt_disabled {
+            all_cores = false;
+        }
 
         let mut packages: Vec<(usize, usize)> = Vec::new();
         let mut package_of: Vec<Option<usize>> = vec![None; MAX_CPUS];
@@ -299,8 +308,7 @@ impl Topology {
                             package_of[*cpu] = Some(pkg);
                             if let Some(list) = read_trimmed(&topo.join("core_siblings_list")) {
                                 for c in parse_cpulist(&list) {
-                                    if c < MAX_CPUS
-                                        && active_cpus.binary_search(&c).is_ok()
+                                    if active_cpus.binary_search(&c).is_ok()
                                         && package_of[c].is_none()
                                     {
                                         package_of[c] = Some(pkg);
@@ -318,9 +326,7 @@ impl Topology {
                     None => reading_capacity = false,
                 }
             }
-            if smt_disabled {
-                cores.push(vec![*cpu]);
-            } else if all_cores {
+            if all_cores {
                 match read_trimmed(&topo.join("core_cpus_list"))
                     .or_else(|| read_trimmed(&topo.join("thread_siblings_list")))
                 {
@@ -335,8 +341,14 @@ impl Topology {
         let mut l2_sizes: Vec<(usize, usize)> = Vec::new();
         let mut groups: Vec<CacheGroup> = Vec::new();
         let mut group_of: Vec<Option<usize>> = vec![None; MAX_CPUS];
+        let l2_classes = hybrid
+            .clone()
+            .or_else(|| classes_from_capacities(&active_cpus, &capacities));
+        // Incomplete hybrid PMU files do not prove a homogeneous L2 layout;
+        // read every CPU in full rather than reuse another CPU's L2 size.
+        let allow_group_reuse = !(pmu_present && hybrid.is_none());
         let class_of = |cpu: usize| -> usize {
-            match &hybrid {
+            match &l2_classes {
                 Some(classes) => classes
                     .iter()
                     .position(|set| set.binary_search(&cpu).is_ok())
@@ -347,9 +359,11 @@ impl Topology {
         for (cpu, dir) in &active {
             let cache_dir = dir.join("cache");
             let class = class_of(*cpu);
+            let mut shape_ok = false;
             if let Some(gid) = group_of[*cpu] {
                 let group = &groups[gid];
-                if group.shape.matches(&cache_dir) {
+                shape_ok = group.shape.matches(&cache_dir);
+                if shape_ok {
                     if let Some(&(_, l2)) = group.l2_by_class.iter().find(|&&(c, _)| c == class) {
                         caches.push(group.shared.clone());
                         if let Some(bytes) = group.llc_bytes {
@@ -363,31 +377,39 @@ impl Topology {
                 }
             }
             let walk = walk_cache(dir);
-            let shape_matches =
-                group_of[*cpu].is_some_and(|gid| groups[gid].shape.matches(&cache_dir));
             if let Some(shared) = &walk.last_shared {
                 caches.push(shared.clone());
                 if let Some(gid) = group_of[*cpu] {
-                    if shape_matches {
+                    if shape_ok {
                         let group = &mut groups[gid];
                         if !group.l2_by_class.iter().any(|&(c, _)| c == class) {
                             group.l2_by_class.push((class, walk.l2_bytes));
                         }
                     }
                 } else {
-                    let gid = groups.len();
-                    groups.push(CacheGroup {
-                        shared: shared.clone(),
-                        llc_bytes: walk.last_bytes,
-                        l2_by_class: vec![(class, walk.l2_bytes)],
-                        shape: walk.shape.clone(),
-                    });
-                    for &c in shared {
-                        if c < MAX_CPUS
-                            && active_cpus.binary_search(&c).is_ok()
-                            && group_of[c].is_none()
-                        {
-                            group_of[c] = Some(gid);
+                    // Reuse the walk across the sharing group only when the
+                    // last-level size came from that same shared cache (or
+                    // there is no size to reuse at all).
+                    let reusable_sizes = match (walk.last_shared_index, walk.last_bytes_index) {
+                        (Some(shared), Some(bytes)) => shared == bytes,
+                        (Some(_), None) => walk.l2_bytes.is_none(),
+                        _ => false,
+                    };
+                    let has_member = shared
+                        .iter()
+                        .any(|&c| active_cpus.binary_search(&c).is_ok() && group_of[c].is_none());
+                    if allow_group_reuse && reusable_sizes && has_member {
+                        let gid = groups.len();
+                        groups.push(CacheGroup {
+                            shared: shared.clone(),
+                            llc_bytes: walk.last_bytes,
+                            l2_by_class: vec![(class, walk.l2_bytes)],
+                            shape: walk.shape.clone(),
+                        });
+                        for &c in shared {
+                            if active_cpus.binary_search(&c).is_ok() && group_of[c].is_none() {
+                                group_of[c] = Some(gid);
+                            }
                         }
                     }
                 }
@@ -1188,7 +1210,9 @@ impl CacheShape {
 /// The facts one walk of a CPU's `cache/index*` yields.
 struct CacheWalk {
     last_shared: Option<Vec<usize>>,
+    last_shared_index: Option<usize>,
     last_bytes: Option<usize>,
+    last_bytes_index: Option<usize>,
     l2_bytes: Option<usize>,
     shape: CacheShape,
 }
@@ -1242,16 +1266,22 @@ fn walk_cache(dir: &Path) -> CacheWalk {
             _ => {}
         }
     }
-    let last_shared = unified
+    let last_shared_entry = unified
         .iter()
-        .filter_map(|(_, u)| Some((u.level?, u.shared.as_ref()?)))
-        .max_by_key(|&(level, _)| level)
-        .map(|(_, shared)| shared.clone());
-    let last_bytes = unified
+        .filter_map(|(id, u)| Some((*id, u.level?, u.shared.as_ref()?)))
+        .max_by_key(|&(_, level, _)| level);
+    let (last_shared_index, last_shared) = match last_shared_entry {
+        Some((id, _, shared)) => (Some(id), Some(shared.clone())),
+        None => (None, None),
+    };
+    let last_bytes_entry = unified
         .iter()
-        .filter_map(|(_, u)| Some((u.level?, u.size?)))
-        .max_by_key(|&(level, _)| level)
-        .map(|(_, bytes)| bytes);
+        .filter_map(|(id, u)| Some((*id, u.level?, u.size?)))
+        .max_by_key(|&(_, level, _)| level);
+    let (last_bytes_index, last_bytes) = match last_bytes_entry {
+        Some((id, _, bytes)) => (Some(id), Some(bytes)),
+        None => (None, None),
+    };
     let unified_l2 = unified
         .iter()
         .filter_map(|(_, u)| {
@@ -1283,7 +1313,9 @@ fn walk_cache(dir: &Path) -> CacheWalk {
     };
     CacheWalk {
         last_shared,
+        last_shared_index,
         last_bytes,
+        last_bytes_index,
         l2_bytes,
         shape: CacheShape { index_ids, files },
     }

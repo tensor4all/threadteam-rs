@@ -130,6 +130,21 @@ mod calibrate;
 /// exec.fork(1, |_, _| {});
 /// exec.fork(1, |_, _| {}); // `fork` consumed the token
 /// ```
+///
+/// A child, or a reborrow of it, cannot outlive the fork:
+///
+/// ```compile_fail
+/// use std::sync::Mutex;
+/// let kept: Mutex<Option<threadteam::Exec<'_>>> = Mutex::new(None);
+/// threadteam::Exec::serial().fork(1, |_, child| *kept.lock().unwrap() = Some(child));
+/// ```
+///
+/// ```compile_fail
+/// use std::sync::Mutex;
+/// let kept: Mutex<Option<threadteam::Exec<'_>>> = Mutex::new(None);
+/// threadteam::Exec::serial()
+///     .fork(1, |_, mut child| *kept.lock().unwrap() = Some(child.reborrow()));
+/// ```
 #[must_use = "an Exec is a budget of execution slots; pass it to a kernel"]
 pub struct Exec<'p> {
     pool: Option<&'p Pool>,
@@ -153,14 +168,14 @@ pub struct Exec<'p> {
     /// The parent placement of a child of `fork` or `fork_sized`, and the
     /// participants of the parent this child took; `None` at the outermost
     /// level.
-    origin: Option<Origin>,
+    origin: Option<Origin<'p>>,
 }
 
 /// Where a child region sits in its parent's placement: the parent's resolved
 /// placement and the participants `start..start + share` the child took.
-#[derive(Clone)]
-pub(crate) struct Origin {
-    pub(crate) parent: Arc<Resolved>,
+#[derive(Clone, Copy)]
+pub(crate) struct Origin<'p> {
+    pub(crate) parent: &'p Resolved,
     pub(crate) start: usize,
     pub(crate) share: usize,
 }
@@ -822,7 +837,7 @@ impl<'p> Exec<'p> {
         };
         let placer = &pool.awake.placer;
         if let Some(o) = &self.origin {
-            let base = placer.child(&o.parent, o.start, o.share);
+            let base = placer.child(o.parent, o.start, o.share);
             return if width == o.share {
                 base
             } else {
@@ -895,7 +910,7 @@ impl<'p> Exec<'p> {
             _leader: None,
             proc_bind: self.proc_bind,
             map: self.map.clone(),
-            origin: self.origin.clone(),
+            origin: self.origin,
         }
     }
 
@@ -1168,7 +1183,7 @@ impl<'p> Exec<'p> {
                     proc_bind: None,
                     map: OnceLock::new(),
                     origin: parent.as_ref().map(|parent| Origin {
-                        parent: Arc::clone(parent),
+                        parent,
                         start,
                         share,
                     }),

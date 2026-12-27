@@ -7,6 +7,13 @@ All notable changes to `threadteam` are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **`Exec::reborrow` on a child of a fork no longer updates a count its siblings share (#143):** the children of
+  `fork`, `fork_sized` and `fork_sized_slots` borrow the parent's placement from the fork's frame instead of each
+  holding an `Arc` of it, so lending a child token for many small kernels does not contend between the children. No
+  public signature or lifetime changes.
+
 ## [0.7.5] - 2026-12-27
 
 ### Added

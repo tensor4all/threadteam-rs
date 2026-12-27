@@ -479,6 +479,47 @@ mod inheritance {
     }
 
     #[test]
+    fn fork_children_and_their_reborrows_do_not_count_the_parent_placement() {
+        let pool = pool(xeon_snc2(), &[Places::Threads], &[ProcBind::Auto]);
+        let exec = Exec::new(&pool, 4).unwrap().placed_on(&CPUS16);
+        // The cached placement `exec` holds, so its count is the one the
+        // children would share.
+        let parent = pool.awake.placer.root_on(&CPUS16, ProcBind::Auto, 4);
+        // `fork` keeps one reference on its frame.
+        let count = std::sync::Arc::strong_count(&parent) + 1;
+        exec.fork(2, |i, mut child| {
+            assert_eq!(std::sync::Arc::strong_count(&parent), count, "child {i}");
+            let lent = child.reborrow();
+            assert_eq!(std::sync::Arc::strong_count(&parent), count, "child {i}");
+            assert_eq!(lent.places().len(), 2);
+            assert!(!lent.domains()[0].is_unknown());
+            drop(lent);
+            // The children of a child borrow from the child's own fork, inside
+            // the CPUs it took.
+            let own = child.inherited().unwrap().1;
+            child.fork(2, |j, inner| {
+                assert_eq!(
+                    std::sync::Arc::strong_count(&parent),
+                    count,
+                    "child {i}.{j}"
+                );
+                let cpus = inner.inherited().unwrap().1;
+                assert!(own.start <= cpus.start && cpus.start + cpus.len <= own.start + own.len);
+            });
+        });
+        // More children than participants: a task runs several, one by one.
+        let exec = Exec::new(&pool, 4).unwrap().placed_on(&CPUS16);
+        exec.fork(9, |i, mut child| {
+            assert_eq!(
+                std::sync::Arc::strong_count(&parent),
+                count,
+                "child {i} of 9"
+            );
+            assert_eq!(child.reborrow().places().len(), 1);
+        });
+    }
+
+    #[test]
     fn fork_limit_and_split_children_report_inherited_domains_under_auto_spread() {
         // 4 NUMA nodes x 4 CPUs, default [Threads] and [Auto, Close].
         let pool = Pool::builder()

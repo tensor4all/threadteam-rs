@@ -5,7 +5,16 @@ All notable changes to `threadteam` are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Entries start at
 0.5.0; earlier releases are not recorded here.
 
-## [Unreleased]
+## [0.7.6] - 2026-12-29
+
+### Changed
+
+- **`Topology::from_sysfs` reads far less sysfs (#147, #148):** it walks each CPU's `cache/index*` data once and
+  reuses that walk for CPUs covered by the last-level cache's `shared_cpu_list`, reads `physical_package_id` once per
+  package, treats every CPU as its own core when `cpu/smt/active` is `0`, and stops reading `cpu_capacity` after the
+  first CPU without it. On the 2 x 9242 tree from the issue, file opens drop from 2,597 to 51 and directory listings
+  from 290 to 6, with the same detected topology. Hybrid x86 hosts and CPUs whose cache tree differs from the
+  representative's are still walked in full. No public signature changed.
 
 ### Fixed
 
@@ -471,7 +480,8 @@ Checks behind the 0.7.0 entry:
 - Not verified: pinning on a multi-node host (see **Changed**), and no `v0.6.1` or `v0.7.0` tag exists yet, so the
   compare links below resolve once the release is tagged.
 
-[Unreleased]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.5...HEAD
+[Unreleased]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.6...HEAD
+[0.7.6]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.5...v0.7.6
 [0.7.5]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.4...v0.7.5
 [0.7.4]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.3...v0.7.4
 [0.7.3]: https://github.com/tensor4all/threadteam-rs/compare/v0.7.2...v0.7.3

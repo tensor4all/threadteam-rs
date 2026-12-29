@@ -7,6 +7,15 @@ All notable changes to `threadteam` are recorded here. The format follows
 
 ## [0.7.6] - 2026-12-29
 
+### Changed
+
+- **`Topology::from_sysfs` reads far less sysfs (#147, #148):** it walks each CPU's `cache/index*` data once and
+  reuses that walk for CPUs covered by the last-level cache's `shared_cpu_list`, reads `physical_package_id` once per
+  package, treats every CPU as its own core when `cpu/smt/active` is `0`, and stops reading `cpu_capacity` after the
+  first CPU without it. On the 2 x 9242 tree from the issue, file opens drop from 2,597 to 51 and directory listings
+  from 290 to 6, with the same detected topology. Hybrid x86 hosts and CPUs whose cache tree differs from the
+  representative's are still walked in full. No public signature changed.
+
 ### Fixed
 
 - **`Exec::reborrow` on a child of a fork no longer updates a count its siblings share (#143):** the children of

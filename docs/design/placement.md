@@ -1138,6 +1138,15 @@ pair again, because `external` hands `S` back (threadteam-rs#54).
 `Pool::pin_skips` counts every root scope that could not be placed, as before.
 The doc-hidden `Pool::leader_moves` counter belonged to the nudge and is gone.
 
+### Calling thread affinity mask
+
+`affinity_mask()` exposes the mask `pin` already reads with `sched_getaffinity(0, ...)`, as ascending
+`CoreId`s: a placed leader sees the mask it currently runs on, not the wider set `S`. A failed Linux
+read is `AffinityError::Unreadable`; off Linux the platform has no per-thread mask
+(`AffinityError::Unsupported`). `parse_cpu_list` is the crate's one CPU-list parser: strict for
+callers (`AffinityError::Malformed` on malformed text), while `Topology::from_sysfs` and the node map
+keep their lenient per-piece skip.
+
 ### Caller-owned placed buffers
 
 On Linux, `TeamExec::allocate_placed` uses the current participant map to

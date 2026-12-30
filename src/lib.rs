@@ -47,8 +47,10 @@
 //! # Ok::<(), threadteam::Error>(())
 //! ```
 
+mod affinity;
 mod awake;
 mod cost;
+mod cpulist;
 mod domain_map;
 mod error;
 mod exec;
@@ -75,10 +77,12 @@ mod track;
 pub use placed::{PlacedBytes, PlacedRequest, PlacementAllocError};
 mod workspace;
 
+pub use affinity::{affinity_mask, AffinityError};
 pub use cost::{
     pays_at, width_for_by, width_for_split_by, width_profile_by, DispatchCosts, DispatchKind,
     HostClass, SplitCost, TransferRate, WidthCosts, PAYS,
 };
+pub use cpulist::parse_cpu_list;
 pub use domain_map::{DomainKey, NodeKey, ParticipantPlace, PerfClass};
 pub use error::{CalibrationError, Error, Refused};
 pub use exec::Exec;

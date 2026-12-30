@@ -93,6 +93,8 @@
 //! a placed leader, which reads the one-CPU mask, places nobody, and is paced
 //! by `S`.
 
+#[cfg(target_os = "linux")]
+use crate::cpulist::parse_cpulist;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_os = "linux")]
@@ -236,7 +238,7 @@ pub(crate) fn oversubscribed(participants: usize) -> bool {
 }
 
 /// The most CPUs a placement can name: the bits of a Linux `cpu_set_t`.
-pub(crate) const MAX_CPUS: usize = 1024;
+pub(crate) use crate::cpulist::MAX_CPUS;
 
 /// The NUMA node of each CPU, for the multi-node term of a team's dispatch
 /// cost (`node_of`); not the placement input, which is the pool's
@@ -380,23 +382,6 @@ fn read_host_topology() -> Topology {
 #[cfg(not(target_os = "linux"))]
 fn read_host_topology() -> Topology {
     Topology::default()
-}
-
-/// Parses a sysfs CPU list (`"0-3,8,10-11"`). Malformed pieces are skipped.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn parse_cpulist(list: &str) -> Vec<usize> {
-    let mut cpus = Vec::new();
-    for piece in list.trim().split(',').filter(|p| !p.is_empty()) {
-        let mut ends = piece.splitn(2, '-').map(|n| n.trim().parse::<usize>());
-        match (ends.next(), ends.next()) {
-            (Some(Ok(lo)), None) => cpus.push(lo),
-            (Some(Ok(lo)), Some(Ok(hi))) if lo <= hi => {
-                cpus.extend(lo..=hi.min(MAX_CPUS - 1));
-            }
-            _ => {}
-        }
-    }
-    cpus
 }
 
 /// The placement of one root scope: participant `k`'s CPU, for every
@@ -966,6 +951,7 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cpulist::parse_cpulist;
 
     #[test]
     fn spans_nodes_counts_only_known_nodes() {

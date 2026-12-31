@@ -20,6 +20,7 @@
 //! macOS still populates [`Topology::perf_class_counts`] from
 //! `hw.nperflevels` / `hw.perflevelN.logicalcpu`.
 
+use crate::cpulist::{parse_cpulist, MAX_CPUS};
 use crate::domain_map::{NodeKey, PerfClass};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -46,10 +47,6 @@ struct SysfsResult {
     )]
     cpuid: CpuidProbe,
 }
-
-/// The largest OS CPU id this module reads, plus one. Larger ids in a sysfs
-/// list are ignored, as `pin` does.
-const MAX_CPUS: usize = 1024;
 
 /// One CPU of the machine, named by its OS CPU id.
 ///
@@ -1553,23 +1550,6 @@ fn read_trimmed(path: &Path) -> Option<String> {
     std::fs::read_to_string(path)
         .ok()
         .map(|s| s.trim().to_owned())
-}
-
-/// Parses a sysfs CPU list (`"0-3,8,10-11"`). Malformed pieces are skipped;
-/// ids at or past [`MAX_CPUS`] are dropped.
-fn parse_cpulist(list: &str) -> Vec<usize> {
-    let mut cpus = Vec::new();
-    for piece in list.trim().split(',').filter(|p| !p.is_empty()) {
-        let mut ends = piece.splitn(2, '-').map(|n| n.trim().parse::<usize>());
-        match (ends.next(), ends.next()) {
-            (Some(Ok(lo)), None) if lo < MAX_CPUS => cpus.push(lo),
-            (Some(Ok(lo)), Some(Ok(hi))) if lo <= hi && lo < MAX_CPUS => {
-                cpus.extend(lo..=hi.min(MAX_CPUS - 1));
-            }
-            _ => {}
-        }
-    }
-    cpus
 }
 
 /// Reads Intel hybrid PMU lists (`cpu_core/cpus` and `cpu_atom/cpus`, siblings

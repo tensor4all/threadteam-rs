@@ -5,6 +5,16 @@ All notable changes to `threadteam` are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Entries start at
 0.5.0; earlier releases are not recorded here.
 
+## [Unreleased]
+
+### Added
+
+- **`affinity_mask()` and `AffinityError` (#151):** the calling thread's CPU affinity mask as ascending
+  OS CPU ids on Linux, distinguishing an unreadable mask (`AffinityError::Unreadable`) from a platform
+  without per-thread CPU affinity (`AffinityError::Unsupported`). `parse_cpu_list` is the crate's one
+  CPU-list parser and refuses malformed input (`AffinityError::Malformed`); topology sysfs files keep
+  skipping malformed pieces.
+
 ## [0.7.6] - 2026-12-29
 
 ### Changed

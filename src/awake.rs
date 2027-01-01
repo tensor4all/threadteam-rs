@@ -1424,12 +1424,11 @@ impl Section {
                 assert!(bound, "{}", crate::pin::REBIND_REFUSED);
                 sec.call_here(arg);
             }));
-            let strayed = aw.slots[id].saved.take_strayed();
-            let r = r.and_then(|()| {
-                std::panic::catch_unwind(|| assert!(!strayed, "{}", crate::pin::REBIND_REFUSED))
-            });
             if let Err(p) = r {
                 sec.fail(p);
+            }
+            if aw.slots[id].saved.take_strayed() {
+                sec.fail_strayed();
             }
             head
         };
@@ -1459,6 +1458,13 @@ impl Section {
             }),
             None => crate::park::Waiter::new(u32::MAX),
         }
+    }
+
+    /// Fails a share that strayed, like the panic it may have caught; a panic the
+    /// share itself ended with stays the one that is re-raised.
+    #[cold]
+    fn fail_strayed(&self) {
+        self.fail(Box::new(crate::pin::REBIND_REFUSED.to_string()));
     }
 
     /// Records a participant's panic and cancels barriers.

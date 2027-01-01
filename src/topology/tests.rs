@@ -494,7 +494,7 @@ fn cache_sizes_parse_the_sysfs_units() {
     assert_eq!(parse_cache_size("1G"), Some(1 << 30));
     assert_eq!(parse_cache_size("0K"), None);
     assert_eq!(parse_cache_size("K"), None);
-    assert_eq!(parse_cache_size("3T"), Some(3 << 40));
+    assert_eq!(parse_cache_size("3T"), 3usize.checked_shl(40));
     assert_eq!(parse_cache_size("3P"), None);
 }
 

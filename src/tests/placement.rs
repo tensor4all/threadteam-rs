@@ -959,3 +959,92 @@ fn a_region_clause_decides_the_pin() {
     );
     assert_eq!(member(Some(ProcBind::Unpinned)), set, "unpinned keeps S");
 }
+
+/// Candidate A (#154): a persistent `Team`'s whole-team root scope skips
+/// `pin_section` when every member is already pinned to the target CPUs, and
+/// runs `pin_section` again after `external` lends/unpins members, after an
+/// `Unpinned` scope, or when the placement changes.
+#[cfg(target_os = "linux")]
+#[test]
+fn candidate_a_skips_unchanged_pin_section_and_repins_after_external() {
+    let set = own_cpus();
+    if set.len() < 4 {
+        eprintln!("skipped: needs 4 allowed CPUs");
+        return;
+    }
+    let width = set.len().min(4);
+    let team = pool(width).into_team(width).expect("an idle pool");
+    let awake = &team.pool().awake;
+    let after_init = awake.pin_sections();
+    assert_eq!(after_init, 1, "into_team ran one initial pin_section");
+
+    // Repeated whole-team root scopes with unchanged mask skip pin_section,
+    // and members stay pinned on their assigned CPUs.
+    for _ in 0..8 {
+        let seen = std::sync::Mutex::new(Vec::new());
+        team.exec(width)
+            .team(|t| {
+                t.run(|i, _| {
+                    if i > 0 {
+                        seen.lock().unwrap().push((i, own_cpus()));
+                    }
+                });
+            })
+            .expect("team scope");
+        let mut rows = seen.into_inner().unwrap();
+        rows.sort_by_key(|&(i, _)| i);
+        for (idx, (i, mask)) in rows.into_iter().enumerate() {
+            assert_eq!(i, idx + 1);
+            assert_eq!(mask, vec![set[i]], "member {i} stays pinned");
+        }
+    }
+    assert_eq!(
+        awake.pin_sections(),
+        after_init,
+        "unchanged placement skips pin_section"
+    );
+
+    // `external` lends members (unpinning them); the next root scope must
+    // run pin_section again to re-pin them.
+    team.exec(width).external(|_| {});
+    let seen = std::sync::Mutex::new(Vec::new());
+    team.exec(width)
+        .team(|t| {
+            t.run(|i, _| {
+                if i > 0 {
+                    seen.lock().unwrap().push((i, own_cpus()));
+                }
+            });
+        })
+        .expect("team scope after external");
+    assert_eq!(
+        awake.pin_sections(),
+        after_init + 1,
+        "scope after external re-pins members"
+    );
+    let mut rows = seen.into_inner().unwrap();
+    rows.sort_by_key(|&(i, _)| i);
+    for (i, mask) in rows {
+        assert_eq!(mask, vec![set[i]], "member {i} re-pinned after external");
+    }
+
+    // Subsequent unchanged scope skips again.
+    team.exec(width).team(|_| {}).expect("team scope");
+    assert_eq!(
+        awake.pin_sections(),
+        after_init + 1,
+        "subsequent unchanged scope skips pin_section again"
+    );
+
+    // An `Unpinned` region clause unpins members; the next pinned scope re-pins.
+    team.exec(width)
+        .proc_bind(ProcBind::Unpinned)
+        .team(|_| {})
+        .expect("unpinned scope");
+    team.exec(width).team(|_| {}).expect("re-pinned scope");
+    assert_eq!(
+        awake.pin_sections(),
+        after_init + 2,
+        "scope after Unpinned re-pins members"
+    );
+}

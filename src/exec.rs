@@ -1666,7 +1666,7 @@ impl<'p> Exec<'p> {
                 // scope that ran no section (pinning off, no CPU set) leaves the
                 // placement as it was.
                 let _pin = if t.ids.len() == t.reserved && team.size().get() > 1 {
-                    pin_scope(&mut team, t.placement, t.owner, self.proc_bind)
+                    pin_scope(&mut team, t.placement, t.owner, self.proc_bind, true)
                 } else {
                     None
                 };
@@ -1677,7 +1677,7 @@ impl<'p> Exec<'p> {
                 }
                 // A scope that placed nobody itself runs on the team's
                 // placement, which the token reports.
-                let _ = team.map.lock().set(Arc::clone(self.resolved()));
+                let _ = team.map.lock().get_or_init(|| Arc::clone(self.resolved()));
                 // The leader is placed whatever the scope's width: a narrower
                 // one takes its home from the team's record, as a reborrowed
                 // scope does. Left wide it ran on the CPUs its members are
@@ -1761,7 +1761,13 @@ impl<'p> Exec<'p> {
         // pinning the participants acknowledge as before. The guard gives the
         // leader its mask back when the scope ends or unwinds.
         let pin = if team.size().get() > 1 {
-            pin_scope(&mut team, placement, crate::pin::NO_OWNER, self.proc_bind)
+            pin_scope(
+                &mut team,
+                placement,
+                crate::pin::NO_OWNER,
+                self.proc_bind,
+                false,
+            )
         } else {
             None
         };
@@ -1854,6 +1860,7 @@ fn pin_scope(
     placement: Option<&crate::pin::TeamHome>,
     owner: crate::pin::Owner,
     clause: Option<ProcBind>,
+    acknowledged: bool,
 ) -> Option<ScopePin> {
     // The region's own `proc_bind` clause, else the pool's first entry. A
     // clause that pins pins even on a pool whose first entry is `Unpinned`.
@@ -1933,7 +1940,9 @@ fn pin_scope(
             .get(0)
             .map_or(crate::pin::NO_NODE, crate::pin::node_of);
     }
-    team.pin_section(&order);
+    if !(acknowledged && awake.members_pinned_to(team.ids, &order)) {
+        team.pin_section(&order);
+    }
     Some(ScopePin(leader))
 }
 

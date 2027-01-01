@@ -573,13 +573,24 @@ impl<'team> TeamExec<'team> {
     /// mask first (once per reservation). Best effort: an empty or refused set
     /// leaves a member where it was.
     pub(crate) fn pin_section(&mut self, placement: &crate::pin::Placement) {
+        let awake = self.awake;
+        #[cfg(all(test, feature = "parallel", target_os = "linux"))]
+        if let Some(awake) = awake {
+            awake
+                .pin_sections
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        let ids = self.ids;
         self.reborrow().run_with_pin(
             |p| {
                 let _ = p.barrier();
-                if p.index() > 0 {
+                if let Some(k) = p.index().checked_sub(1) {
                     if let Some(cpu) = placement.get(p.index()) {
                         // Best effort: a refused pin leaves the member where it was.
-                        let _ = crate::pin::set_here_to(cpu);
+                        let pinned = crate::pin::set_here_to(cpu);
+                        if let Some(awake) = awake {
+                            awake.record_pinned_cpu(ids[k], pinned.then_some(cpu));
+                        }
                     }
                 }
             },

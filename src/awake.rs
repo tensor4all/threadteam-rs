@@ -278,6 +278,10 @@ pub(crate) struct Waits {
     pub(crate) member_parks: AtomicU64,
 }
 
+/// Sentinel for `Awake::pinned_cpus`: this slot's member is not currently
+/// known to be pinned onto a specific CPU.
+const UNPINNED_CPU: u16 = u16::MAX;
+
 /// Shared state of the awake members of one pool.
 pub(crate) struct Awake {
     slots: Slots,
@@ -322,6 +326,11 @@ pub(crate) struct Awake {
     /// row has a multi-node term, read only to price a section (Relaxed: a
     /// pricing hint, not synchronization; a stale value only misprices).
     nodes: Box<[AtomicU16]>,
+    /// The CPU each slot's member is currently pinned onto (`UNPINNED_CPU`
+    /// when unpinned, lent, released, or refused). Used by `exec::pin_scope`
+    /// to skip `pin_section` when a persistent `Team`'s placement is unchanged
+    /// (Candidate A of #154).
+    pinned_cpus: Box<[AtomicU16]>,
     /// Reads of `nodes`, so a test can check the default path makes none.
     #[cfg(test)]
     pub(crate) node_reads: AtomicU64,
@@ -329,6 +338,9 @@ pub(crate) struct Awake {
     /// of an unchanged value makes none.
     #[cfg(all(test, feature = "parallel", target_os = "linux"))]
     pub(crate) spin_budget_writes: AtomicU64,
+    /// `pin_section` dispatches executed on this pool (tests).
+    #[cfg(all(test, feature = "parallel", target_os = "linux"))]
+    pub(crate) pin_sections: AtomicU64,
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
     pub(crate) acquire_timeout: Duration,
     #[cfg(feature = "trace")]
@@ -374,10 +386,13 @@ impl Awake {
             nodes: (0..width)
                 .map(|_| AtomicU16::new(crate::pin::NO_NODE))
                 .collect(),
+            pinned_cpus: (0..width).map(|_| AtomicU16::new(UNPINNED_CPU)).collect(),
             #[cfg(test)]
             node_reads: AtomicU64::new(0),
             #[cfg(all(test, feature = "parallel", target_os = "linux"))]
             spin_budget_writes: AtomicU64::new(0),
+            #[cfg(all(test, feature = "parallel", target_os = "linux"))]
+            pin_sections: AtomicU64::new(0),
             acquire_timeout,
             #[cfg(feature = "trace")]
             trace: crate::trace::Trace::new(width),
@@ -531,10 +546,41 @@ impl Awake {
             .count()
     }
 
+    /// Records the CPU slot `id` just pinned itself onto (`None` when the pin
+    /// was refused or cleared).
+    pub(crate) fn record_pinned_cpu(&self, id: usize, cpu: Option<usize>) {
+        if let Some(slot) = self.pinned_cpus.get(id) {
+            let val = cpu
+                .and_then(|c| u16::try_from(c).ok())
+                .unwrap_or(UNPINNED_CPU);
+            slot.store(val, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether every member in `ids` is already pinned onto the exact CPU that
+    /// `placement` assigns to participant `k + 1`.
+    pub(crate) fn members_pinned_to(
+        &self,
+        ids: &[usize],
+        placement: &crate::pin::Placement<'_>,
+    ) -> bool {
+        ids.iter().enumerate().all(|(k, &id)| {
+            placement
+                .get(k + 1)
+                .and_then(|c| u16::try_from(c).ok())
+                .is_some_and(|want| {
+                    self.pinned_cpus
+                        .get(id)
+                        .is_some_and(|slot| slot.load(Ordering::Relaxed) == want)
+                })
+        })
+    }
+
     /// Hands members back: they become idle under `policy`.
     pub(crate) fn release(&self, ids: &[usize], policy: WaitPolicy) {
         let ns = u64::try_from(policy.idle_spin().as_nanos()).unwrap_or(u64::MAX);
         for &id in ids {
+            self.pinned_cpus[id].store(UNPINNED_CPU, Ordering::Relaxed);
             let s = &self.slots[id];
             s.idle_spin_ns.store(ns, Ordering::Relaxed);
             s.idle_yield
@@ -565,6 +611,11 @@ impl Awake {
     #[cfg(all(test, feature = "parallel", target_os = "linux"))]
     pub(crate) fn spin_budget_writes(&self) -> u64 {
         self.spin_budget_writes.load(Ordering::Relaxed)
+    }
+
+    #[cfg(all(test, feature = "parallel", target_os = "linux"))]
+    pub(crate) fn pin_sections(&self) -> u64 {
+        self.pin_sections.load(Ordering::Relaxed)
     }
 
     /// Sets the spin budget of the given reserved members' waits for work.
@@ -599,6 +650,9 @@ impl Awake {
     /// next pin section.
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
     pub(crate) fn unpin_member(&self, id: usize) {
+        if let Some(cpu) = self.pinned_cpus.get(id) {
+            cpu.store(UNPINNED_CPU, Ordering::Relaxed);
+        }
         if let Some(slot) = self.slots.get(id) {
             slot.saved.restore();
         }
@@ -719,6 +773,9 @@ impl Awake {
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
     pub(crate) fn lend(&self, ids: &[usize], on: bool) {
         for &id in ids {
+            if on {
+                self.pinned_cpus[id].store(UNPINNED_CPU, Ordering::Relaxed);
+            }
             let s = &self.slots[id];
             s.lent.store(on, Ordering::SeqCst);
             if on {
@@ -966,6 +1023,7 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
             reserved = true;
         } else if reserved {
             reserved = false;
+            aw.pinned_cpus[id].store(UNPINNED_CPU, Ordering::Relaxed);
             slot.saved.restore();
         }
         if !matches!(state, RESERVED | IDLE) {
@@ -982,6 +1040,7 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
                 if !was_lent {
                     was_lent = true;
                     // The thread serves the pool's jobs now: undo our pin first.
+                    aw.pinned_cpus[id].store(UNPINNED_CPU, Ordering::Relaxed);
                     slot.saved.restore();
                     trace!(aw, Some(id), LentBegin);
                 }

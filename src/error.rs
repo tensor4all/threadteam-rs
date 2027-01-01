@@ -112,6 +112,30 @@ pub enum Refused {
     /// team's leader token.
     #[error("another thread is the leader of this team")]
     Busy,
+    /// [`Pool::into_team`](crate::Pool::into_team): the calling thread leads a
+    /// live [`Team`](crate::Team) already, or is inside a placed
+    /// [`Exec::team`](crate::Exec::team) scope.
+    ///
+    /// A `Team` keeps its creating thread on one CPU, so a second one would place
+    /// all its participants from that one CPU. Split the budget of the first
+    /// instead ([`Exec::fork_sized`](crate::Exec::fork_sized)), drop it first, or
+    /// move the pool to another thread and make the second team there.
+    #[error(
+        "the calling thread already leads a team; split that team's budget, drop it first, \
+         or make the second team on another thread"
+    )]
+    AlreadyLeads,
+    /// [`Pool::into_team`](crate::Pool::into_team): the system refused to pin a
+    /// participant on its CPU. Every pin already made was undone.
+    ///
+    /// A pool built with
+    /// [`ProcBind::Unpinned`](crate::ProcBind::Unpinned) makes a team without
+    /// pinning.
+    #[error(
+        "a participant could not be pinned on its CPU; build the pool with \
+         `ProcBind::Unpinned` for a team without pinning"
+    )]
+    PinFailed,
 }
 
 /// Why [`Exec::calibrate_dispatch_costs`](crate::Exec::calibrate_dispatch_costs)

@@ -317,6 +317,9 @@ pub(crate) struct Awake {
     /// a CPU: the caller's set, or a place, had fewer CPUs than participants
     /// (`Pool::pin_skips`).
     pub(crate) pin_skips: AtomicU64,
+    /// The CPU plus one whose pin a member reports as refused (tests).
+    #[cfg(test)]
+    pub(crate) refuse_pin: AtomicUsize,
     /// The NUMA node each slot's member was pinned onto by the last root scope
     /// that placed it, `pin::NO_NODE` when unknown. Written only when the team
     /// row has a multi-node term, read only to price a section (Relaxed: a
@@ -371,6 +374,8 @@ impl Awake {
             pin,
             placer,
             pin_skips: AtomicU64::new(0),
+            #[cfg(test)]
+            refuse_pin: AtomicUsize::new(0),
             nodes: (0..width)
                 .map(|_| AtomicU16::new(crate::pin::NO_NODE))
                 .collect(),
@@ -588,15 +593,37 @@ impl Awake {
         }
     }
 
-    /// Restores the saved mask of member slot `id`, on the calling thread.
+    /// Pins member slot `id` onto `cpu`, on the calling thread, and checks the
+    /// result ([`crate::pin::SavedMask::pin`]).
     ///
-    /// Only the worker whose index is `id` may call this (`sched::unpin_worker`
-    /// does), and that worker owns the slot's saved mask (see
-    /// [`crate::pin::SavedMask`]). It is used when a pinned participant's own
-    /// thread is about to run work that is not its team's (`Exec::external`,
-    /// for example in the member that leads a `fork` child), so the foreign
-    /// work does not keep the team's placement. The member re-pins only at the
-    /// next pin section.
+    /// Only the worker whose index is `id` may call this and the three functions
+    /// below: it owns the slot's saved mask (see [`crate::pin::SavedMask`]).
+    pub(crate) fn pin_member(&self, id: usize, cpu: usize) -> bool {
+        #[cfg(test)]
+        if self.refuse_pin.load(Ordering::Relaxed) == cpu + 1 {
+            return false;
+        }
+        self.slots.get(id).is_some_and(|slot| slot.saved.pin(cpu))
+    }
+
+    /// Gives member `id` its own mask for work that is not its team's
+    /// (`Exec::external` called by a pinned participant, for example the member
+    /// that leads a `fork` child). Whether it was pinned: then
+    /// [`resume_member`](Self::resume_member) has to follow.
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    pub(crate) fn lend_member(&self, id: usize) -> bool {
+        self.slots.get(id).is_some_and(|slot| slot.saved.lend())
+    }
+
+    /// Puts member `id` back on the CPU its team gave it.
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    pub(crate) fn resume_member(&self, id: usize) {
+        if let Some(slot) = self.slots.get(id) {
+            slot.saved.resume();
+        }
+    }
+
+    /// Restores the saved mask of member `id` and forgets its place.
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
     pub(crate) fn unpin_member(&self, id: usize) {
         if let Some(slot) = self.slots.get(id) {
@@ -982,7 +1009,7 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
                 if !was_lent {
                     was_lent = true;
                     // The thread serves the pool's jobs now: undo our pin first.
-                    slot.saved.restore();
+                    slot.saved.lend();
                     trace!(aw, Some(id), LentBegin);
                 }
                 idle_since = None;
@@ -997,6 +1024,9 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
             RESERVED => {
                 if was_lent {
                     was_lent = false;
+                    // Back on its own CPU before it waits for, or runs, a
+                    // section of its team (threadteam-rs#154).
+                    slot.saved.resume();
                     trace!(aw, Some(id), LentEnd);
                 }
                 idle_since = None;
@@ -1020,11 +1050,6 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
                     // SAFETY: the leader keeps the section alive until its
                     // completion counter reaches zero, which happens only
                     // after the call below decremented it.
-                    if unsafe { (*ptr).pin } {
-                        // A pin section: this member saves its previous mask
-                        // here, before it pins itself in its share.
-                        slot.saved.save_if_unpinned();
-                    }
                     trace!(aw, Some(id), SectionBegin);
                     // SAFETY: as above; `aw` outlives this loop, so the wake
                     // after the last decrement does not touch the section.
@@ -1103,12 +1128,6 @@ pub(crate) struct Section {
     /// caller's CPU set has CPUs. Nested sections of the same root inherit it;
     /// it is never recomputed from a child's size.
     pub(crate) over: bool,
-    /// This is the *pin* section of a root scope (the extra section a root
-    /// scope runs when participant pinning is on): a member that sees it saves
-    /// its own mask before its share pins it. The CPU set itself lives in the
-    /// section's closure, which captures it.
-    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
-    pin: bool,
     /// Number of groups of a two-level publish and join, 0 for flat
     /// ([`Awake::fanout`]).
     fanout: usize,
@@ -1142,8 +1161,6 @@ pub(crate) struct Geometry {
     pub(crate) size: usize,
     /// The root scope is oversubscribed.
     pub(crate) over: bool,
-    /// This is the pin section of a root scope (see `Section::pin`).
-    pub(crate) pin: bool,
 }
 
 impl Section {
@@ -1160,7 +1177,6 @@ impl Section {
             dispatched,
             size,
             over,
-            pin,
         } = geometry;
         Section {
             call,
@@ -1170,7 +1186,6 @@ impl Section {
             slot_of,
             slot_data,
             over,
-            pin,
             fanout,
             done: crate::park::Completion::new(if fanout == 0 { dispatched } else { fanout }),
             barrier: crate::park::Barrier::new(size),

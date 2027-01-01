@@ -27,21 +27,42 @@ pub(crate) fn in_pool(_pool: &Pool) -> bool {
     false
 }
 
-/// Restores the calling thread's own affinity mask when it is a reserved,
-/// pinned member of `pool`.
+/// Gives the calling thread its own affinity mask while the returned guard
+/// lives, when it is a reserved, pinned member of `pool`.
 ///
 /// A participant can be the thread that runs work which is not its team's: the
 /// member that leads a `fork` child and calls
 /// [`Exec::external`](crate::Exec::external), or a token used from inside a
 /// share. Such a thread must not keep the team's single-CPU placement while it
-/// serves that work, and only it may change its own affinity, so it restores
-/// the mask it saved before pinning (see `pin::SavedMask`). A no-op when the
-/// calling thread is not a worker of `pool` or is not pinned; the member
-/// re-pins at the next pin section.
+/// serves that work, and it must have it again before it goes on with its share,
+/// on return and on unwind (threadteam-rs#154). Only the thread itself changes
+/// its affinity (see `pin::SavedMask`). Nothing happens when the calling thread
+/// is not a worker of `pool` or is not pinned.
 #[cfg(feature = "parallel")]
-pub(crate) fn unpin_worker(pool: &Pool) {
-    if let Some(worker) = pool.inner().current_thread_index() {
-        pool.awake.unpin_member(worker);
+pub(crate) fn unpin_worker(pool: &Pool) -> UnpinnedWorker<'_> {
+    let worker = pool.inner().current_thread_index();
+    UnpinnedWorker {
+        awake: &pool.awake,
+        worker: worker.filter(|&id| pool.awake.lend_member(id)),
+        _thread_bound: core::marker::PhantomData,
+    }
+}
+
+/// A pinned member that runs foreign work on its own mask; dropping it pins the
+/// member again ([`unpin_worker`]).
+#[cfg(feature = "parallel")]
+pub(crate) struct UnpinnedWorker<'a> {
+    awake: &'a crate::awake::Awake,
+    worker: Option<usize>,
+    _thread_bound: core::marker::PhantomData<*const ()>,
+}
+
+#[cfg(feature = "parallel")]
+impl Drop for UnpinnedWorker<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.worker {
+            self.awake.resume_member(id);
+        }
     }
 }
 

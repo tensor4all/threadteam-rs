@@ -532,17 +532,6 @@ impl<'team> TeamExec<'team> {
     where
         F: Fn(&Participant<'_>) + Sync,
     {
-        self.run_with_pin(f, false);
-    }
-
-    /// [`run_with`](Self::run_with), or the pin section of a root scope when
-    /// `pin` is set: the members save their own mask before their share runs
-    /// (see `member_loop`) and every member pins itself in the share. The
-    /// leader's share never pins.
-    pub(crate) fn run_with_pin<F>(self, f: F, pin: bool)
-    where
-        F: Fn(&Participant<'_>) + Sync,
-    {
         let track = &self.track;
         let _released = track.release();
         let body = |p: &Participant<'_>| {
@@ -554,7 +543,6 @@ impl<'team> TeamExec<'team> {
             dispatched: ids.len(),
             size: ids.len() + 1,
             over: self.over,
-            pin,
         };
         section(self.awake, &|pos| ids[pos], &body, geometry);
     }
@@ -562,29 +550,33 @@ impl<'team> TeamExec<'team> {
     /// Places every member on its own CPU of `placement`: member `k`
     /// (participant `k >= 1`) pins itself onto `placement.get(k)`. The caller
     /// has checked that the placement has a CPU for every participant; nothing
-    /// wraps. The leader, participant 0, is not pinned here: `pin_scope` has
-    /// already pinned it to `placement.get(0)` (`S[0]`), the CPU no member takes,
-    /// for the scope of a plain token or, for a [`Team`](crate::Team) token, for
-    /// the token's life (see [`PoolBuilder::proc_bind`]).
+    /// wraps. The leader, participant 0, is not pinned here but by the caller, to
+    /// `placement.get(0)` (`S[0]`), the CPU no member takes.
     ///
     /// One section of the existing machinery, so all participants are on their
     /// own threads; it also serves as the rendezvous that precedes any user
-    /// section. Each member changes its own affinity, and saves its previous
-    /// mask first (once per reservation). Best effort: an empty or refused set
-    /// leaves a member where it was.
-    pub(crate) fn pin_section(&mut self, placement: &crate::pin::Placement) {
-        self.reborrow().run_with_pin(
-            |p| {
-                let _ = p.barrier();
-                if p.index() > 0 {
-                    if let Some(cpu) = placement.get(p.index()) {
-                        // Best effort: a refused pin leaves the member where it was.
-                        let _ = crate::pin::set_here_to(cpu);
-                    }
+    /// section. Each member changes its own affinity, saves its previous mask
+    /// first (once per reservation) and reads the new one back. `false` when a
+    /// member's pin was refused or did not take effect.
+    pub(crate) fn pin_section(&mut self, placement: &crate::pin::Placement) -> bool {
+        let awake = self.awake;
+        let ids = self.ids;
+        let all = core::sync::atomic::AtomicBool::new(true);
+        self.reborrow().run_with(|p| {
+            let _ = p.barrier();
+            // Participant `k >= 1` runs on the worker of slot `ids[k - 1]`
+            // (`Awake::publish`), the thread that owns the slot's saved mask.
+            if let (Some(awake), Some(k)) = (awake, p.index().checked_sub(1)) {
+                let placed = placement
+                    .get(k + 1)
+                    .is_some_and(|cpu| awake.pin_member(ids[k], cpu));
+                if !placed {
+                    all.store(false, core::sync::atomic::Ordering::Relaxed);
                 }
-            },
-            true,
-        );
+            }
+        });
+        // The section joined every member, which orders their stores before this.
+        all.into_inner()
     }
 
     /// The section a root scope runs instead of the pin section when the caller's
@@ -998,7 +990,6 @@ where
         dispatched: n - 1,
         size: ids.len() + 1,
         over,
-        pin: false,
     };
     section(
         awake,
@@ -1023,7 +1014,6 @@ pub(crate) fn spread_raw<F>(
         dispatched: participants - 1,
         size: participants,
         over,
-        pin: false,
     };
     section(awake, &|pos| ids[pos], &body, geometry);
 }

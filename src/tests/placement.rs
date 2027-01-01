@@ -65,7 +65,6 @@ fn a_section_carries_the_oversubscription_flag_it_was_built_with() {
         dispatched: 0,
         size: 1,
         over,
-        pin: false,
     };
     let quiet = Section::new(
         call,

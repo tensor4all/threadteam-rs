@@ -293,7 +293,6 @@ impl Exec<'_> {
                         ids: team.ids,
                         policy: team.policy,
                         over: team.over,
-                        reserved: team.ids.len(),
                         placement: Some(&home),
                         lead_node: crate::pin::NO_NODE,
                         ws: None,

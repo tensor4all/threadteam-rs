@@ -968,6 +968,10 @@ impl PoolBuilder {
     /// # Ok::<(), threadteam::Error>(())
     /// ```
     pub fn build(self) -> Result<Pool, Error> {
+        crate::pin::on_callers_set(move || self.build_here())
+    }
+
+    fn build_here(self) -> Result<Pool, Error> {
         if self.threads == Some(0) {
             return Err(Error::ZeroThreads);
         }

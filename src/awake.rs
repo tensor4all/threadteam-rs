@@ -20,7 +20,9 @@
 //! * `YIELD`: an idle member inside `rayon::yield_now`; not claimable.
 //! * `OWED`: unreserved, but the system refused to give the thread back the mask it
 //!   had before its reservation. Not claimable and no Rayon jobs: the member only
-//!   tries again, with sleeps, and is `IDLE` once it has its mask.
+//!   tries again, with sleeps, and is `IDLE` once it has its mask. While a plain
+//!   `Exec::broadcast` is under way it also serves the worker's own queue, where its
+//!   job of that broadcast is, to refuse it (`sched::broadcast`).
 //!
 //! A leader publishes a [`Section`] (a stack object) by writing its address
 //! and an argument into the member's slot and bumping `gen`; the member runs
@@ -329,6 +331,9 @@ pub(crate) struct Awake {
     pub(crate) pin_skips: AtomicU64,
     /// Workers in the state `OWED`, or about to enter it.
     owed: AtomicUsize,
+    /// Broadcasts of plain tokens under way ([`Self::broadcasting`]).
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    broadcasts: AtomicUsize,
     /// The CPU plus one of a placement whose end its member reports as refused; from
     /// then on `REFUSED_SLOT` plus the slot of that member, whose every attempt is
     /// refused until this is 0 (tests).
@@ -342,6 +347,10 @@ pub(crate) struct Awake {
     /// seen the end of its reservation.
     #[cfg(all(test, feature = "parallel"))]
     pub(crate) hold_members: AtomicBool,
+    /// The next acquisition ends `hold_members` after its first look at `owed`, and
+    /// goes on once a worker is `OWED` (tests): a restore that fails in between.
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) owe_in_acquire: AtomicBool,
     /// The NUMA node each slot's member was pinned onto by the last root scope
     /// that placed it, `pin::NO_NODE` when unknown. Written only when the team
     /// row has a multi-node term, read only to price a section (Relaxed: a
@@ -397,12 +406,15 @@ impl Awake {
             placer,
             pin_skips: AtomicU64::new(0),
             owed: AtomicUsize::new(0),
+            broadcasts: AtomicUsize::new(0),
             #[cfg(test)]
             refuse_restore: AtomicUsize::new(0),
             #[cfg(test)]
             refuse_pin: AtomicUsize::new(0),
             #[cfg(all(test, feature = "parallel"))]
             hold_members: AtomicBool::new(false),
+            #[cfg(all(test, feature = "parallel"))]
+            owe_in_acquire: AtomicBool::new(false),
             nodes: (0..width)
                 .map(|_| AtomicU16::new(crate::pin::NO_NODE))
                 .collect(),
@@ -569,6 +581,77 @@ impl Awake {
         self.owed.load(Ordering::SeqCst) != 0
     }
 
+    #[cfg(test)]
+    const REFUSED_SLOT: usize = 1 << 32;
+
+    /// Refuses every restore of the member in slot `id`, until `refuse_restore` is 0
+    /// (tests).
+    #[cfg(all(test, feature = "parallel", target_os = "linux"))]
+    pub(crate) fn refuse_restore_of(&self, id: usize) {
+        self.refuse_restore
+            .store(Self::REFUSED_SLOT + id, Ordering::SeqCst);
+    }
+
+    /// Whether a broadcast of a plain token is under way (tests).
+    #[cfg(all(test, feature = "parallel", target_os = "linux"))]
+    pub(crate) fn is_broadcasting(&self) -> bool {
+        self.broadcasts.load(Ordering::SeqCst) != 0
+    }
+
+    /// Whether worker `id` is kept out because it is owed its mask. Exact on that
+    /// worker, which alone leaves the state.
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    pub(crate) fn is_owed(&self, id: usize) -> bool {
+        self.slots
+            .get(id)
+            .is_some_and(|s| s.state.load(Ordering::Acquire) == OWED)
+    }
+
+    /// Announces a broadcast of a plain token until the guard drops: a worker that is
+    /// owed its mask looks at its own queue meanwhile, or the broadcast would wait for
+    /// it (`sched::broadcast`).
+    #[cfg(feature = "parallel")]
+    pub(crate) fn broadcasting(&self) -> impl Drop + '_ {
+        struct Ended<'a>(&'a AtomicUsize);
+        impl Drop for Ended<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.broadcasts.fetch_add(1, Ordering::SeqCst);
+        Ended(&self.broadcasts)
+    }
+
+    /// Whether a worker outside `ids`, which the caller has just reserved, can serve
+    /// Rayon: it is not `OWED`, nor about to be. A released member that has not come to
+    /// its restore yet is waited for until `deadline`, and then counts as not free.
+    ///
+    /// A worker that another reservation holds counts as free, as it does when no
+    /// restore is refused: two reservations can take all workers between them.
+    fn leaves_a_worker(&self, ids: &[usize], deadline: std::time::Instant) -> bool {
+        // From the end: the scan that claims starts at slot 0, so this finds the free
+        // worker at once unless something is owed.
+        self.slots.iter().enumerate().rev().any(|(i, s)| {
+            if ids.contains(&i) {
+                return false;
+            }
+            let mut nap = Nap::new(self.waits.spin_polls);
+            loop {
+                match s.state.load(Ordering::Acquire) {
+                    OWED => return false,
+                    // The member stores the result of its restore before it leaves
+                    // `IDLE` for `OWED`, so this never reads "restored" before a refusal.
+                    IDLE if s.saved.owes_mask() => {}
+                    _ => return true,
+                }
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                nap.poll();
+            }
+        })
+    }
+
     /// Hands members back: they become idle under `policy`, or `OWED` when the
     /// system refused them their own mask in a section of this reservation.
     pub(crate) fn release(&self, ids: &[usize], policy: WaitPolicy) {
@@ -733,9 +816,8 @@ impl Awake {
         };
         #[cfg(test)]
         {
-            const REFUSED_SLOT: usize = 1 << 32;
             let refuse = &self.refuse_restore;
-            let (place, this) = (slot.saved.place(), REFUSED_SLOT + id);
+            let (place, this) = (slot.saved.place(), Self::REFUSED_SLOT + id);
             if place != 0 {
                 let _ = refuse.compare_exchange(place, this, Ordering::SeqCst, Ordering::SeqCst);
             }
@@ -879,7 +961,8 @@ impl Awake {
     ///
     /// Workers in the state `OWED` count as taken, and one worker stays free beside
     /// them and this reservation, as it does without them: the entries of plain
-    /// tokens need one.
+    /// tokens need one. That is checked again once the members are reserved, because a
+    /// released member can fail its restore meanwhile ([`Self::leaves_a_worker`]).
     pub(crate) fn acquire(
         self: &std::sync::Arc<Self>,
         pool: &crate::pool::Pool,
@@ -890,6 +973,13 @@ impl Awake {
         let owed = self.owed.load(Ordering::SeqCst);
         if need > 0 && owed > 0 && need + owed >= self.slots.len() {
             return Err(Refused::Unavailable);
+        }
+        #[cfg(all(test, feature = "parallel"))]
+        if self.owe_in_acquire.swap(false, Ordering::SeqCst) {
+            self.hold_members.store(false, Ordering::SeqCst);
+            while !(0..self.slots.len()).any(|id| self.is_owed(id)) {
+                std::thread::yield_now();
+            }
         }
         let mut ids = Vec::with_capacity(need);
         // Idle members are claimed with a compare-and-swap. A member that is
@@ -925,6 +1015,11 @@ impl Awake {
                 self.release(&ids, policy);
                 return Err(Refused::Unavailable);
             }
+        }
+        let deadline = std::time::Instant::now() + self.acquire_timeout;
+        if need > 0 && !self.leaves_a_worker(&ids, deadline) {
+            self.release(&ids, policy);
+            return Err(Refused::Unavailable);
         }
         self.set_spin_budget(&ids, spin_budget);
         enlist(ids.len() + 1);
@@ -1230,6 +1325,12 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
                     slot.state.store(ABSENT, Ordering::Release);
                     trace!(aw, Some(id), Leave);
                     return;
+                } else if aw.broadcasts.load(Ordering::SeqCst) > 0
+                    && matches!(rayon::yield_local(), Some(rayon::Yield::Executed))
+                {
+                    // Refused its job of a broadcast that was queued before this state
+                    // (`sched::broadcast`), or ran a job that was queued behind it on
+                    // this worker. Look again at once: there may be more.
                 } else {
                     std::thread::sleep(retry);
                     retry = (retry * 2).min(NAP * 64);

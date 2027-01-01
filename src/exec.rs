@@ -1373,7 +1373,9 @@ impl<'p> Exec<'p> {
         };
         let _released = self.track.release();
         #[cfg(feature = "parallel")]
-        sched::broadcast(pool, &self.track, self.budget.get(), f);
+        if !sched::broadcast(pool, &self.track, self.budget.get(), f) {
+            return Err(Refused::Unavailable);
+        }
         #[cfg(not(feature = "parallel"))]
         {
             let _ = pool;

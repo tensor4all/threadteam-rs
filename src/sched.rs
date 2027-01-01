@@ -6,11 +6,13 @@
 //! submission hands out its `Thread` handle, so that the job can wake it.
 
 #[cfg(feature = "parallel")]
-use crate::park::Latch;
+use crate::park::{Latch, Waiter};
 use crate::pool::Pool;
 #[cfg(feature = "parallel")]
 use crate::sync::thread::{self, Thread};
 use crate::track::Track;
+#[cfg(feature = "parallel")]
+use core::sync::atomic::Ordering;
 #[cfg(feature = "parallel")]
 use std::cell::UnsafeCell;
 #[cfg(feature = "parallel")]
@@ -268,7 +270,14 @@ impl Drop for AbortOnUnwind {
     }
 }
 
-/// Runs `f(i)` for every worker index `i < budget` at once.
+/// Runs `f(i)` for every worker index `i < budget` at once, or nothing: `false` when
+/// one of these workers is refused its own mask by the time it takes its job.
+///
+/// `Exec::refusal` cannot exclude that: a worker that another team holds passes it, and
+/// its restore can fail at the end of that reservation, with this broadcast already
+/// queued. So the participants meet before the first `f`. A worker in the state `OWED`
+/// serves its own queue while a broadcast is under way (`awake::member_loop`); its job
+/// cancels the meeting, which then never completes, and every participant leaves.
 ///
 /// The caller must already have passed `Exec::refusal` (in particular, it is
 /// not a worker of `pool`).
@@ -280,7 +289,17 @@ impl Drop for AbortOnUnwind {
 /// precondition on [`Exec`](crate::Exec)'s `# Placement` applies here as well
 /// (https://github.com/tensor4all/threadteam-rs/issues/90).
 #[cfg(feature = "parallel")]
-pub(crate) fn broadcast(pool: &Pool, track: &Track, budget: usize, f: impl Fn(usize) + Sync) {
+pub(crate) fn broadcast(
+    pool: &Pool,
+    track: &Track,
+    budget: usize,
+    f: impl Fn(usize) + Sync,
+) -> bool {
+    let awake = &*pool.awake;
+    let polls = awake.spin_budget(crate::pin::oversubscribed(budget));
+    let meeting = crate::park::Barrier::new(budget);
+    let refused = crate::sync::AtomicBool::new(false);
+    let _under_way = awake.broadcasting();
     // No gate is needed: rayon pushes the per-worker jobs of one broadcast
     // under a single lock, so every worker sees concurrent broadcasts in the
     // same order and two of them cannot each hold part of the workers. A gate
@@ -289,9 +308,25 @@ pub(crate) fn broadcast(pool: &Pool, track: &Track, budget: usize, f: impl Fn(us
     track.note_install();
     pool.inner().broadcast(|ctx| {
         let i = ctx.index();
-        if i < budget {
+        if i >= budget {
+            return;
+        }
+        let sync = &awake.waits.sync;
+        if awake.is_owed(i) {
+            // SeqCst, then wake: the others may sleep in the meeting.
+            refused.store(true, Ordering::SeqCst);
+            sync.wake();
+            return;
+        }
+        let mut waiter = Waiter::new(crate::awake::throttle(polls));
+        let all_here = meeting.arrive(&refused, Some(sync), &mut waiter);
+        if waiter.slept() {
+            awake.waits.barrier_sleeps.fetch_add(1, Ordering::Relaxed);
+        }
+        if all_here {
             let _live = track.task();
             f(i);
         }
     });
+    !refused.load(Ordering::SeqCst)
 }

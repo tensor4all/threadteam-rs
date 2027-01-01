@@ -1220,6 +1220,214 @@ fn a_refused_restore_at_the_end_of_a_reservation_refuses_the_next_one() {
     eventually("kept for the next pool", || !tids.iter().any(alive));
 }
 
+/// Ends the test hooks of a pool when dropped, so that a failed assertion does not leave
+/// its workers in one and the pool's drop waiting for them.
+#[cfg(target_os = "linux")]
+struct EndHooks(std::sync::Arc<crate::awake::Awake>);
+
+#[cfg(target_os = "linux")]
+impl Drop for EndHooks {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.0.refuse_restore.store(0, Ordering::SeqCst);
+        self.0.hold_members.store(false, Ordering::SeqCst);
+    }
+}
+
+/// threadteam-rs#154: a plain broadcast that is already queued on a worker when the
+/// restore of that worker is refused. The worker never runs its share, so the broadcast
+/// is refused, with no share run, instead of waiting for it; one whose workers get their
+/// masks runs.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_waiting_broadcast_is_refused_when_a_restore_fails() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let set = own_cpus();
+    if set.len() < 4 {
+        eprintln!("skipped: need at least 4 allowed CPUs");
+        return;
+    }
+    let pool = pool(4);
+    let awake = &pool.awake;
+    let _end = EndHooks(std::sync::Arc::clone(awake));
+    for round in 0..20 {
+        for refuse in [true, false] {
+            let (ran, done) = (AtomicUsize::new(0), AtomicBool::new(false));
+            std::thread::scope(|s| {
+                let waiting = Exec::new(&pool, 4)
+                    .unwrap()
+                    .team(|t| {
+                        t.run(|_, _| {});
+                        let waiting = s.spawn(|| {
+                            let r = Exec::new(&pool, 4).unwrap().broadcast(|_| {
+                                ran.fetch_add(1, Ordering::SeqCst);
+                            });
+                            done.store(true, Ordering::SeqCst);
+                            r
+                        });
+                        // Past its check, and queued on the reserved workers.
+                        eventually("the broadcast starts", || awake.is_broadcasting());
+                        std::thread::sleep(Duration::from_millis(5));
+                        assert!(!done.load(Ordering::SeqCst), "three workers are held");
+                        if refuse {
+                            awake.refuse_restore.store(set[2] + 1, Ordering::SeqCst);
+                        }
+                        waiting
+                    })
+                    .expect("the workers are free");
+                let started = std::time::Instant::now();
+                while !done.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(10) {
+                    std::thread::yield_now();
+                }
+                let returned = done.load(Ordering::SeqCst);
+                if refuse {
+                    assert!(!returned || awake.any_owed(), "the worker is still out");
+                }
+                // Also lets a broadcast that hangs end, so that the test can fail.
+                awake.refuse_restore.store(0, Ordering::SeqCst);
+                let r = waiting.join().unwrap();
+                assert!(
+                    returned,
+                    "round {round}: the broadcast waits for the worker"
+                );
+                let want = if refuse {
+                    (Err(crate::Refused::Unavailable), 0)
+                } else {
+                    (Ok(()), 4)
+                };
+                assert_eq!((r, ran.load(Ordering::SeqCst)), want, "round {round}");
+            });
+            eventually("the worker gets its mask", || !awake.any_owed());
+        }
+    }
+    assert_eq!(participant_masks_of_workers(&pool), vec![set; 4]);
+}
+
+/// threadteam-rs#154: the restore of a released worker fails after an acquisition found
+/// no worker owed its mask, and before it came to that worker. The other three are all
+/// it needs, but they are the last ones that serve Rayon: it is refused.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_acquisition_that_races_a_failing_restore_leaves_a_worker() {
+    use std::sync::atomic::Ordering;
+    let set = own_cpus();
+    if set.len() < 4 {
+        eprintln!("skipped: need at least 4 allowed CPUs");
+        return;
+    }
+    let mut pool = pool(4);
+    let awake = std::sync::Arc::clone(&pool.awake);
+    let _end = EndHooks(std::sync::Arc::clone(&awake));
+    for into_team in [false, true] {
+        Exec::new(&pool, 2)
+            .unwrap()
+            .team(|t| {
+                t.run(|_, _| {});
+                awake.refuse_restore.store(set[1] + 1, Ordering::SeqCst);
+                awake.hold_members.store(true, Ordering::SeqCst);
+                // The member is in the hold, or parked, before the release.
+                std::thread::sleep(Duration::from_millis(5));
+            })
+            .expect("the workers are free");
+        assert!(!awake.any_owed(), "the restore is delayed");
+        awake.owe_in_acquire.store(true, Ordering::SeqCst);
+        if into_team {
+            let err = pool.into_team(4).expect_err("no worker would be left");
+            assert_eq!(err.reason(), crate::Refused::Unavailable);
+            pool = err.into_pool();
+        } else {
+            let r = Exec::new(&pool, 4).unwrap().team(|_| ());
+            assert_eq!(r, Err(crate::Refused::Unavailable));
+        }
+        assert!(awake.any_owed(), "still out");
+        assert_eq!(own_cpus(), set, "the leader has its set");
+        // The reservation is undone: a team that leaves a worker opens, and plain
+        // work runs beside it.
+        Exec::new(&pool, 3)
+            .unwrap()
+            .team(|_| Exec::new(&pool, 4).unwrap().fork(4, |_, _| {}))
+            .expect("two workers are free beside the last one");
+        awake.refuse_restore.store(0, Ordering::SeqCst);
+        eventually("the worker gets its mask", || !awake.any_owed());
+        assert_eq!(participant_masks_of_workers(&pool), vec![set.clone(); 4]);
+    }
+    let team = pool.into_team(4).expect("all workers are back");
+    let want: Vec<Vec<usize>> = set[..4].iter().map(|&c| vec![c]).collect();
+    assert_eq!(masks_in(team.exec(4)), want);
+}
+
+/// threadteam-rs#154: an acquisition has reserved all it needs while the one worker it
+/// leaves has been released but has not come to its restore. It opens when the restore
+/// succeeds and is refused when that fails.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_acquisition_waits_for_the_restore_of_the_worker_it_leaves() {
+    use std::sync::atomic::Ordering;
+    let set = own_cpus();
+    if set.len() < 4 {
+        eprintln!("skipped: need at least 4 allowed CPUs");
+        return;
+    }
+    let pool = Pool::builder()
+        .threads(4)
+        .idle_spin(Duration::from_secs(10))
+        .acquire_timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let awake = &pool.awake;
+    let _end = EndHooks(std::sync::Arc::clone(awake));
+    for refuse in [true, false] {
+        // All four workers are pinned members. The second leader is another thread with
+        // the whole set: this one is on one CPU inside its scope.
+        Exec::new(&pool, 4)
+            .unwrap()
+            .team(|a| {
+                a.run(|_, _| {});
+                let second = || {
+                    assert!(set_own_cpus(&set));
+                    Exec::new(&pool, 2)
+                        .unwrap()
+                        .team(|b| {
+                            b.run(|_, _| {});
+                            if refuse {
+                                awake.refuse_restore_of(3);
+                            }
+                            awake.hold_members.store(true, Ordering::SeqCst);
+                            // Every member is in the hold, or parked, before the release.
+                            std::thread::sleep(Duration::from_millis(5));
+                        })
+                        .expect("the fourth worker is free");
+                };
+                std::thread::scope(|s| s.spawn(second).join().unwrap());
+            })
+            .expect("the workers are free");
+        assert_eq!(awake.owed_masks(), 4, "no member came to its restore");
+        let r = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                awake.hold_members.store(false, Ordering::SeqCst);
+            });
+            Exec::new(&pool, 4).unwrap().team(|t| {
+                // Slots are claimed in order, so the last one is left.
+                let mut ids = t.ids.to_vec();
+                ids.sort_unstable();
+                assert_eq!(ids, [0, 1, 2]);
+            })
+        });
+        let want = if refuse {
+            Err(crate::Refused::Unavailable)
+        } else {
+            Ok(())
+        };
+        assert_eq!(r, want);
+        awake.refuse_restore.store(0, Ordering::SeqCst);
+        eventually("every worker has its mask", || {
+            !awake.any_owed() && awake.owed_masks() == 0
+        });
+        assert_eq!(participant_masks_of_workers(&pool), vec![set.clone(); 4]);
+    }
+}
+
 /// threadteam-rs#154: the budget is split four ways in turn, `[8, 4, 2, 2]` at 16
 /// participants among them. Every participant reads its mask and its own count of
 /// affinity writes in every layout: the masks are right and the count never moves.

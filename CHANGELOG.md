@@ -7,6 +7,27 @@ All notable changes to `threadteam` are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed (breaking)
+
+- **A `Team` pins every participant once, when it is made (#154):** `Pool::into_team` pins the calling thread (the
+  leader) and the members, checks the result, and the placement stays for the life of the `Team`. A fresh token per
+  operation makes no `sched_setaffinity` (two before, and one more per member for a whole-team scope). The caller's
+  original mask comes back when the `Team` is released, also on unwind, and no longer between tokens: **threads, vendor
+  thread pools and child processes the leader starts meanwhile inherit one CPU** unless `TeamExec::external` starts
+  them.
+- **`Team` is neither `Send` nor `Sync`.** Move the `Pool` to the driving thread and make the `Team` there. `Pool` and
+  `Exec` are unchanged.
+- **A second `Team` on a thread that leads one is refused** with `Refused::AlreadyLeads`; the error gives the pool back.
+- **A refused pin fails `into_team`** with `Refused::PinFailed`, after undoing the others. It was ignored before.
+- **A whole-team scope no longer places the team again**, and an `Exec::proc_bind` clause on a `Team`'s token moves
+  nobody. Change the granularity by splitting the budget.
+
+### Fixed
+
+- **Members lent by `Exec::external` go back to their CPUs before they do team work again (#154)**, also on unwind. They
+  kept their whole mask until the next whole-team root scope.
+- **A `Pool` built by a placed leader starts its workers on the leader's whole CPU set**, not on its one CPU.
+
 ### Added
 
 - **`affinity_mask()` and `AffinityError` (#151):** the calling thread's CPU affinity mask as ascending

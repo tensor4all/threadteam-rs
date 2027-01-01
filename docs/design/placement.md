@@ -286,8 +286,9 @@ thread run one of its children, which is one of the tasks already counted.
   foreign-pool worker; `build` is not a steady-state entry, so default pools
   must not be built repeatedly from queued jobs of another Rayon pool.
 - Scheduler and budget state are not inherited through thread-local storage
-  by work that runs on a waiting thread. The crate's only thread-local
-  is the placement record (`pin::PLACED`), which says *where this thread was
+  by work that runs on a waiting thread. The crate's thread-locals
+  say only how this thread is placed: whether it leads a `Team` (`pin::LEADS`), a memo of
+  its CPU count, and the placement record (`pin::PLACED`), *where this thread was
   placed*; it is read when a nested team places its leader, and only there: a
   nested placement is allowed while the current mask still belongs to that
   record, so the leader can be narrowed onto the nested team's home and is never
@@ -566,18 +567,17 @@ involved (the owner's thread id is stored in the team).
 **An exclusive owner (#123).** `Team::exec_mut(&mut self, budget)` mints the
 same token for an owner that holds the team by `&mut`: the borrow rules out a
 second token at compile time, so no gate is taken, nothing blocks, and there
-is no busy or re-entry case. The root setup that `exec` does at mint (the pin
-owner of #77, the oversubscription probe of the calling thread, the members'
-spin budget) and the pin release at drop are deferred to the first entry of two
+is no busy or re-entry case. The root setup that `exec` does at mint (the
+oversubscription probe of the calling thread and the members' spin budget) is
+deferred to the first entry of two
 or more participants made through the root, a reborrow, a `limit` or a child:
 a `fork` / `fork_sized` over two or more tasks, a `for_ranges` of two or more
 ranges, a wide `broadcast` or `team` scope, or an `external` that lends
-members. That entry fills the token's pin owner and pressure from a `OnceLock`
+members. That entry fills the token's pressure from a `OnceLock`
 in the `Team`, once for all of them; the authority it hands to its children
 carries the filled values. Zero work, a refused split, one task and pricing do
 not activate; an inline child that fans out later does. A token that never
-activates does no mutex operation, thread-id read, notification, owner
-allocation or release, mask probe or spin-budget write (counted by the unit
+activates does no mutex operation, thread-id read, notification, mask probe or spin-budget write (counted by the unit
 tests' probes and by `ledger::team_activations`); the inline pin of an explicit
 CPU set (#106, #108), the placement map and workspace calls are placement, not
 leadership, and work as on a shared token.
@@ -689,15 +689,10 @@ its whole mask drifted back onto a member's CPU after the first serial gap: 90 %
 of the samples showed leader and member runnable on one CPU, only 1 % had the
 leader on `S[0]`, and the calls ran 5-38x slower than unpinned.
 
-**The rule: the leader is pinned to `S[0]` for the life of the team scope**, and
-for the life of a `Team` *token* when one dispatches sections without opening a
-scope (see "A `Team`'s leader" below). One `sched_setaffinity` when the pin is
-taken, one when it ends (a guard, so also on unwind), and nothing in between for
-a `TeamExec` dispatch: no per-section check, no move and restore around it. An
-outermost *token* entry dispatched while the token's pin is in force is the
-exception the next subsection describes: it calls `home_pin`, which reads the
-mask, finds `{S[0]}` and declines, so it pays one `sched_getaffinity` and no
-write.
+**The rule: the leader is pinned to `S[0]` for as long as its members are**: for
+the life of a [`Team`](#a-teams-leader), or for the root scope of a plain token.
+One `sched_setaffinity` when the pin is taken, one when it ends (a guard, so also
+on unwind), and no write in between.
 Members keep one CPU of `S` each, `P[k]` for `k >= 1` (which CPUs is the
 place assignment below; `P[0]` is always `S[0]`). Arm B above is this rule for a
 scope.
@@ -715,7 +710,7 @@ because the pin is simpler, not because it was shown faster or slower; no
 measurement here favours it. It was not re-measured on evo2 for this change (a
 campaign is running there). The vendor-call half of the reason the nudge existed
 is answered by the widening call below; the drift half by the pin itself, held
-by the scope or, for a `Team`, by the section (see "A `Team`'s leader" below).
+by the scope or by the `Team`.
 
 #### Which CPUs the members take: the place assignment (threadteam-rs#57, #88)
 
@@ -790,8 +785,8 @@ appearance in participant order) and `domain_index(p)`:
 * a plain token reports what a root scope it opens on the calling thread pins
   (the same lookup, over the calling thread's mask, read once per token);
 * a `Team` token, and a scope that runs on a team's existing placement,
-  reports where the team's last whole-team scope pinned the members (its
-  first `budget` participants);
+  reports where the team pinned its participants when it was made (the
+  first `budget` of them);
 * the children of `fork`, `fork_sized` and `split` report the places their
   members inherited from the parent (they select members, they re-bind none).
 
@@ -913,11 +908,11 @@ How it works:
   Rayon work while lent by `Exec::external` — and it does the same when it is
   the thread that runs work outside its team itself, for example the member
   that leads a `fork` child and calls `external` (there the call runs inline on
-  that worker, so it restores its own mask on its own thread before entering);
-  it re-pins only at the next pin section. A persistent team therefore keeps the
-  mask of its first scope and re-pins at each scope relative to that scope's
-  leader.
-* **Best effort.** A refused syscall (a kernel mask larger than `cpu_set_t`, a
+  that worker, so it restores its own mask on its own thread before entering).
+  It remembers its CPU and pins itself there again when it is taken back, before
+  its next share (`pin::SavedMask::resume`, threadteam-rs#154).
+* **Best effort, for a root scope of a plain token.** (`Pool::into_team` checks
+  each pin and fails as a whole instead, see "A `Team`'s leader".) A refused syscall (a kernel mask larger than `cpu_set_t`, a
   cpuset that changed under us) leaves that thread as it was; an empty mask pins
   nobody; a failed pin or restore never fails the scope. If the kernel
   refuses the leader's pin the leader keeps `S` and the members are still
@@ -933,59 +928,72 @@ How it works:
   own CPU set with `taskset -c`; there is no CPU allocator in this crate and none
   is planned for this fix. Overlapping teams and pools of one process stay
   caller-managed.
-* The members' placement is the team's; the leader's pin is the token's. A token
-  of a `Team` that never opens a team scope (`exec.for_ranges(...)`,
-  `fork_sized`, directly) is not re-pinned: its members keep the placement of
-  the last whole-team root scope, or of `Pool::into_team`, and **its leader is
-  placed by the first outermost section or scope entry of the token and kept
-  until the token drops on the thread that took it** (a token dropped on another
-  thread releases nothing; 0.6.0 placed it again for each outermost section; see
-  "A `Team`'s leader").
+* A `Team` is placed once, all participants together, when it is made. A token
+  carries the budget and moves nobody.
 
 #### Where the placement lives
-
-The members' pins are owned by the authority over them and set and cleared by
-the sections that pin and unpin them; the leader's pin is not part of that
-placement, it belongs to one root scope, or to the `Team` token whose sections
-open none, and is held by a guard in that scope's frame or by the token itself
-(`pin::Owner`, `pin::release`).
 
 * **Scoped acquisition** (`Exec::team` on a plain token): the members are
   reserved, and pinned, for the scope only; they restore their masks when the
   reservation ends, and the leader gets `S` back at the same moment.
-* **Persistent `Team`** (`Pool::into_team`): the members stay reserved, and
-  pinned, from the pin section of a root scope (the first one is the
-  acknowledgement scope of `into_team`) until an unpin section or the end of
-  the `Team`. The leader is pinned to `S[0]` from the first entry a token of the
-  team dispatches, scope or section, until that token drops, and has `S` back
-  then (see "A `Team`'s leader"); `into_team` itself pins nothing, and the thread
-  that called it keeps its own mask until it mints a token.
-* **Only a root scope over the whole team changes the placement.** A root
-  token from `Team::exec(budget)` with a smaller budget (or narrowed by
-  `limit`) carries only the first `budget - 1` members. Letting it pin or unpin
-  that prefix would leave the suffix as it was, and a pin from another mask
-  could put the leader on a CPU an untouched member holds. So a narrower root
-  scope runs no pin or unpin section, is not counted in `pin_skips`, and
-  dispatches under the team's current placement like any plain team token; its
-  oversubscription and the members' spin budget are still decided from its
-  caller's set. Its leader is placed all the same, on `home` of that placement
-  through `pin::home_pin` like a reborrowed scope's (threadteam-rs#53: it used
-  to stay wide and run on the CPUs its members are pinned to). A team that
-  wants a new placement opens a root scope with its whole budget.
+* **Persistent `Team`** (`Pool::into_team`): every participant is pinned from
+  `into_team` until the `Team` is released.
+* **Nothing else changes the placement of a `Team`**: no root scope, of whatever
+  width, no `proc_bind` clause and no mask the caller has by then. Splitting the
+  budget is how the granularity changes: a group of `fork_sized` is a run of
+  consecutive participants, on the CPUs they have.
 * **A placed leader is paced by `S`, not by its one-CPU mask.** Inside a scope
   or a section the leader's mask is `{S[0]}` while "CPUs the caller's team is
   spread over" is still `|S|`, and oversubscription is the second question.
   `pin::available` answers `|S|` on a thread this crate placed (it reads the
-  thread's `PLACED` record), and `Team::token` and `Exec::team_with` measure
-  oversubscription on the mask of the thread that enters them, which for a
-  `Team` token is the caller's own set (a mint pins nothing, threadteam-rs#77). 0.5.0 answered 1 on the team-pinned thread, so every
+  thread's `PLACED` record), so a mint on the leader is paced by the set saved when
+  the team was made, whatever its mask is now. 0.5.0 answered 1 on the team-pinned thread, so every
   token a `Team` minted there was marked oversubscribed and its members ran with
   `THROTTLED_POLLS` (threadteam-rs#33). A team whose `S` is genuinely too small
   places no leader, so it is still paced by its mask.
 * **Lending is the exception.** `Exec::external` lends the token's members to
   the pool for the call; each restores its own mask before it serves Rayon
-  work and is re-pinned only at the next pin section, that is at the next
-  whole-team root scope.
+  work, and pins itself again before it does team work.
+
+#### A `Team`'s leader
+
+**The rule (threadteam-rs#154, decision of 2027-01-01): every participant, the
+leader included, is pinned once, when the `Team` is made, and stays so for its
+life.** `into_team` reads the caller's set `S`, pins the leader to `S[0]` and the
+members to their CPUs, and reads every mask back. If one is refused or differs, all
+are undone and `into_team` returns `Refused::PinFailed`. The `Team` holds the
+leader's pin in a guard (`pin::Leads`), which restores the original `S` when the
+team is released, also on unwind.
+
+* **Cost.** An entry of a team token reads the leader's mask
+  (`sched_getaffinity`) and writes none, whether the token is fresh or kept. The
+  read catches a leader that other code widened in the meantime; it is pinned
+  again, for good. A leader that the caller itself confined to CPUs without `S[0]`
+  is left alone.
+* **Thread-bound.** The mask and the record belong to one thread, so `Team` is
+  neither `Send` nor `Sync`; the `Pool` is the value to move between threads
+  (one per NUMA node, say), and the `Team` is made on the driving thread. A token
+  may travel; a foreign thread is pinned per section, by a guard.
+* **One team per thread.** A second `into_team` on a leading thread would see one
+  CPU, and place all its participants there or nobody. It returns
+  `Refused::AlreadyLeads`, also where nothing is pinned, so that the contract does
+  not depend on the host. A root scope of another pool on that thread places nobody,
+  as before, except inside `TeamExec::external` (threadteam-rs#54).
+* **Inheritance.** Threads, vendor pools and child processes that the leader starts
+  inherit one CPU, unless `TeamExec::external` starts them. `PoolBuilder::build`
+  widens for itself: its workers, which may end in the process-wide cache, get `S`.
+
+**This replaces the rule of 2026-10-29 (#10)**, that placement never narrows the
+mask of the calling thread. That rule protected vendor pools created late from the
+engine's thread; they are no longer a requirement of tenferro, and the alternatives
+cost more. Giving `S` back after each token (0.6.1 to 0.7.6) costs two system calls
+per operation, 1.3 us, which made small operations slower on threads than on one
+thread. Leaving the leader unpinned when it happens to be home (candidate C of #154)
+let the kernel move it onto a spinning member's CPU in long sections: +23 % for a
+GEMM of 2048 on 4 threads.
+
+**History: 0.6.0 to 0.7.6.** The rest of this section describes the earlier rules and
+the measurements behind them. The code no longer works this way.
 
 **A `Team`'s leader (tensor4all/threadteam-rs#33, #45).** An engine that owns a
 `Team` (tenferro's `CpuEngine`) mints a token per operation with
@@ -998,8 +1006,8 @@ again. That is the path reported in #33 (`fork_sized` at width 96 on a 96-CPU
 two-socket host: 7 of 16 processes at about 11 ms per call instead of about 5.8
 ms, leaders off `S[0]`).
 
-**The rule: the leader's pin belongs to the token** (tensor4all/threadteam-rs#52,
-#77). `into_team` pins nothing: the caller gets its own mask back the moment the
+**The rule then: the leader's pin belongs to the token** (tensor4all/threadteam-rs#52,
+#77). `into_team` pinned nothing: the caller gets its own mask back the moment the
 acknowledgement scope ends, and a team token pins its leader from its first
 outermost entry until the token drops. The team keeps one record of where its
 members are, `pin::Home` — `S[0]` of the set the last whole-team root scope placed

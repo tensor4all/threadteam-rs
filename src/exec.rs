@@ -190,11 +190,10 @@ pub(crate) struct TeamAuth<'p> {
     /// Fixed when the root token is minted and carried into `reborrow`,
     /// `limit`, `fork` children and every section.
     pub(crate) over: bool,
-    /// The `Team`'s placement (`pin::Home`): the CPU no member takes, written by
-    /// every root scope over the whole budget and read before each section and
-    /// each reborrowed scope, so the leader goes home (`pin::home_pin`). `None`
-    /// on a child that a member leads, whose leader must keep the CPU its own
-    /// share was given.
+    /// The `Team`'s placement (`pin::TeamHome`), fixed when the team was made and
+    /// read before each section and scope to check that the leader is home
+    /// (`pin::home_pin`). `None` on a child that a member leads, whose leader must
+    /// keep the CPU its own share was given.
     pub(crate) placement: Option<&'p crate::pin::TeamHome>,
     /// The NUMA node of the leader of a token whose `placement` is `None` (a
     /// child that a member leads): that member's recorded node, captured when
@@ -202,20 +201,16 @@ pub(crate) struct TeamAuth<'p> {
     /// `placement` reads its leader's node from the home instead, which a later
     /// whole-team scope may move.
     pub(crate) lead_node: u16,
-    /// The owner the leader's pin is recorded under (`pin::Owner`): the id of the
-    /// root token this one descends from, whose drop gives the calling thread its
-    /// own set back (`pin::release`), or `pin::NO_OWNER` on a team of one
-    /// participant. Carried by `reborrow`, `limit` and `fork` children, so the
-    /// sections of all of them hold and keep the one pin of the token
-    /// (threadteam-rs#77).
+    /// The owner the leader's pin is recorded under (`pin::Owner`): the `Team`'s, or
+    /// `pin::NO_OWNER` for a token over a plain reservation.
     pub(crate) owner: crate::pin::Owner,
     /// The team's workspace and this region's leader in it (`None` off a
     /// [`Team`](crate::Team)).
     pub(crate) ws: Option<crate::workspace::WsCtx<'p>>,
     /// The team of an exclusive root ([`Team::exec_mut`](crate::Team::exec_mut))
-    /// whose setup is deferred: `owner` and `over` above are placeholders until
+    /// whose setup is deferred: `over` above is a placeholder until
     /// the first multi-participant entry of the root or of a token derived from
-    /// it sets the root up ([`Exec::activate`]), which fills them in. `None` on
+    /// it sets the root up ([`Exec::activate`]), which fills it in. `None` on
     /// a shared root (set up at mint), on a plain token's scope, and on every
     /// token made by a multi-participant entry, which carries the filled values.
     pub(crate) lazy: Option<&'p crate::reserve::TeamCore>,
@@ -335,7 +330,7 @@ impl<'p> Exec<'p> {
     /// The team authority `t` of this token for an entry with two or more
     /// participants: an exclusive root ([`Team::exec_mut`](crate::Team::exec_mut))
     /// that was not set up yet is set up now, once for the root and every token
-    /// derived from it, and the returned authority carries its pin owner and
+    /// derived from it, and the returned authority carries its
     /// pressure. Any other authority is returned as it is.
     #[inline]
     fn activate(&self, t: TeamAuth<'p>) -> TeamAuth<'p> {
@@ -698,6 +693,10 @@ impl<'p> Exec<'p> {
     /// (`Unpinned` unpins the members, any other value pins them even on a
     /// pool whose first entry is `Unpinned`).
     ///
+    /// On a token of a [`Team`](crate::Team) the clause moves nobody: the team
+    /// placed its participants when it was made, and [`places`](Exec::places) keeps
+    /// reporting that placement. Build the pool with the clause the team shall have.
+    ///
     /// # Examples
     ///
     /// ```
@@ -840,10 +839,10 @@ impl<'p> Exec<'p> {
             };
         }
         if let Some(home) = self.team.and_then(|t| t.placement) {
-            // A `Team` token: the members are where the team's last whole-team
-            // scope pinned them. A single participant of a team that placed
-            // nobody (a team of one, or no whole-team scope yet) under an
-            // explicit CPU set is placed like a plain token's, below.
+            // A `Team` token: the participants are where the team put them when it
+            // was made. A single participant of a team that placed nobody (a team
+            // of one) under an explicit CPU set is placed like a plain token's,
+            // below.
             match home.map() {
                 Some(placed) => return placer.prefix(&placed, width),
                 None if width >= 2 || !placer.has_cpus() => return placer.unknown(width),
@@ -1198,10 +1197,9 @@ impl<'p> Exec<'p> {
         };
         match (team, self.pool) {
             (Some(t), _) if tasks > 1 => {
-                // The token's leader is pinned on the CPU no member takes for
-                // the section, and stays there between sections; this call finds
-                // it there (see `pin::home_pin`). Share 0 runs on the calling
-                // thread, the leader; the others are led by members.
+                // The leader is on the CPU no member takes, where the team pinned
+                // it; this call checks that (see `pin::home_pin`). Share 0 runs on
+                // the calling thread, the leader; the others are led by members.
                 let _home = crate::pin::home_pin(placement_home(t), t.owner);
                 split_raw(Some(t.awake), t.ids, plan, t.over, |k, ids| {
                     body(k, Some(ids));
@@ -1465,8 +1463,13 @@ impl<'p> Exec<'p> {
     /// own affinity mask and serves the pool's jobs until the call returns. The
     /// calling thread does the same when it is itself a pinned participant of
     /// this pool (for example a member that leads a [`fork`](Exec::fork) child),
-    /// so the foreign work never keeps a team's single-CPU placement. Both
-    /// re-pin at the next pin section, that is at the next root team scope.
+    /// so the foreign work never keeps a team's single-CPU placement. Both are back
+    /// on their CPUs before they do team work again, also when `f` unwinds (two
+    /// `sched_setaffinity` per lent member and call, on that member).
+    ///
+    /// With a budget of one, `f` runs on the calling thread as it is. The leader of a
+    /// [`Team`](crate::Team) is on one CPU: a library that starts threads of its own
+    /// there needs [`TeamExec::external`](crate::TeamExec::external).
     ///
     /// # Examples
     ///
@@ -1589,9 +1592,8 @@ impl<'p> Exec<'p> {
     }
 
     /// [`team_with`](Exec::team_with), where the root scope of a plain token
-    /// records the home of its placement in `placement` as a
-    /// [`Team`](crate::Team)'s whole-team root scope records its own (`0` when it
-    /// placed nobody), so that a team token over the reservation dispatches as
+    /// records its placement in `placement`, as [`Pool::into_team`] records a
+    /// [`Team`](crate::Team)'s (`0` when it placed nobody), so that a team token over the reservation dispatches as
     /// a placed one. A token that carries a team keeps its own placement and
     /// ignores `placement`.
     pub(crate) fn team_scope<R>(

@@ -97,9 +97,8 @@ impl Participant<'_> {
 ///   ([`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind)),
 ///   member `k` of a root scope (participant `k >= 1`) runs on the `k`-th CPU of
 ///   the calling thread's set, and restores its own mask afterwards. The leader
-///   is pinned to the first CPU of that set: for the scope of a plain token, and
-///   for the whole life of a [`Team`](crate::Team) token, whose first section or
-///   scope takes it and whose drop gives the set back (threadteam-rs#77). A
+///   is pinned to the first CPU of that set. A [`Team`](crate::Team) pins all its
+///   participants once, when it is made, and its scopes move nobody. A
 ///   vendor call goes through [`external`](Self::external), which widens the
 ///   leader to the whole set for that call.
 /// * A panic in any participant propagates to the leader after every
@@ -438,7 +437,9 @@ impl<'team> TeamExec<'team> {
     /// and a vendor library (OpenMP, OpenBLAS, a LAPACK provider) creates its
     /// team from the calling thread, so a one-CPU caller would confine the whole
     /// library team to that CPU. Here the leader's mask is set to `S` before
-    /// `f` and to `{S[0]}` after it, on return and on unwind.
+    /// `f` and to `{S[0]}` after it, on return and on unwind. The same holds for
+    /// anything else `f` starts that inherits the mask, such as a thread or a child
+    /// process.
     ///
     /// # Cost
     ///

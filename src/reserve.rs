@@ -63,20 +63,13 @@ pub(crate) struct Activation {
 /// * `fork` and `for_ranges` dispatch as team sections: no Rayon entry, no
 ///   wake-up, no allocation. Children of `fork` carry the sub-team of their
 ///   share, so nested forks stay on reserved members.
-/// * The thread that creates the team leads it: with
-///   [`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind)
-///   on (Linux), and when its CPU set `S` has a CPU for every participant,
-///   the leader of a token is pinned onto `S[0]`, the CPU no member takes, from
-///   the first outermost section it dispatches without opening a scope (`fork`,
-///   `for_ranges`, `broadcast`) or the first scope it opens, **until the token
-///   drops**; then the thread has its own mask `S` back (threadteam-rs#77). The
-///   entries in between find the leader already home and pin nothing.
-///   The members sit on CPUs of `S` other than `S[0]` from the acknowledgement scope of
-///   `into_team` until the team is dropped, so each participant is on its own
-///   CPU. `into_team` pins nothing: it returns with the calling thread's mask
-///   unchanged, and a vendor library or a plain thread started there inherits
-///   all of `S` while no token of the team is alive. A token used on another
-///   thread places that thread the same way, inside its own mask.
+/// * The thread that creates the team leads it, and **every participant, the
+///   leader included, is pinned once, when the team is made**: with
+///   [`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind) on (Linux), and when
+///   the creating thread's CPU set `S` has a CPU for every participant, the leader
+///   is on `S[0]` and each member on a CPU of its own, until the team is released.
+///   No token, section or scope moves anybody, so an operation that mints a fresh
+///   token makes no affinity call. See *Placement* below for what that costs.
 /// * `broadcast` runs on the reserved members (a `fork` child may broadcast
 ///   too: its members are its own); `can_broadcast` is always true.
 /// * `team` returns the carried (sub)team at once, without acquisition.
@@ -84,7 +77,52 @@ pub(crate) struct Activation {
 ///   members to the pool for the call**: they run the pool's Rayon jobs (the
 ///   library's work) instead of idling, and resume team service when the call
 ///   returns. A lent job that is still running delays the next section until it
-///   finishes.
+///   finishes. A lent member has its own mask meanwhile and is back on its CPU
+///   before it does team work again.
+///
+/// # Placement
+///
+/// The team owns the placement; a token carries only the budget. To change the
+/// granularity, split the budget for an operation
+/// ([`Exec::fork_sized`](crate::Exec::fork_sized),
+/// [`fork_sized_slots`](crate::Exec::fork_sized_slots)): a group is a run of
+/// consecutive participants on the CPUs they already have, group 0 is led by the
+/// calling thread and the others by their first member, and the next operation may
+/// split differently, at no affinity call.
+///
+/// **While the team lives, the creating thread's affinity mask is one CPU.** What
+/// that thread starts inherits it: a `std::thread`, a thread pool a vendor library
+/// creates on first use, and **a child process** (`std::process::Command`; it sees
+/// one CPU). Start such things before the team, or inside
+/// [`TeamExec::external`](crate::TeamExec::external), which gives the thread its
+/// whole set for one call. A [`Pool`] built there is not affected. Releasing the
+/// team (drop, [`into_pool`](Team::into_pool), or unwinding) gives the thread the
+/// set it had before the team was made.
+///
+/// Therefore
+///
+/// * a `Team` is neither `Send` nor `Sync`: it is made, used and released on one
+///   thread. To lead a team on another thread, move the [`Pool`] there and call
+///   [`Pool::into_team`] on it. A token may cross threads; on a foreign thread it
+///   pins that thread for each section and gives its mask back;
+/// * a thread leads one team at a time: a second `into_team` on it returns
+///   [`Refused::AlreadyLeads`];
+/// * teams of several threads are not coordinated: give each thread a CPU set of
+///   its own before it makes its team, or they share CPUs.
+///
+/// A team that is not placed (`ProcBind::Unpinned`, a set with fewer CPUs than
+/// participants, a team of one, a platform without affinity) leaves every mask as it
+/// is; the first two points hold for it too.
+///
+/// ```compile_fail,E0277
+/// fn needs_send<T: Send>() {}
+/// needs_send::<threadteam::Team>(); // move the `Pool` instead
+/// ```
+///
+/// ```
+/// fn needs_send<T: Send>() {}
+/// needs_send::<threadteam::Pool>();
+/// ```
 ///
 /// Reserved members wait for work in staged episodes: they spin for the pool's
 /// spin budget ([`PoolBuilder::spin_polls`](crate::PoolBuilder::spin_polls)),
@@ -101,7 +139,7 @@ pub(crate) struct Activation {
 /// (and everything derived from it by `reborrow`) was dropped;
 /// [`try_exec`](Team::try_exec) returns [`Refused::Busy`] instead. Minting a
 /// second token on the thread that still holds one would wait for itself, so
-/// `exec` panics in that case. No thread-local state is used.
+/// `exec` panics in that case.
 ///
 /// A `Team` **owns** its [`Pool`] and has no lifetime: an engine stores a `Team`
 /// (or a plain `Pool` when it wants no team). `Pool` is not `Clone`, no method
@@ -223,11 +261,19 @@ impl Pool {
     /// [`Exec::team`](crate::Exec::team)). Members park after the pool's spin
     /// budget without work ([`PoolBuilder::spin_polls`](crate::PoolBuilder::spin_polls)).
     ///
+    /// The calling thread becomes the leader, and every participant is pinned here,
+    /// once (see [`Team`]'s *Placement*): the caller's mask is one CPU until the
+    /// team is released.
+    ///
     /// # Errors
     ///
-    /// [`IntoTeamError`] when the members could not all be reserved; it gives
-    /// the pool back with the [`Refused`] reason so the caller falls back to
-    /// plain tokens.
+    /// [`IntoTeamError`] gives the pool back with the [`Refused`] reason, and leaves
+    /// every affinity mask as it was:
+    ///
+    /// * [`Refused::AlreadyLeads`]: this thread leads a live team already;
+    /// * [`Refused::Unavailable`]: the members could not all be reserved; the caller
+    ///   falls back to plain tokens;
+    /// * [`Refused::PinFailed`]: the system refused to pin a participant.
     ///
     /// # Examples
     ///
@@ -484,9 +530,8 @@ impl Team {
     /// `exec`.
     ///
     /// **Setup is deferred to the first parallel entry.** The leadership work a
-    /// shared token does at mint and drop (the leader pin owner, the
-    /// oversubscription probe of the calling thread, the members' spin
-    /// budget, and releasing the pin) happens here only when the token, a
+    /// shared token does at mint (the oversubscription probe of the calling thread
+    /// and the members' spin budget) happens here only when the token, a
     /// [`reborrow`](Exec::reborrow), a [`limit`](Exec::limit) or a child of it
     /// first enters with two or more participants: a `fork` or `fork_sized`
     /// over two or more tasks, a [`for_ranges`](Exec::for_ranges) split into

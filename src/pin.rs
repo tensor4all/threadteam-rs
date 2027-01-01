@@ -1,37 +1,25 @@
 //! Participant placement on the calling thread's CPU set (on by default).
 //!
 //! With a pinning level-0 [`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind)
-//! entry (the default), the leader of a root team scope reads its own affinity mask
-//! `S` and places the team inside it, never outside it:
+//! entry (the default), the leader reads its own affinity mask `S` and places the
+//! team inside it, never outside it. That happens **once for a
+//! [`Team`](crate::Team), when it is made** (threadteam-rs#154), and once per root
+//! scope of a plain pool token:
 //!
-//! * **The leader is pinned to `S[0]` for the life of a team token.** The first
-//!   outermost entry of the token, a section (`fork`, `for_ranges`,
-//!   `broadcast`) or a scope (`team`), narrows the leader to the home `S[0]` of
-//!   the set the team recorded at `into_team` ([`home_pin`], [`hold`]) and
-//!   records the placement under the token's [`Owner`]; dropping the token gives
-//!   the calling thread `S` back ([`release`]). One `sched_setaffinity` when the
-//!   pin is taken, one when it ends, and the sections in between find `{S[0]}`
-//!   already in place: they read the mask, compare it with the home and skip both
-//!   calls when it is equal (threadteam-rs#77: this used to cost two
-//!   `sched_setaffinity` per section, +2.3 µs to +2.8 µs against 0.5.1, plus a
-//!   leader that landed on a member's CPU between sections). A root scope of a
-//!   plain pool token, which mints no token of a `Team`, still pins its leader
-//!   for the scope alone ([`LeaderPin::enter`], one call at entry and one at its
-//!   drop, which also runs on unwind). Inside a section, or a scope, the leader's
-//!   half of that rule is [`widened`], behind `TeamExec::external`: it sets the
-//!   mask to `S` for the duration of one call and puts `{S[0]}` back when the
-//!   call returns or unwinds. A team scope entered inside that call places this
-//!   thread again, on the nested team's own home, and the placement before it
-//!   comes back when *its* scope ends ([`home_pin`]: a placed thread refuses a
-//!   mask that has left the placement, not every second placement), so two
-//!   independent pools nest (threadteam-rs#54).
+//! * **The leader is pinned to `S[0]`**: for the life of the `Team` ([`Leads`]), or
+//!   for the root scope of a plain token ([`LeaderPin`]); the guard gives `S` back,
+//!   also on unwind. The sections and scopes of a team token only read the mask and
+//!   find `{S[0]}` ([`home_pin`]), so a fresh token per operation makes no
+//!   `sched_setaffinity`. [`widened`], behind `TeamExec::external`, sets the mask to
+//!   `S` for the duration of one call and puts `{S[0]}` back when the call returns
+//!   or unwinds. A root scope of another pool entered inside that call places this
+//!   thread again, on its own home, and the placement before it comes back when
+//!   that scope ends (threadteam-rs#54).
 //!
-//!   Because the pin lives as long as the token, a thread started from the
-//!   leader while the token lives inherits `{S[0]}`, not `S`; a caller that
-//!   builds a vendor thread pool from the thread it leads must take it through
-//!   [`widened`] (`TeamExec::external`) or drop the token first. `into_team` pins
-//!   nothing, so the creating thread keeps `S` for the vendor code that builds a
-//!   pool right there (threadteam-rs#52, tenferro-rs `PERFORMANCE_TIPS.md`).
+//!   What the leader starts while it is pinned inherits `{S[0]}`: threads, vendor
+//!   pools and child processes. 0.6.0 to 0.7.6 avoided that by giving `S` back
+//!   between tokens (threadteam-rs#52, #77), which cost two system calls per
+//!   operation. `Pool::build` is exempt ([`on_callers_set`]).
 //! * **Member `k >= 1` pins itself onto `P[k]`**: the `j`-th participant that
 //!   `places::assign` puts on a place, over `S`, takes that place's `j`-th CPU
 //!   in ascending order, under the region's `proc_bind` clause (else the
@@ -42,12 +30,11 @@
 //!   NUMA node stays on it (`Close`), a wider one is spread (`Spread`).
 //!   `Primary` pins like `Close` from the leader's place. A member saves its
 //!   previous mask in its own slot and restores it itself before it stops being
-//!   reserved.
+//!   reserved, and while it is lent to foreign work, after which it goes back to its
+//!   CPU ([`SavedMask`]).
 //! * **No wrapping.** When `S` has fewer CPUs than the team has participants,
 //!   or a place has fewer CPUs than the participants assigned to it, nothing is
-//!   pinned (today's unpinned placement), the members of a persistent
-//!   team that an earlier scope pinned restore their own masks, and the skip is
-//!   counted ([`Pool::pin_skips`](crate::Pool::pin_skips)). Wrapping would stack
+//!   pinned and the skip is counted ([`Pool::pin_skips`](crate::Pool::pin_skips)). Wrapping would stack
 //!   two members on one CPU, which is worse than leaving them to the scheduler.
 //!
 //! Every affinity change is made by the thread that is being moved, with
@@ -73,11 +60,9 @@
 //! from the pool ([`PoolBuilder::places`](crate::PoolBuilder::places),
 //! [`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind)) or from an
 //! [`Exec::proc_bind`](crate::Exec::proc_bind) clause, classified by the pool's
-//! [`Topology`](crate::Topology). The order `P` is looked up by the leader once
-//! per placing root scope (resolved once per distinct leader mask, clause and
-//! width, and cached in the pool); the sections inside a scope, and the sections a `Team` token
-//! dispatches without a scope, never recompute it: the members keep the CPUs
-//! that scope gave them. A coarser place than one CPU (`NumaDomains`, ...)
+//! [`Topology`](crate::Topology). The order `P` is looked up by the leader when it
+//! places (resolved once per distinct leader mask, clause and width, and cached in
+//! the pool); nothing else recomputes it. A coarser place than one CPU (`NumaDomains`, ...)
 //! is filled in ascending CPU order, one participant per CPU (#88 §4), so
 //! members never stack; a place with fewer CPUs than its participants places
 //! nobody, as a too-small `S` does. The NUMA effect is **not verified on this
@@ -108,16 +93,12 @@ pub(crate) use sys::{contains, cpus, read_here, subset, CpuMask};
 /// team scope entered on this thread may place its participants on.
 ///
 /// This is *not* "CPUs in the calling thread's current affinity mask" once
-/// this crate has placed the thread. A placed leader (a [`LeaderPin`], held by
-/// a team scope or by one section of a [`Team`](crate::Team) token) runs on the
+/// this crate has placed the thread. A placed leader (of a
+/// [`Team`](crate::Team), or of a root scope) runs on the
 /// one CPU `{S[0]}`, but it still leads a team spread over `S`, so the answer
 /// is `|S|`, read from the placement this thread records. Answering 1 there
 /// marked every token a `Team` mints on its own leader thread as oversubscribed
 /// and throttled its members' waits (threadteam-rs#33).
-///
-/// Between sections, and on the thread that called `Pool::into_team`, nothing
-/// is placed and the mask itself is the answer, which for that thread is the
-/// same `S`.
 ///
 /// On any other Linux thread it is the number of CPUs in its affinity mask,
 /// i.e. the same set the pin section places participants on. Elsewhere
@@ -398,10 +379,9 @@ impl Placement<'_> {
     }
 }
 
-/// What a [`Team`](crate::Team) knows of its members' placement: the
-/// [`Home`] its sections send the leader to and the resolved placement of the
-/// last root scope over the whole team, which the team's tokens and scopes
-/// report as their map. Written by those scopes only.
+/// What a [`Team`](crate::Team) knows of its placement: the leader's [`Home`] and
+/// the resolved placement its tokens and scopes report as their map. Written once,
+/// when the team is made (or by the scope of a calibration).
 pub(crate) struct TeamHome {
     home: core::sync::atomic::AtomicUsize,
     map: std::sync::Mutex<Option<std::sync::Arc<crate::domain_map::Resolved>>>,
@@ -649,14 +629,8 @@ impl Drop for LeaderPin {
     }
 }
 
-/// The placement a [`Team`](crate::Team) holds: `0` when its members are not
-/// placed, otherwise the CPU no member takes plus one.
-///
-/// The `Team` stores one of these, and every root scope over its whole budget
-/// writes it: `S[0] + 1` of the set the scope placed the members in ([`home_of`]), or
-/// `0` when the scope placed nobody. A token reads it before each section it
-/// dispatches without a scope, and each scope it opens as a reborrow, so the
-/// leader goes home to the CPU the members of *that* placement left free.
+/// The leader's CPU in a [`Team`](crate::Team)'s placement plus one, which no
+/// member takes; `0` when the team is not placed.
 pub(crate) type Home = usize;
 
 /// The [`Home`] of a placement: participant 0's CPU (`S[0]`) plus one.

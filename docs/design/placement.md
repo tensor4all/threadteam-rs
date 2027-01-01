@@ -415,7 +415,9 @@ available afterwards, in particular after a refusal.
 A member is a pool worker running a loop as one Rayon job; while it runs the
 worker serves no other Rayon job. Each worker index owns one cache-line padded
 slot with a state: `ABSENT` (no loop), `IDLE` (loop alive, unreserved),
-`YIELD` (idle member inside `rayon::yield_now`, not claimable), `RESERVED`.
+`YIELD` (idle member inside `rayon::yield_now`, not claimable), `RESERVED`, `OWED`
+(unreserved, waiting for the system to give the thread its own mask back; not
+claimable and no Rayon work, see "How it works" under the placement).
 
 1. Idle resident members are claimed with a compare-and-swap, in slot order.
    Members inside `yield_now` are retried for at most the acquisition timeout.
@@ -914,16 +916,31 @@ How it works:
   sets the thread's affinity while it is lent replaces nothing. A member whose
   return is refused does not run its share somewhere else: the share panics, the
   leader re-raises that, and the member tries again before its next section of
-  that reservation. A placement ends with its reservation also when the member is
+  that reservation. The share during which the member could not return fails even
+  when it caught that panic, or the panic of the callback, and went on: the refusal
+  marks the share, which fails at its end. Between the two the library cannot stop
+  the share's own code, but a team entry it makes first tries the return again and
+  panics when it is refused. A placement ends with its reservation also when the member is
   claimed again before it saw the release: the releasing leader counts the release
   in the slot before it stores `IDLE`, and a member that finds a new count at a
   section drops the old placement before it checks whether it is on its CPU.
+* **A worker that is refused its own mask runs nothing** (decision of
+  2027-01-01, threadteam-rs#154). When the restore at the end of a reservation, or
+  in the rollback of `into_team`, is refused, the slot becomes `OWED` instead of
+  `IDLE`: not claimable, no Rayon work. The member retries with sleeps of 50 us
+  to 3.2 ms and is `IDLE` once it has its mask. Meanwhile the pool is one worker
+  short: an acquisition counts the worker as taken and leaves one other free, as it
+  does without it, and a plain `broadcast`, which needs every worker, returns
+  `Refused::Unavailable` instead of waiting. A worker that was claimed again before
+  it tried finds out in the opening section, and then the scope returns
+  `Refused::Unavailable` (`into_team`: `PinFailed`) before any user code runs. A
+  pool dropped in that state ends its threads instead of caching them.
 * **Best effort, for a root scope of a plain token.** (`Pool::into_team` checks
   each pin and fails as a whole instead, see "A `Team`'s leader".) A refused syscall (a kernel mask larger than `cpu_set_t`, a
   cpuset that changed under us) leaves that thread as it was; an empty mask pins
-  nobody; a failed pin or restore never fails the scope. If the kernel
+  nobody; a failed pin never fails the scope, nor does a failed restore at its end. If the kernel
   refuses the leader's pin the leader keeps `S` and the members are still
-  placed; a refused restore at scope exit leaves it on `S[0]`, the mask it
+  placed; a refused restore at scope exit leaves the leader on `S[0]`, the mask it
   already had (`TeamExec::external` has the same rule for its two calls).
 * **Linux only.** Other targets accept the option and do nothing. No libc type
   appears in the public API; the masks are stack `cpu_set_t` values and the
@@ -969,7 +986,9 @@ leader included, is pinned once, when the `Team` is made, and stays so for its
 life.** `into_team` reads the caller's set `S`, pins the leader to `S[0]` and the
 members to their CPUs, and reads every mask back. If one is refused or differs, all
 are undone, each on its own thread and before the workers can be claimed again, and
-`into_team` returns `Refused::PinFailed`. The `Team` holds the
+`into_team` returns `Refused::PinFailed`. A worker whose mask the system does not
+restore then cannot be claimed until it does (`OWED`, above); a leader stays on
+`S[0]`. The `Team` holds the
 leader's pin in a guard (`pin::Leads`), which restores the original `S` when the
 team is released, also on unwind.
 

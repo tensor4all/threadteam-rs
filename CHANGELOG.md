@@ -23,6 +23,9 @@ All notable changes to `threadteam` are recorded here. The format follows
   its token reports no place. Its entries pinned and restored the caller before (#108). A plain one-slot token is still
   pinned to the set (#106).
 - **A refused pin fails `into_team`** with `Refused::PinFailed`, after undoing the others. It was ignored before.
+- **A worker that the system refuses its own mask after a reservation runs nothing until it gets it (#154).** It ran Rayon
+  work on the reservation's CPU before. The pool is one worker short meanwhile: team scopes that need it and every
+  `Exec::broadcast` on a plain token return `Refused::Unavailable`.
 - **A whole-team scope no longer places the team again**, and an `Exec::proc_bind` clause on a `Team`'s token moves
   nobody. Change the granularity by splitting the budget.
 
@@ -32,7 +35,8 @@ All notable changes to `threadteam` are recorded here. The format follows
   kept their whole mask until the next whole-team root scope.
 - **What foreign code does to a lent member's affinity ends with the call (#154):** the member returns to its CPU, and its
   mask from before the reservation comes back at the release. A member that the system does not let back on its CPU runs
-  no team work: its share panics on the leader, until a retry at a later section succeeds.
+  no team work: its share panics on the leader, until a retry at a later section succeeds. A share that catches the panic
+  and goes on fails at its end.
 - **A worker claimed right after a pinned scope no longer carries that pin into an unpinned one**, nor does it try to
   return to the CPU of the earlier reservation when that return had been refused (#154).
 - **A `Pool` built by a placed leader starts its workers on the leader's whole CPU set**, not on its one CPU.

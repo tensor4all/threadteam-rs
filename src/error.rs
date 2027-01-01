@@ -106,6 +106,13 @@ pub enum Refused {
     ///
     /// Nothing ran and no member stays claimed. The caller takes a
     /// barrier-free path.
+    ///
+    /// Also when a worker is missing because the system refuses to give it back the
+    /// CPU affinity mask it had before a reservation (a cpuset that changed, for
+    /// example): the worker runs nothing until that succeeds, which it keeps trying,
+    /// and the pool is one worker short meanwhile. An
+    /// [`Exec::broadcast`](crate::Exec::broadcast) on a plain token, which needs every
+    /// worker, returns this too.
     #[error("the team members could not all be reserved without waiting for a running Rayon job")]
     Unavailable,
     /// [`Team::try_exec`](crate::Team::try_exec): another thread holds the
@@ -129,7 +136,14 @@ pub enum Refused {
     )]
     AlreadyLeads,
     /// [`Pool::into_team`](crate::Pool::into_team): the system refused to pin a
-    /// participant on its CPU. Every pin already made was undone.
+    /// participant on its CPU, or to give a worker back the mask it had before an
+    /// earlier reservation.
+    ///
+    /// Every participant that was pinned has asked for its own mask back before this
+    /// is returned. A worker that the system refuses this as well runs nothing and is
+    /// in no reservation until a later attempt, which it makes by itself, succeeds;
+    /// the pool is one worker short meanwhile ([`Refused::Unavailable`]). A calling
+    /// thread that is refused it stays on the one CPU.
     ///
     /// A pool built with
     /// [`ProcBind::Unpinned`](crate::ProcBind::Unpinned) makes a team without

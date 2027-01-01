@@ -347,6 +347,16 @@ impl<'p> Exec<'p> {
         }
     }
 
+    /// The check, before a section or scope of team authority `t`, that the calling
+    /// thread is on its CPU: the leader of the team by `pin::home_pin`, a member that
+    /// leads a child by `sched::settle_worker`.
+    fn leader_home(&self, t: TeamAuth<'_>) -> Option<crate::pin::LeaderPin> {
+        if let (None, Some(pool)) = (t.placement, self.pool) {
+            sched::settle_worker(pool);
+        }
+        crate::pin::home_pin(placement_home(t), t.owner)
+    }
+
     /// The number of slots this token stands for.
     ///
     /// # Examples
@@ -1191,7 +1201,7 @@ impl<'p> Exec<'p> {
                 // The leader is on the CPU no member takes, where the team pinned
                 // it; this call checks that (see `pin::home_pin`). Share 0 runs on
                 // the calling thread, the leader; the others are led by members.
-                let _home = crate::pin::home_pin(placement_home(t), t.owner);
+                let _home = self.leader_home(t);
                 split_raw(Some(t.awake), t.ids, plan, t.over, |k, ids| {
                     body(k, Some(ids));
                 });
@@ -1251,7 +1261,7 @@ impl<'p> Exec<'p> {
         match (self.team, self.pool) {
             (Some(t), _) if tasks > 1 => {
                 let t = self.activate(t);
-                let _home = crate::pin::home_pin(placement_home(t), t.owner);
+                let _home = self.leader_home(t);
                 spread_raw(Some(t.awake), t.ids, tasks, t.over, body);
             }
             (None, Some(pool)) if tasks > 1 => sched::run_tasks(pool, tasks, track, body),
@@ -1285,6 +1295,8 @@ impl<'p> Exec<'p> {
     /// Callers must handle `Refused` by falling back to a barrier-free path.
     /// * [`Refused::CallerInPool`]: the calling thread is a worker of the
     ///   token's pool and would occupy a slot.
+    /// * [`Refused::Unavailable`]: a worker of the pool is kept out because the system
+    ///   refuses to give it back its own affinity mask; a plain token needs them all.
     ///
     /// # Guarantee and limits
     ///
@@ -1340,7 +1352,7 @@ impl<'p> Exec<'p> {
             let _released = self.track.release();
             let track = &self.track;
             let _home = if self.budget.get() > 1 {
-                crate::pin::home_pin(placement_home(t), t.owner)
+                self.leader_home(t)
             } else {
                 None
             };
@@ -1374,8 +1386,9 @@ impl<'p> Exec<'p> {
     /// consuming the token.
     ///
     /// True exactly when `broadcast` would not return [`Refused`]: the token is
-    /// not derived from [`fork`](Exec::fork) and the calling thread is not a
-    /// worker of its pool. A serial or budget-one token returns true, because
+    /// not derived from [`fork`](Exec::fork), the calling thread is not a
+    /// worker of its pool, and no worker is kept out
+    /// ([`Refused::Unavailable`]). A serial or budget-one token returns true, because
     /// `broadcast` then runs `f(0)` inline. The answer depends on the calling
     /// thread, so ask it on the thread that will broadcast.
     ///
@@ -1415,6 +1428,11 @@ impl<'p> Exec<'p> {
         }
         if sched::in_pool(pool) {
             return Some(Refused::CallerInPool);
+        }
+        // Every worker has to take a job of the broadcast, and one that is owed its
+        // mask takes none.
+        if !pool.awake.all_have_their_masks() {
+            return Some(Refused::Unavailable);
         }
         None
     }
@@ -1647,7 +1665,7 @@ impl<'p> Exec<'p> {
             // placement (threadteam-rs#154).
             let _ = team.map.lock().set(Arc::clone(self.resolved()));
             let _home = if team.size().get() > 1 {
-                crate::pin::home_pin(placement_home(t), t.owner)
+                self.leader_home(t)
             } else {
                 None
             };
@@ -1713,6 +1731,12 @@ impl<'p> Exec<'p> {
             .lock()
             .set(pool.awake.placer.unknown(team.size().get()));
         let _pin = pin;
+        // A member still has the mask of its previous reservation, and the system
+        // refused to take it back: nothing runs. The release keeps the member out of
+        // reach until it has its own mask.
+        if pool.awake.any_refused(&reservation.ids) {
+            return Err(Refused::Unavailable);
+        }
         Ok(f(team))
     }
 

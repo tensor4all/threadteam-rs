@@ -791,8 +791,9 @@ pub(crate) fn on_callers_set<R>(f: impl FnOnce() -> R) -> R {
 /// `rayon::current_thread_index()`), and only that thread touches this value —
 /// from its `member_loop` and the sections it runs, and from
 /// `Awake::lend_member` when the same thread is about to run work that is not
-/// its team's (`Exec::external`). The leader never reads it, which is why one
-/// saved mask per slot and no cross-reservation cache is enough.
+/// its team's (`Exec::external`). Other threads read at most the flags
+/// [`is_refused`](Self::is_refused) and [`owes_mask`](Self::owes_mask), which is why
+/// one saved mask per slot and no cross-reservation cache is enough.
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 pub(crate) struct SavedMask {
     mask: core::cell::UnsafeCell<core::mem::MaybeUninit<CpuMask>>,
@@ -804,6 +805,12 @@ pub(crate) struct SavedMask {
     /// return was refused. It runs no team work until [`resume`](Self::resume)
     /// succeeds.
     away: AtomicBool,
+    /// The last [`restore`](Self::restore) was refused: the thread has a mask that
+    /// is not its own and no place. The one field the leader reads, after a join.
+    refused: AtomicBool,
+    /// The member could not return to its CPU in the middle of a share, which may
+    /// have gone on since (it can catch the panic that reports this).
+    strayed: AtomicBool,
 }
 
 // SAFETY: the `UnsafeCell` is only reached through `pin`, `lend` and `restore`,
@@ -812,8 +819,8 @@ pub(crate) struct SavedMask {
 // the sections) of slot `i` only, and `Awake::lend_member(i)`
 // (`sched::unpin_worker`) is called on that same worker. The state those calls
 // leave behind is restored before the loop
-// returns the thread to Rayon, so no other thread observes it. `saved`, `cpu` and
-// `away` are atomics, so even a spurious read from elsewhere would be sound.
+// returns the thread to Rayon, so no other thread observes it. All other fields
+// are atomics, so a read from elsewhere is sound.
 unsafe impl Sync for SavedMask {}
 
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
@@ -824,6 +831,8 @@ impl SavedMask {
             saved: AtomicBool::new(false),
             cpu: AtomicUsize::new(0),
             away: AtomicBool::new(false),
+            refused: AtomicBool::new(false),
+            strayed: AtomicBool::new(false),
         }
     }
 
@@ -856,7 +865,8 @@ impl SavedMask {
     /// refuses the saved mask (a cpuset changed under us), which leaves the
     /// thread where it is.
     pub(crate) fn lend(&self) -> bool {
-        if self.cpu.load(Ordering::Relaxed) == 0 || self.is_away() {
+        // A share that strayed and calls out again is owed another try to return.
+        if self.cpu.load(Ordering::Relaxed) == 0 || (self.is_away() && !self.has_strayed()) {
             return false;
         }
         // SAFETY: a member with a CPU was pinned, which wrote the mask, on this
@@ -890,22 +900,64 @@ impl SavedMask {
     /// mask it has now, and forgets its place: the reservation ends, or its
     /// placement does. Nothing happens when nothing is saved.
     ///
-    /// Best effort: when the kernel refuses the saved mask it is kept for a later
-    /// attempt.
-    pub(crate) fn restore(&self) {
-        if !self.saved.load(Ordering::Relaxed) {
-            return;
-        }
-        // SAFETY: written by `pin` on this thread (see `Sync`).
-        if set_here(unsafe { (*self.mask.get()).assume_init_ref() }) {
-            self.saved.store(false, Ordering::Relaxed);
-        }
-        self.cpu.store(0, Ordering::Relaxed);
-        self.away.store(false, Ordering::Relaxed);
+    /// `false` when the kernel refuses the saved mask: it is kept for a later
+    /// attempt, and until one succeeds ([`is_refused`](Self::is_refused)) the thread
+    /// has a mask that is not its own and must run nothing.
+    #[must_use]
+    pub(crate) fn restore(&self) -> bool {
+        self.restore_by(set_here)
     }
 
-    /// Whether the member is still owed its own mask (tests).
+    /// [`restore`](Self::restore) through `set`, which a test makes refuse.
+    fn restore_by(&self, set: impl FnOnce(&CpuMask) -> bool) -> bool {
+        if !self.saved.load(Ordering::Relaxed) {
+            return true;
+        }
+        // SAFETY: written by `pin` on this thread (see `Sync`).
+        let back = set(unsafe { (*self.mask.get()).assume_init_ref() });
+        self.saved.store(!back, Ordering::Relaxed);
+        self.refused.store(!back, Ordering::Relaxed);
+        self.cpu.store(0, Ordering::Relaxed);
+        self.away.store(false, Ordering::Relaxed);
+        back
+    }
+
+    /// A restore that the kernel refuses (tests).
     #[cfg(test)]
+    pub(crate) fn restore_refused(&self) -> bool {
+        self.restore_by(|_| false)
+    }
+
+    /// Whether the last restore was refused. The leader may ask after a join with
+    /// the member, which orders the member's store before the read.
+    #[inline]
+    pub(crate) fn is_refused(&self) -> bool {
+        self.refused.load(Ordering::Relaxed)
+    }
+
+    /// Notes that the member is off its CPU inside a share.
+    pub(crate) fn stray(&self) {
+        self.strayed.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the member was off its CPU inside the share it runs.
+    #[inline]
+    pub(crate) fn has_strayed(&self) -> bool {
+        self.strayed.load(Ordering::Relaxed)
+    }
+
+    /// [`has_strayed`](Self::has_strayed) at the end of the share, which ends it.
+    #[inline]
+    pub(crate) fn take_strayed(&self) -> bool {
+        let strayed = self.has_strayed();
+        if strayed {
+            self.strayed.store(false, Ordering::Relaxed);
+        }
+        strayed
+    }
+
+    /// Whether a mask is saved, which the member is owed: it is pinned, or its
+    /// restore was refused, or it has not come to it yet.
     pub(crate) fn owes_mask(&self) -> bool {
         self.saved.load(Ordering::Relaxed)
     }

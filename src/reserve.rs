@@ -287,14 +287,16 @@ impl Pool {
     ///
     /// # Errors
     ///
-    /// [`IntoTeamError`] gives the pool back with the [`Refused`] reason, and leaves
-    /// every affinity mask as it was:
+    /// [`IntoTeamError`] gives the pool back with the [`Refused`] reason. Every thread
+    /// that was pinned is given its own mask back first, as far as the system allows
+    /// it (see [`Refused::PinFailed`]):
     ///
     /// * [`Refused::AlreadyLeads`]: this thread leads a live team with workers already,
     ///   and `width` is above 1 (pinned or not);
     /// * [`Refused::Unavailable`]: the members could not all be reserved; the caller
     ///   falls back to plain tokens;
-    /// * [`Refused::PinFailed`]: the system refused to pin a participant.
+    /// * [`Refused::PinFailed`]: the system refused to pin a participant, or to give
+    ///   a worker back the mask it had before an earlier reservation.
     ///
     /// # Examples
     ///
@@ -390,34 +392,38 @@ impl Pool {
 impl Team {
     /// Pins every participant, the calling thread included, on its own CPU: the one
     /// placement of the team's life. Every participant acknowledges on its own
-    /// thread. `false` when a pin failed: the members' pins are undone by then, and
-    /// releasing the team undoes the leader's.
+    /// thread. `false` when a pin failed: every member has tried to undo its pin by
+    /// then (the release keeps one that was refused out of reach, `Awake::release`),
+    /// and releasing the team undoes the leader's.
     fn place(&self) -> bool {
         let mut token = self.exec(self.size().get());
         token
             .team(|mut team| {
                 use crate::exec::{place, Placing};
-                match place(&mut team, Some(&self.core.placement), None, |set, home| {
-                    self.leads.bind(set, home)
-                }) {
-                    Placing::Off => {
-                        team.acknowledge();
-                        true
-                    }
-                    Placing::Unplaced => true,
-                    Placing::Placed {
-                        leader: true,
-                        members: true,
-                    } => true,
-                    Placing::Placed { .. } => {
-                        // Every member has its own mask back, on its own thread,
-                        // when this section returns. Only then may the release
-                        // make the slots claimable: a reservation that took one
-                        // right away would find the member still pinned.
-                        team.unpin_section();
-                        false
-                    }
-                }
+                let placed =
+                    match place(&mut team, Some(&self.core.placement), None, |set, home| {
+                        self.leads.bind(set, home)
+                    }) {
+                        Placing::Off => {
+                            team.acknowledge();
+                            true
+                        }
+                        Placing::Unplaced => true,
+                        Placing::Placed {
+                            leader: true,
+                            members: true,
+                        } => true,
+                        Placing::Placed { .. } => {
+                            // Every member asks for its own mask back, on its own
+                            // thread, before this section returns. Only then may the
+                            // release make the slots claimable, and only those of the
+                            // members that got it (`Awake::release`).
+                            team.unpin_section();
+                            false
+                        }
+                    };
+                // A member may still have the mask of an earlier reservation.
+                placed && !self.core.pool.awake.any_refused(team.ids)
             })
             .unwrap_or(false)
     }

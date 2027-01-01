@@ -1015,6 +1015,207 @@ fn a_member_reclaimed_after_a_failed_rebind_has_no_old_place() {
     assert_eq!(participant_masks_of_workers(&pool), vec![set; 4]);
 }
 
+/// threadteam-rs#154: a callback that panics while the member cannot return to its CPU,
+/// inside a share that catches the panic. The share may go on, but it starts no team
+/// work off its CPU, and the section fails whatever the share caught. So does one that
+/// caught the panic of a callback that returned.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_share_that_catches_a_failed_return_still_fails() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let set = own_cpus();
+    if set.len() < 4 {
+        eprintln!("skipped: need at least 4 allowed CPUs");
+        return;
+    }
+    let catch = |f: &mut dyn FnMut()| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    let want: Vec<Vec<usize>> = set[..4].iter().map(|&c| vec![c]).collect();
+    let team = pool(4).into_team(4).expect("an idle pool");
+    let awake = std::sync::Arc::clone(&team.pool().awake);
+    let refuse = |cpu: usize| awake.refuse_pin.store(cpu, Ordering::Relaxed);
+    for unwinds in [true, false] {
+        for recovers in [false, true] {
+            refuse(set[2] + 1);
+            let (nested, went_on) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let r = catch(&mut || {
+                // Participant 2 leads child 1 and catches everything.
+                team.exec(4).fork(2, |k, mut child| {
+                    if k == 0 {
+                        return;
+                    }
+                    let first = catch(&mut || {
+                        child.reborrow().external(|_| assert!(!unwinds, "boom"));
+                    });
+                    assert!(first.is_err());
+                    if recovers {
+                        refuse(0);
+                    }
+                    for entry in 0..4 {
+                        let count = |_: usize| {
+                            nested.fetch_add(1, Ordering::Relaxed);
+                        };
+                        let r = catch(&mut || match entry {
+                            0 => child.reborrow().fork(2, |k, _| count(k)),
+                            1 => {
+                                let grain = NonZeroUsize::MIN;
+                                child.reborrow().for_ranges(2, grain, |r| count(r.start));
+                            }
+                            2 => child.reborrow().broadcast(count).unwrap(),
+                            _ => child.reborrow().team(|t| t.run(|i, _| count(i))).unwrap(),
+                        });
+                        assert_eq!(r.is_ok(), recovers, "entry {entry}");
+                    }
+                    if recovers {
+                        assert_eq!(own_cpus(), [set[2]], "the next entry brought it back");
+                    }
+                    went_on.fetch_add(1, Ordering::Relaxed);
+                });
+            });
+            let msg = *r
+                .expect_err("the share strayed")
+                .downcast::<String>()
+                .unwrap();
+            assert_eq!(msg, crate::pin::REBIND_REFUSED);
+            assert_eq!(went_on.into_inner(), 1, "the share ran to its end");
+            assert_eq!(nested.into_inner(), if recovers { 8 } else { 0 });
+            refuse(0);
+            // The mark ends with the share.
+            assert_eq!(masks_in(team.exec(4)), want);
+        }
+    }
+    let pool = team.into_pool();
+    assert_eq!(participant_masks_of_workers(&pool), vec![set; 4]);
+}
+
+/// Waits for `done`, which another thread is about to make true.
+#[cfg(target_os = "linux")]
+fn eventually(what: &str, done: impl Fn() -> bool) {
+    let started = std::time::Instant::now();
+    while !done() {
+        assert!(started.elapsed() < Duration::from_secs(10), "{what}");
+        std::thread::yield_now();
+    }
+}
+
+/// threadteam-rs#154: a refused creation whose rollback is refused too, for one worker.
+/// That worker runs nothing and is in no reservation while the system refuses it its own
+/// mask; the pool works without it, one worker short, and has it back afterwards.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_that_does_not_get_its_mask_back_stays_out_until_it_does() {
+    use std::sync::atomic::Ordering;
+    let set = own_cpus();
+    if set.len() < 4 {
+        eprintln!("skipped: need at least 4 allowed CPUs");
+        return;
+    }
+    let pool = pool(4);
+    let awake = std::sync::Arc::clone(&pool.awake);
+    awake.refuse_pin.store(set[1] + 1, Ordering::Relaxed);
+    awake.refuse_restore.store(set[2] + 1, Ordering::SeqCst);
+    let err = pool.into_team(4).expect_err("one member is not pinned");
+    assert_eq!(err.reason(), crate::Refused::PinFailed);
+    assert_eq!(own_cpus(), set, "the caller has its set back");
+    awake.refuse_pin.store(0, Ordering::Relaxed);
+    let mut pool = err.into_pool();
+    assert_eq!(awake.owed_masks(), 1);
+    for _ in 0..20 {
+        // Every entry that needs all workers refuses; it does not hang.
+        let mut all = Exec::new(&pool, 4).unwrap();
+        assert!(!all.can_broadcast());
+        assert_eq!(
+            all.reborrow().broadcast(|_| {}),
+            Err(crate::Refused::Unavailable)
+        );
+        assert_eq!(all.team(|_| ()).unwrap_err(), crate::Refused::Unavailable);
+        drop(all);
+        let err = pool.into_team(4).expect_err("one worker short");
+        assert_eq!(err.reason(), crate::Refused::Unavailable);
+        assert_eq!(own_cpus(), set);
+        pool = err.into_pool();
+        // Plain tasks run on the other workers, each on its own mask.
+        let masks = std::sync::Mutex::new(Vec::new());
+        Exec::new(&pool, 4).unwrap().fork(4, |_, _| {
+            masks.lock().unwrap().push(own_cpus());
+            std::thread::sleep(Duration::from_micros(200));
+        });
+        assert_eq!(masks.into_inner().unwrap(), vec![set.clone(); 4]);
+        // So does a narrower team.
+        let masks = std::sync::Mutex::new(vec![Vec::new(); 3]);
+        Exec::new(&pool, 3)
+            .unwrap()
+            .team(|t| t.run(|i, _| masks.lock().unwrap()[i] = own_cpus()))
+            .expect("two workers are free");
+        let want: Vec<Vec<usize>> = set[..3].iter().map(|&c| vec![c]).collect();
+        assert_eq!(masks.into_inner().unwrap(), want);
+    }
+    assert!(awake.any_owed(), "still out");
+    awake.refuse_restore.store(0, Ordering::SeqCst);
+    eventually("the worker gets its mask", || !awake.any_owed());
+    assert_eq!(participant_masks_of_workers(&pool), vec![set.clone(); 4]);
+    let team = pool.into_team(4).expect("all workers are back");
+    let want: Vec<Vec<usize>> = set[..4].iter().map(|&c| vec![c]).collect();
+    assert_eq!(masks_in(team.exec(4)), want);
+}
+
+/// threadteam-rs#154: the restore is refused at the end of an ordinary reservation, with
+/// the worker claimed again before it came to it (`hold`) or not. Nothing of the next
+/// scope runs on the old mask, and the release of that scope keeps the worker out.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_restore_at_the_end_of_a_reservation_refuses_the_next_one() {
+    use std::sync::atomic::Ordering;
+    let set = own_cpus();
+    if set.len() < 4 {
+        eprintln!("skipped: need at least 4 allowed CPUs");
+        return;
+    }
+    let pool = pool(4);
+    let awake = &pool.awake;
+    for hold in [true, false] {
+        for clause in [ProcBind::Unpinned, ProcBind::Close] {
+            Exec::new(&pool, 4)
+                .unwrap()
+                .team(|t| {
+                    t.run(|_, _| {});
+                    awake.refuse_restore.store(set[2] + 1, Ordering::SeqCst);
+                    awake.hold_members.store(hold, Ordering::SeqCst);
+                    // Every member is in the hold, or parked, before the release.
+                    std::thread::sleep(Duration::from_millis(5));
+                })
+                .expect("the workers are free");
+            if !hold {
+                assert_eq!(
+                    Exec::new(&pool, 4).unwrap().broadcast(|_| {}),
+                    Err(crate::Refused::Unavailable),
+                    "asked right after the release"
+                );
+            }
+            let mut next = Exec::new(&pool, 4).unwrap().proc_bind(clause);
+            let r = next.team(|_| panic!("a scope opened with a member on a wrong mask"));
+            awake.hold_members.store(false, Ordering::SeqCst);
+            assert_eq!(r, Err(crate::Refused::Unavailable), "{hold} {clause:?}");
+            assert_eq!(own_cpus(), set, "the leader has its set back");
+            eventually("the others are idle", || awake.owed_masks() == 1);
+            assert!(awake.any_owed());
+            awake.refuse_restore.store(0, Ordering::SeqCst);
+            eventually("the worker gets its mask", || !awake.any_owed());
+            assert_eq!(participant_masks_of_workers(&pool), vec![set.clone(); 4]);
+        }
+    }
+    // A pool dropped with a worker in that state ends, and its threads with it.
+    // SAFETY: `gettid` has no precondition.
+    let tids = pool.inner().broadcast(|_| unsafe { libc::gettid() });
+    Exec::new(&pool, 4)
+        .unwrap()
+        .team(|_| awake.refuse_restore.store(set[2] + 1, Ordering::SeqCst))
+        .expect("the workers are free");
+    let alive = |tid: &i32| std::path::Path::new(&format!("/proc/self/task/{tid}")).exists();
+    assert!(tids.iter().all(alive));
+    drop(pool);
+    assert!(!tids.iter().any(alive), "kept for the next pool");
+}
+
 /// threadteam-rs#154: the budget is split four ways in turn, `[8, 4, 2, 2]` at 16
 /// participants among them. Every participant reads its mask and its own count of
 /// affinity writes in every layout: the masks are right and the count never moves.

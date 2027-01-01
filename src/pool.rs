@@ -361,7 +361,10 @@ impl Drop for Pool {
                 while self.awake.resident() > 0 {
                     nap.poll();
                 }
-                cache::put(workers);
+                // A thread whose own mask the system refused is not reused.
+                if !self.awake.any_owed() {
+                    cache::put(workers);
+                }
             }
         }
     }

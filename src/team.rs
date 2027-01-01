@@ -595,7 +595,8 @@ impl<'team> TeamExec<'team> {
             // (`Awake::publish`), which is the only thread allowed to restore
             // that slot's saved mask.
             if let (Some(awake), Some(k)) = (awake, p.index().checked_sub(1)) {
-                awake.unpin_member(ids[k]);
+                // A refusal stays in the slot (`Awake::any_refused`).
+                let _ = awake.unpin_member(ids[k]);
             }
         });
     }

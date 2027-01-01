@@ -67,7 +67,7 @@ impl UnpinnedWorker<'_> {
     /// share somewhere else.
     pub(crate) fn repin(mut self) {
         if let Some(id) = self.worker.take() {
-            let back = self.awake.resume_member(id);
+            let back = self.awake.rebind_in_share(id);
             assert!(back, "{}", crate::pin::REBIND_REFUSED);
         }
     }
@@ -76,13 +76,34 @@ impl UnpinnedWorker<'_> {
 #[cfg(feature = "parallel")]
 impl Drop for UnpinnedWorker<'_> {
     fn drop(&mut self) {
-        // Unwinding: the share is lost already, and a refusal is retried before
-        // the member's next section (`awake::member_loop`).
+        // Unwinding, so a refusal cannot panic here. The share may catch the panic
+        // and go on; the refusal marks it, and it fails at its end. The return is
+        // tried again before the next team entry of the share ([`settle_worker`])
+        // and before the member's next section (`awake::member_loop`).
         if let Some(id) = self.worker {
-            let _ = self.awake.resume_member(id);
+            let _ = self.awake.rebind_in_share(id);
         }
     }
 }
+
+/// Puts the calling thread back on its CPU before it leads team work, when it is a
+/// member of `pool` whose share strayed: it ran foreign work, could not return, and
+/// went on after catching the panic.
+///
+/// # Panics
+///
+/// When the system still refuses.
+#[cfg(feature = "parallel")]
+pub(crate) fn settle_worker(pool: &Pool) {
+    let worker = pool.inner().current_thread_index();
+    if let Some(id) = worker.filter(|&id| pool.awake.has_strayed(id)) {
+        let back = pool.awake.resume_member(id);
+        assert!(back, "{}", crate::pin::REBIND_REFUSED);
+    }
+}
+
+#[cfg(not(feature = "parallel"))]
+pub(crate) fn settle_worker(_pool: &Pool) {}
 
 /// Runs `task(0..tasks)` concurrently on `pool` and waits for all of them.
 ///

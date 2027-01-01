@@ -116,8 +116,11 @@ pub enum Refused {
     /// live [`Team`](crate::Team) already, or is inside a placed
     /// [`Exec::team`](crate::Exec::team) scope.
     ///
-    /// A `Team` keeps its creating thread on one CPU, so a second one would place
-    /// all its participants from that one CPU. Split the budget of the first
+    /// A `Team` keeps its creating thread on one CPU, and the workers of a second
+    /// one would get that narrow mask. So every second `Team` with workers is
+    /// refused, whether either of them is pinned or not. A `Team` of width 1 has no
+    /// worker and pins nobody: it is never refused for this reason, and does not
+    /// count as a team the thread leads. Split the budget of the first
     /// instead ([`Exec::fork_sized`](crate::Exec::fork_sized)), drop it first, or
     /// move the pool to another thread and make the second team there.
     #[error(

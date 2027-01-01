@@ -17,7 +17,11 @@ All notable changes to `threadteam` are recorded here. The format follows
   them.
 - **`Team` is neither `Send` nor `Sync`.** Move the `Pool` to the driving thread and make the `Team` there. `Pool` and
   `Exec` are unchanged.
-- **A second `Team` on a thread that leads one is refused** with `Refused::AlreadyLeads`; the error gives the pool back.
+- **A second `Team` with workers on a thread that leads one is refused** with `Refused::AlreadyLeads`, pinned or not; the
+  error gives the pool back. A `Team` of width 1 is allowed next to another one.
+- **A `Team` of width 1 pins nobody, also under `PoolBuilder::cpus`:** it has no worker, its leader stays where it is and
+  its token reports no place. Its entries pinned and restored the caller before (#108). A plain one-slot token is still
+  pinned to the set (#106).
 - **A refused pin fails `into_team`** with `Refused::PinFailed`, after undoing the others. It was ignored before.
 - **A whole-team scope no longer places the team again**, and an `Exec::proc_bind` clause on a `Team`'s token moves
   nobody. Change the granularity by splitting the budget.
@@ -26,6 +30,10 @@ All notable changes to `threadteam` are recorded here. The format follows
 
 - **Members lent by `Exec::external` go back to their CPUs before they do team work again (#154)**, also on unwind. They
   kept their whole mask until the next whole-team root scope.
+- **What foreign code does to a lent member's affinity ends with the call (#154):** the member returns to its CPU, and its
+  mask from before the reservation comes back at the release. A member that the system does not let back on its CPU runs
+  no team work: its share panics on the leader, until a retry at a later section succeeds.
+- **A worker claimed right after a pinned scope no longer carries that pin into an unpinned one.**
 - **A `Pool` built by a placed leader starts its workers on the leader's whole CPU set**, not on its one CPU.
 
 ### Added

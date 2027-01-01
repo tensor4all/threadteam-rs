@@ -578,9 +578,8 @@ in the `Team`, once for all of them; the authority it hands to its children
 carries the filled values. Zero work, a refused split, one task and pricing do
 not activate; an inline child that fans out later does. A token that never
 activates does no mutex operation, thread-id read, notification, mask probe or spin-budget write (counted by the unit
-tests' probes and by `ledger::team_activations`); the inline pin of an explicit
-CPU set (#106, #108), the placement map and workspace calls are placement, not
-leadership, and work as on a shared token.
+tests' probes and by `ledger::team_activations`); the placement map and workspace
+calls are placement, not leadership, and work as on a shared token.
 
 **Parking.** A reserved member that finds no new section within its staged
 wait (spin budget, a few yields; [`waiting.md`](waiting.md)) parks and stays
@@ -901,8 +900,8 @@ How it works:
   leader through `TeamExec::external` (above); or pinning is turned off for that
   pool.
 * **Every affinity change is made by the thread itself.** A member
-  saves its previous mask in its own slot (an `UnsafeCell<cpu_set_t>` plus a
-  flag that only the member thread of that slot touches) the first time it is
+  saves its previous mask in its own slot (an `UnsafeCell<cpu_set_t>` plus
+  flags that only the member thread of that slot touches) the first time it is
   pinned, and restores it itself, in the member loop, before it leaves
   `RESERVED` (so before it returns its thread to Rayon) and before it serves
   Rayon work while lent by `Exec::external` — and it does the same when it is
@@ -910,7 +909,11 @@ How it works:
   that leads a `fork` child and calls `external` (there the call runs inline on
   that worker, so it restores its own mask on its own thread before entering).
   It remembers its CPU and pins itself there again when it is taken back, before
-  its next share (`pin::SavedMask::resume`, threadteam-rs#154).
+  its next share (`pin::SavedMask::resume`, threadteam-rs#154). The saved mask is
+  given up only by the restore at the end of the reservation, so a callback that
+  sets the thread's affinity while it is lent replaces nothing. A member whose
+  return is refused does not run its share somewhere else: the share panics, the
+  leader re-raises that, and the member tries again before its next section.
 * **Best effort, for a root scope of a plain token.** (`Pool::into_team` checks
   each pin and fails as a whole instead, see "A `Team`'s leader".) A refused syscall (a kernel mask larger than `cpu_set_t`, a
   cpuset that changed under us) leaves that thread as it was; an empty mask pins
@@ -961,7 +964,8 @@ How it works:
 leader included, is pinned once, when the `Team` is made, and stays so for its
 life.** `into_team` reads the caller's set `S`, pins the leader to `S[0]` and the
 members to their CPUs, and reads every mask back. If one is refused or differs, all
-are undone and `into_team` returns `Refused::PinFailed`. The `Team` holds the
+are undone, each on its own thread and before the workers can be claimed again, and
+`into_team` returns `Refused::PinFailed`. The `Team` holds the
 leader's pin in a guard (`pin::Leads`), which restores the original `S` when the
 team is released, also on unwind.
 
@@ -974,10 +978,17 @@ team is released, also on unwind.
   neither `Send` nor `Sync`; the `Pool` is the value to move between threads
   (one per NUMA node, say), and the `Team` is made on the driving thread. A token
   may travel; a foreign thread is pinned per section, by a guard.
-* **One team per thread.** A second `into_team` on a leading thread would see one
-  CPU, and place all its participants there or nobody. It returns
-  `Refused::AlreadyLeads`, also where nothing is pinned, so that the contract does
-  not depend on the host. A root scope of another pool on that thread places nobody,
+* **One team with workers per thread.** A second `into_team` on a leading thread
+  would see one CPU, and its workers would get that narrow mask. It returns
+  `Refused::AlreadyLeads` whether either team is pinned or not, so that the contract
+  does not depend on the host.
+* **A team of one is free** (owner decision of 2027-01-01). It has no worker, pins
+  nobody, and its leader stays where it is, also under `PoolBuilder::cpus`; so it may
+  be made on a thread that leads another team, before or after it, and does not count
+  as leading. Its token reports no place (`NodeKey::UNKNOWN`), because nobody knows
+  where the leader runs. This replaces the per-entry pin of #108. A plain one-slot
+  token keeps the pin of #106.
+* **Other scopes.** A root scope of another pool on that thread places nobody,
   as before, except inside `TeamExec::external` (threadteam-rs#54).
 * **Inheritance.** Threads, vendor pools and child processes that the leader starts
   inherit one CPU, unless `TeamExec::external` starts them. `PoolBuilder::build`

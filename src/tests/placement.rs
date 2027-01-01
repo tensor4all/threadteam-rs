@@ -771,6 +771,36 @@ fn a_rolled_back_pool_is_reusable_at_once() {
     assert_eq!(participant_masks_of_workers(&pool), vec![set; 4]);
 }
 
+/// The rendezvous that opens a scope which places nobody undoes a pin its members
+/// still have: a worker can be claimed again before it noticed the end of its
+/// previous, pinned reservation. (That race is rare, so the section is run on
+/// members that are pinned.)
+#[cfg(target_os = "linux")]
+#[test]
+fn the_rendezvous_of_an_unplaced_scope_leaves_no_old_pin() {
+    let set = own_cpus();
+    if set.len() < 4 {
+        eprintln!("skipped: need at least 4 allowed CPUs");
+        return;
+    }
+    let pool = pool(4);
+    Exec::new(&pool, 4)
+        .unwrap()
+        .team(|mut team| {
+            assert_eq!(pool.awake.owed_masks(), 3, "the members are pinned");
+            team.acknowledge();
+            assert_eq!(pool.awake.owed_masks(), 0);
+            let masks = std::sync::Mutex::new(Vec::new());
+            team.run(|i, _| {
+                if i > 0 {
+                    masks.lock().unwrap().push(own_cpus());
+                }
+            });
+            assert_eq!(masks.into_inner().unwrap(), vec![set.clone(); 3]);
+        })
+        .unwrap();
+}
+
 /// threadteam-rs#154: what foreign code does to a lent member's affinity ends with
 /// the call. The member is back on its CPU before team work, and the release gives
 /// it the mask it had before the reservation, not the one the callback left.

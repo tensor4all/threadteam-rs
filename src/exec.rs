@@ -1456,7 +1456,10 @@ impl<'p> Exec<'p> {
     /// this pool (for example a member that leads a [`fork`](Exec::fork) child),
     /// so the foreign work never keeps a team's single-CPU placement. Both are back
     /// on their CPUs before they do team work again, also when `f` unwinds (two
-    /// `sched_setaffinity` per lent member and call, on that member).
+    /// `sched_setaffinity` per lent member and call, on that member), and whatever
+    /// `f` did to their affinity. A member that the system does not let back runs no
+    /// team work: this call panics when that member is the calling thread, else the
+    /// next section does, until a retry succeeds.
     ///
     /// With a budget of one, `f` runs on the calling thread as it is. The leader of a
     /// [`Team`](crate::Team) is on one CPU: a library that starts threads of its own

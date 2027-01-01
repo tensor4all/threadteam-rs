@@ -78,7 +78,8 @@ pub(crate) struct Activation {
 ///   library's work) instead of idling, and resume team service when the call
 ///   returns. A lent job that is still running delays the next section until it
 ///   finishes. A lent member has its own mask meanwhile and is back on its CPU
-///   before it does team work again.
+///   before it does team work again, whatever the job did to its affinity; if the
+///   system refuses that, the member's share panics instead of running elsewhere.
 ///
 /// # Placement
 ///
@@ -105,14 +106,33 @@ pub(crate) struct Activation {
 ///   thread. To lead a team on another thread, move the [`Pool`] there and call
 ///   [`Pool::into_team`] on it. A token may cross threads; on a foreign thread it
 ///   pins that thread for each section and gives its mask back;
-/// * a thread leads one team at a time: a second `into_team` on it returns
-///   [`Refused::AlreadyLeads`];
+/// * a thread leads one team with workers at a time: a second `into_team` on it
+///   returns [`Refused::AlreadyLeads`], whether either team is pinned or not, because
+///   the new workers would get the one CPU of this thread;
 /// * teams of several threads are not coordinated: give each thread a CPU set of
 ///   its own before it makes its team, or they share CPUs.
 ///
 /// A team that is not placed (`ProcBind::Unpinned`, a set with fewer CPUs than
-/// participants, a team of one, a platform without affinity) leaves every mask as it
-/// is; the first two points hold for it too.
+/// participants, a platform without affinity) leaves every mask as it is; the points
+/// above hold for it too.
+///
+/// **A team of width 1 is allowed next to another one.** It has no worker and pins
+/// nobody, also under [`PoolBuilder::cpus`](crate::PoolBuilder::cpus): its leader
+/// stays where it is, and making or releasing it changes nothing for the other team.
+///
+/// ```
+/// use threadteam::Pool;
+///
+/// let pool = || Pool::builder().threads(2).acquire_timeout(std::time::Duration::from_secs(10)).build();
+/// let team = pool()?.into_team(2).expect("the first team of this thread");
+/// let serial = pool()?.into_team(1).expect("a team of one is allowed");
+/// assert_eq!(serial.size().get(), 1);
+/// if team.size().get() > 1 {
+///     // A second team with workers is not.
+///     assert!(pool()?.into_team(2).is_err());
+/// }
+/// # Ok::<(), threadteam::Error>(())
+/// ```
 ///
 /// ```compile_fail,E0277
 /// fn needs_send<T: Send>() {}
@@ -263,14 +283,15 @@ impl Pool {
     ///
     /// The calling thread becomes the leader, and every participant is pinned here,
     /// once (see [`Team`]'s *Placement*): the caller's mask is one CPU until the
-    /// team is released.
+    /// team is released. A team of width 1 pins nobody.
     ///
     /// # Errors
     ///
     /// [`IntoTeamError`] gives the pool back with the [`Refused`] reason, and leaves
     /// every affinity mask as it was:
     ///
-    /// * [`Refused::AlreadyLeads`]: this thread leads a live team already;
+    /// * [`Refused::AlreadyLeads`]: this thread leads a live team with workers already,
+    ///   and `width` is above 1 (pinned or not);
     /// * [`Refused::Unavailable`]: the members could not all be reserved; the caller
     ///   falls back to plain tokens;
     /// * [`Refused::PinFailed`]: the system refused to pin a participant.

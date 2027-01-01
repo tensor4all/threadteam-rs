@@ -183,13 +183,10 @@ siblings; a call from a worker of the same pool is refused with
 caller that receives `Refused` takes its barrier-free path. Participants are
 the pool's workers `0..budget`, entered through one Rayon broadcast; a long
 task of another token on one of those workers delays the broadcast but cannot
-deadlock it. The participants meet before the first of them runs its share, so the
-broadcast can still be refused as a whole when one of them turns out to be unable to
-run ("A worker that is refused its own mask", below). `can_broadcast` reports, without
-consuming the token, whether `broadcast` would be accepted on the calling thread: both
-go through one private refusal rule, so they agree at that moment. Only a restore that
-fails afterwards, on a worker the broadcast waits for, makes it refuse after a `true`.
-A kernel asks it before building a setup that only a broadcast needs.
+deadlock it. `can_broadcast` reports, without consuming the token, whether
+`broadcast` would be accepted on the calling thread: both go through one private
+refusal rule, so they cannot disagree. A kernel asks it before building a setup
+that only a broadcast needs.
 
 The pool starts its workers through Rayon's `spawn_handler` with
 `std::thread::Builder` (same name and stack size) and keeps the join handles.
@@ -927,7 +924,7 @@ How it works:
   claimed again before it saw the release: the releasing leader counts the release
   in the slot before it stores `IDLE`, and a member that finds a new count at a
   section drops the old placement before it checks whether it is on its CPU.
-* **A worker that is refused its own mask runs nothing** (decision of
+* **A worker that is refused its own mask runs nothing new** (decision of
   2027-01-01, threadteam-rs#154). When the restore at the end of a reservation, or
   in the rollback of `into_team`, is refused, the slot becomes `OWED` instead of
   `IDLE`: not claimable, no Rayon work. The member retries with sleeps of 50 us
@@ -942,13 +939,20 @@ How it works:
     another reservation holds at that moment counts as free, as it always did: two
     reservations can take all workers between them, and one that is refused its mask when
     the other reservation ends is missing from then on.
-  * *A plain `broadcast`* may be queued already on a worker that another team holds. While
-    one is under way, an `OWED` worker serves its own Rayon queue (`rayon::yield_local`).
-    Its job of the broadcast runs no share: it cancels the meeting of the participants,
-    none of which has started, and the call returns `Refused::Unavailable`. That queue is
-    the one way to reach the job, and Rayon takes from it whatever is there: a job that
+  * *A plain `broadcast`* may be queued already on a worker that another team holds, and
+    Rayon cannot take that job back. So this is the exception to "runs nothing": while a
+    plain `broadcast` is under way, an `OWED` worker serves its own Rayon queue
+    (`rayon::yield_local`) and runs its share on the mask it has. Withholding it would
+    hang the call, and the other participants may be inside a barrier with it. That queue
+    is the one way to reach the job, and Rayon takes from it whatever is there: a job that
     this worker had queued for itself before its reservation, and that no other worker has
-    stolen, or its share of a `rayon::broadcast`, runs on the mask the worker has.
+    stolen, or its share of a `rayon::broadcast`, runs there too.
+
+    Refusing the whole call instead was tried and dropped (2027-01-01): the participants
+    must then meet before the first share, and one that waits there is lost to everybody
+    else. A lent member did not come back to its team, and the one free worker did not
+    serve the plain `fork` of a team's leader, while the meeting waited for members that
+    only that team could release. Both hung, with no mask refused at all.
 
   A worker that was claimed again before
   it tried finds out in the opening section, and then the scope returns

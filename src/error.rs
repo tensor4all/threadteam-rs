@@ -109,10 +109,10 @@ pub enum Refused {
     ///
     /// Also when a worker is missing because the system refuses to give it back the
     /// CPU affinity mask it had before a reservation (a cpuset that changed, for
-    /// example): the worker runs nothing until that succeeds, which it keeps trying,
+    /// example): the worker takes no new work until that succeeds, which it keeps trying,
     /// and the pool is one worker short meanwhile. An
     /// [`Exec::broadcast`](crate::Exec::broadcast) on a plain token, which needs every
-    /// worker, returns this too, also when that happens to a worker it already waits for.
+    /// worker, returns this too.
     #[error("the team members could not all be reserved without waiting for a running Rayon job")]
     Unavailable,
     /// [`Team::try_exec`](crate::Team::try_exec): another thread holds the

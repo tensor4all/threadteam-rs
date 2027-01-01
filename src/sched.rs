@@ -6,13 +6,11 @@
 //! submission hands out its `Thread` handle, so that the job can wake it.
 
 #[cfg(feature = "parallel")]
-use crate::park::{Latch, Waiter};
+use crate::park::Latch;
 use crate::pool::Pool;
 #[cfg(feature = "parallel")]
 use crate::sync::thread::{self, Thread};
 use crate::track::Track;
-#[cfg(feature = "parallel")]
-use core::sync::atomic::Ordering;
 #[cfg(feature = "parallel")]
 use std::cell::UnsafeCell;
 #[cfg(feature = "parallel")]
@@ -270,14 +268,7 @@ impl Drop for AbortOnUnwind {
     }
 }
 
-/// Runs `f(i)` for every worker index `i < budget` at once, or nothing: `false` when
-/// one of these workers is refused its own mask by the time it takes its job.
-///
-/// `Exec::refusal` cannot exclude that: a worker that another team holds passes it, and
-/// its restore can fail at the end of that reservation, with this broadcast already
-/// queued. So the participants meet before the first `f`. A worker in the state `OWED`
-/// serves its own queue while a broadcast is under way (`awake::member_loop`); its job
-/// cancels the meeting, which then never completes, and every participant leaves.
+/// Runs `f(i)` for every worker index `i < budget` at once.
 ///
 /// The caller must already have passed `Exec::refusal` (in particular, it is
 /// not a worker of `pool`).
@@ -288,21 +279,16 @@ impl Drop for AbortOnUnwind {
 /// own pool's jobs on its stack while it waits, and the foreign-pool
 /// precondition on [`Exec`](crate::Exec)'s `# Placement` applies here as well
 /// (https://github.com/tensor4all/threadteam-rs/issues/90).
+///
+/// A worker that another team holds passes `Exec::refusal`, and its restore can fail at
+/// the end of that reservation, with this broadcast already queued. It then runs its
+/// share on the mask it has (`awake::member_loop`, `OWED`): Rayon cannot take the job
+/// back, and the others may be in `f`, waiting for it. Nor do the participants meet
+/// before `f` so that the call could still be refused: one that waits there is kept from
+/// its team, or from the plain work of a leader, that the missing worker waits for.
 #[cfg(feature = "parallel")]
-pub(crate) fn broadcast(
-    pool: &Pool,
-    track: &Track,
-    budget: usize,
-    f: impl Fn(usize) + Sync,
-) -> bool {
-    let awake = &*pool.awake;
-    // The short spin whatever the width: the worker that is missing may be held by another
-    // team, or need the CPU that a spinning one is on (the caller and the workers together
-    // can outnumber the CPUs, and the full budget is milliseconds).
-    let polls = awake.spin_budget(true);
-    let meeting = crate::park::Barrier::new(budget);
-    let refused = crate::sync::AtomicBool::new(false);
-    let _under_way = awake.broadcasting();
+pub(crate) fn broadcast(pool: &Pool, track: &Track, budget: usize, f: impl Fn(usize) + Sync) {
+    let _under_way = pool.awake.broadcasting();
     // No gate is needed: rayon pushes the per-worker jobs of one broadcast
     // under a single lock, so every worker sees concurrent broadcasts in the
     // same order and two of them cannot each hold part of the workers. A gate
@@ -311,25 +297,9 @@ pub(crate) fn broadcast(
     track.note_install();
     pool.inner().broadcast(|ctx| {
         let i = ctx.index();
-        if i >= budget {
-            return;
-        }
-        let sync = &awake.waits.sync;
-        if awake.is_owed(i) {
-            // SeqCst, then wake: the others may sleep in the meeting.
-            refused.store(true, Ordering::SeqCst);
-            sync.wake();
-            return;
-        }
-        let mut waiter = Waiter::new(polls);
-        let all_here = meeting.arrive(&refused, Some(sync), &mut waiter);
-        if waiter.slept() {
-            awake.waits.barrier_sleeps.fetch_add(1, Ordering::Relaxed);
-        }
-        if all_here {
+        if i < budget {
             let _live = track.task();
             f(i);
         }
     });
-    !refused.load(Ordering::SeqCst)
 }

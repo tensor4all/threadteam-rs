@@ -22,7 +22,7 @@
 //!   had before its reservation. Not claimable and no Rayon jobs: the member only
 //!   tries again, with sleeps, and is `IDLE` once it has its mask. While a plain
 //!   `Exec::broadcast` is under way it also serves the worker's own queue, where its
-//!   job of that broadcast is, to refuse it (`sched::broadcast`).
+//!   job of that broadcast is: nobody else can run it (`sched::broadcast`).
 //!
 //! A leader publishes a [`Section`] (a stack object) by writing its address
 //! and an argument into the member's slot and bumping `gen`; the member runs
@@ -598,9 +598,8 @@ impl Awake {
         self.broadcasts.load(Ordering::SeqCst) != 0
     }
 
-    /// Whether worker `id` is kept out because it is owed its mask. Exact on that
-    /// worker, which alone leaves the state.
-    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    /// Whether worker `id` is kept out because it is owed its mask (tests).
+    #[cfg(all(test, feature = "parallel"))]
     pub(crate) fn is_owed(&self, id: usize) -> bool {
         self.slots
             .get(id)
@@ -1330,9 +1329,9 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
                 } else if aw.broadcasts.load(Ordering::SeqCst) > 0
                     && matches!(rayon::yield_local(), Some(rayon::Yield::Executed))
                 {
-                    // Refused its job of a broadcast that was queued before this state
-                    // (`sched::broadcast`), or ran a job that was queued behind it on
-                    // this worker. Look again at once: there may be more.
+                    // Ran its share of a broadcast that was queued before this state
+                    // (`sched::broadcast`), or another job of this worker's own queue, on
+                    // the mask it has. Look again at once: there may be more.
                 } else {
                     std::thread::sleep(retry);
                     retry = (retry * 2).min(NAP * 64);

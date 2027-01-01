@@ -1235,12 +1235,11 @@ impl Drop for EndHooks {
 }
 
 /// threadteam-rs#154: a plain broadcast that is already queued on a worker when the
-/// restore of that worker is refused. The worker never runs its share, so the broadcast
-/// is refused, with no share run, instead of waiting for it; one whose workers get their
-/// masks runs.
+/// restore of that worker is refused. Nobody else can run that share and the others may
+/// wait for it in a barrier: the worker runs it on the CPU it has, and stays out.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_waiting_broadcast_is_refused_when_a_restore_fails() {
+fn a_waiting_broadcast_runs_when_a_restore_fails() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let set = own_cpus();
     if set.len() < 4 {
@@ -1252,7 +1251,8 @@ fn a_waiting_broadcast_is_refused_when_a_restore_fails() {
     let _end = EndHooks(std::sync::Arc::clone(awake));
     for round in 0..20 {
         for refuse in [true, false] {
-            let (ran, done) = (AtomicUsize::new(0), AtomicBool::new(false));
+            let (arrived, done) = (AtomicUsize::new(0), AtomicBool::new(false));
+            let masks = std::sync::Mutex::new(Vec::new());
             std::thread::scope(|s| {
                 let waiting = Exec::new(&pool, 4)
                     .unwrap()
@@ -1260,7 +1260,12 @@ fn a_waiting_broadcast_is_refused_when_a_restore_fails() {
                         t.run(|_, _| {});
                         let waiting = s.spawn(|| {
                             let r = Exec::new(&pool, 4).unwrap().broadcast(|_| {
-                                ran.fetch_add(1, Ordering::SeqCst);
+                                masks.lock().unwrap().push(own_cpus());
+                                // A barrier: no share ends before all have started.
+                                arrived.fetch_add(1, Ordering::SeqCst);
+                                while arrived.load(Ordering::SeqCst) < 4 {
+                                    std::thread::yield_now();
+                                }
                             });
                             done.store(true, Ordering::SeqCst);
                             r
@@ -1282,6 +1287,10 @@ fn a_waiting_broadcast_is_refused_when_a_restore_fails() {
                 let returned = done.load(Ordering::SeqCst);
                 if refuse {
                     assert!(!returned || awake.any_owed(), "the worker is still out");
+                    if returned {
+                        let next = Exec::new(&pool, 4).unwrap().broadcast(|_| {});
+                        assert_eq!(next, Err(crate::Refused::Unavailable));
+                    }
                 }
                 // Also lets a broadcast that hangs end, so that the test can fail.
                 awake.refuse_restore.store(0, Ordering::SeqCst);
@@ -1290,17 +1299,98 @@ fn a_waiting_broadcast_is_refused_when_a_restore_fails() {
                     returned,
                     "round {round}: the broadcast waits for the worker"
                 );
-                let want = if refuse {
-                    (Err(crate::Refused::Unavailable), 0)
-                } else {
-                    (Ok(()), 4)
-                };
-                assert_eq!((r, ran.load(Ordering::SeqCst)), want, "round {round}");
+                assert_eq!(r, Ok(()));
             });
+            let mut masks = masks.into_inner().unwrap();
+            masks.sort_by_key(Vec::len);
+            let mut want = vec![set.clone(); 4];
+            if refuse {
+                want[0] = vec![set[2]];
+            }
+            assert_eq!(masks, want, "round {round}");
             eventually("the worker gets its mask", || !awake.any_owed());
         }
     }
     assert_eq!(participant_masks_of_workers(&pool), vec![set; 4]);
+}
+
+/// threadteam-rs#154: a plain broadcast that waits for the members of a team does not keep
+/// the one free worker from plain work, which the leader may need before it releases them.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_waiting_broadcast_leaves_the_free_worker_free() {
+    // Another thread, which a failure leaves behind: it hangs then.
+    let (send, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let pool = pool(4);
+        let r = std::thread::scope(|s| {
+            Exec::new(&pool, 4)
+                .unwrap()
+                .team(|_| {
+                    let waiting = s.spawn(|| Exec::new(&pool, 4).unwrap().broadcast(|_| {}));
+                    eventually("the broadcast starts", || pool.awake.is_broadcasting());
+                    // Long enough for the free worker to take its job.
+                    std::thread::sleep(Duration::from_millis(5));
+                    Exec::new(&pool, 4).unwrap().fork(4, |_, _| {});
+                    waiting
+                })
+                .expect("the workers are free")
+                .join()
+                .unwrap()
+        });
+        let _ = send.send(r);
+    });
+    assert_eq!(done.recv_timeout(Duration::from_secs(10)), Ok(Ok(())));
+}
+
+/// threadteam-rs#154: a member that is lent to `Exec::external` takes its job of a waiting
+/// plain broadcast, and is taken back while the others of its team stay reserved. It does
+/// not wait for them in that job: its team would wait for it forever.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lent_member_comes_back_from_a_waiting_broadcast() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    for _ in 0..20 {
+        // Another thread, which a failure leaves behind: it hangs then.
+        let (send, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let team = pool(4).into_team(4).expect("the workers are free");
+            let pool = team.pool();
+            let (ran, returned) = (AtomicUsize::new(0), AtomicBool::new(false));
+            let r = std::thread::scope(|s| {
+                let waiting = s.spawn(|| {
+                    let r = Exec::new(pool, 4).unwrap().broadcast(|_| {
+                        ran.fetch_add(1, Ordering::SeqCst);
+                    });
+                    returned.store(true, Ordering::SeqCst);
+                    r
+                });
+                let awake = &pool.awake;
+                eventually("the broadcast starts", || awake.is_broadcasting());
+                std::thread::sleep(Duration::from_millis(5));
+                assert!(!returned.load(Ordering::SeqCst), "three workers are held");
+                team.exec(4).fork(2, |i, mut half| {
+                    if i == 0 {
+                        // Long enough for the lent member to take its job and sleep.
+                        half.reborrow()
+                            .external(|_| std::thread::sleep(Duration::from_millis(5)));
+                        half.broadcast(|_| {}).expect("a team token");
+                    }
+                });
+                let _ = send.send(None);
+                // Every member serves its job now, if the broadcast still waits.
+                while !returned.load(Ordering::SeqCst) {
+                    team.exec(4)
+                        .external(|_| std::thread::sleep(Duration::from_millis(5)));
+                }
+                waiting.join().unwrap()
+            });
+            let _ = send.send(Some((r, ran.load(Ordering::SeqCst))));
+        });
+        let next = || done.recv_timeout(Duration::from_secs(10));
+        assert_eq!(next(), Ok(None), "the team waits for its lent member");
+        assert_eq!(next(), Ok(Some((Ok(()), 4))));
+    }
 }
 
 /// threadteam-rs#154: the restore of a released worker fails after an acquisition found

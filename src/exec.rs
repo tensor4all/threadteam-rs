@@ -1296,8 +1296,8 @@ impl<'p> Exec<'p> {
     ///   token's pool and would occupy a slot.
     /// * [`Refused::Unavailable`]: a worker of the pool is kept out because the system
     ///   refuses to give it back its own affinity mask; a plain token needs them all.
-    ///   This can also happen to a participant while the broadcast waits for it, when
-    ///   another team holds that worker and then releases it.
+    ///   When that happens to a worker the broadcast already waits for, the call is not
+    ///   refused any more: that worker runs its share on the one CPU it has.
     ///
     /// Callers must handle `Refused` by falling back to a barrier-free path.
     ///
@@ -1306,9 +1306,7 @@ impl<'p> Exec<'p> {
     /// Concurrent broadcasts on one pool are queued on every worker in the same
     /// order, so two of them cannot each hold half the workers. The participants
     /// are the pool's workers `0..budget`; if unrelated tasks that never finish
-    /// occupy those workers, the broadcast waits for them. On a plain token no
-    /// participant starts `f` before all of them have arrived, so those that are there
-    /// wait too. Keep barrier kernels on a pool whose workers are not held
+    /// occupy those workers, the broadcast waits for them. Keep barrier kernels on a pool whose workers are not held
     /// by blocking work of another token.
     ///
     /// On a plain token with budget above one, `broadcast` keeps Rayon's
@@ -1378,9 +1376,7 @@ impl<'p> Exec<'p> {
         };
         let _released = self.track.release();
         #[cfg(feature = "parallel")]
-        if !sched::broadcast(pool, &self.track, self.budget.get(), f) {
-            return Err(Refused::Unavailable);
-        }
+        sched::broadcast(pool, &self.track, self.budget.get(), f);
         #[cfg(not(feature = "parallel"))]
         {
             let _ = pool;
@@ -1398,10 +1394,6 @@ impl<'p> Exec<'p> {
     /// ([`Refused::Unavailable`]). A serial or budget-one token returns true, because
     /// `broadcast` then runs `f(0)` inline. The answer depends on the calling
     /// thread, so ask it on the thread that will broadcast.
-    ///
-    /// It is the answer of this moment: a worker that another team holds now can be
-    /// refused its mask when it is released, and a broadcast that waits for it then
-    /// returns [`Refused::Unavailable`] after all. So handle the error also after `true`.
     ///
     /// Use it before building an expensive setup that only a broadcast needs,
     /// instead of paying for the setup and then being refused.
@@ -1441,7 +1433,7 @@ impl<'p> Exec<'p> {
             return Some(Refused::CallerInPool);
         }
         // Every worker has to take a job of the broadcast, and one that is owed its
-        // mask takes none.
+        // mask should run nothing.
         if !pool.awake.all_have_their_masks() {
             return Some(Refused::Unavailable);
         }

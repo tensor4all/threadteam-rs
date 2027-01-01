@@ -227,9 +227,19 @@ fn parked_group_heads_keep_a_section_flat() {
             .expect("an idle pool")
     };
     // Members spin far longer than the sections are apart: never parked.
-    let hot = team(u32::MAX);
-    section(&hot);
-    assert!(section(&hot) > 0, "hot members took the flat shape");
+    // A scope with more participants than CPUs is oversubscribed and its spin
+    // budget is throttled to THROTTLED_POLLS (100), so the members park between
+    // sections there and the hot shape only exists when the host has W CPUs.
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if cpus < W {
+        eprintln!(
+            "skipped hot shape: {cpus} CPUs < {W} (an oversubscribed scope throttles the spin)"
+        );
+    } else {
+        let hot = team(u32::MAX);
+        section(&hot);
+        assert!(section(&hot) > 0, "hot members took the flat shape");
+    }
     // Members park almost at once; wait until every member is asleep.
     let cold = team(1);
     section(&cold);

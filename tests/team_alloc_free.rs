@@ -159,6 +159,9 @@ fn team_dispatch_does_not_allocate_after_warm_up() {
             "after park, round {round}"
         );
     }
+    // One thread leads one `Team` at a time.
+    drop(exec);
+    drop(team);
 
     // A team wide enough for the two-level shape: the x86_64-avx512 row prices
     // 12-wide sections in 3 groups, and the members stay hot between the
@@ -195,11 +198,10 @@ fn team_dispatch_does_not_allocate_after_warm_up() {
         }
     }
 
-    // Participant pinning on: minting a root token of a persistent team, running
-    // a root team scope through it (which is where the pin section places the
-    // participants) and dropping the token must not allocate. The leader saves
-    // and restores its mask on its stack, a member saves its mask in its own
-    // slot, and both use `cpu_set_t` values, never a `Vec`.
+    // Participant pinning on: making the team placed the participants, once.
+    // Minting a root token of it, running a root team scope through the token
+    // (which checks the leader's mask) and dropping the token must not
+    // allocate: the check uses a `cpu_set_t` value, never a `Vec`.
     let pool = Pool::builder()
         .threads(4)
         .proc_bind(&[threadteam::ProcBind::Auto])
@@ -288,6 +290,8 @@ fn team_dispatch_does_not_allocate_after_warm_up() {
             "sleeping round {round}"
         );
     }
+    drop(exec);
+    drop(team);
 
     // An exclusive token (#123), minted per call: the inline loop, a phase
     // that fans out, and a team handoff, mint and drop included, allocate

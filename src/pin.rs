@@ -552,6 +552,9 @@ fn place(wide: &CpuMask, home: usize, owner: Owner) -> bool {
 /// is the guard of that temporary pin; `None` means the token's pin is in force,
 /// or the kernel refused.
 pub(crate) fn place_leader(wide: &CpuMask, home: usize, owner: Owner) -> Option<LeaderPin> {
+    if sys::current_cpu() == Some(home) {
+        return None;
+    }
     if owner != NO_OWNER && PLACED.with(|p| p.get()).is_none() {
         let _ = place(wide, home, owner);
         None
@@ -679,6 +682,9 @@ pub(crate) fn home_of(placement: &Placement) -> Home {
 /// there would move it out of the set its caller gave it, so it is refused.
 pub(crate) fn home_pin(home: Home, owner: Owner) -> Option<LeaderPin> {
     let home = home.checked_sub(1)?;
+    if sys::current_cpu() == Some(home) {
+        return None;
+    }
     let here = read_here()?;
     if count(&here) == 1 {
         // Already home: the pin this thread holds is in force, and no
@@ -894,6 +900,14 @@ mod sys {
         n.max(0) as usize
     }
 
+    /// The CPU the calling thread currently runs on (`sched_getcpu`, vDSO on
+    /// x86-64: no system call), or `None` on failure.
+    pub(crate) fn current_cpu() -> Option<usize> {
+        // SAFETY: `sched_getcpu` has no arguments and no preconditions.
+        let cpu = unsafe { libc::sched_getcpu() };
+        usize::try_from(cpu).ok()
+    }
+
     /// Writes the CPUs of the set into `out` in ascending order; returns how
     /// many (at most `out.len()`).
     pub(crate) fn cpus(mask: &CpuMask, out: &mut [u16]) -> usize {
@@ -941,6 +955,10 @@ mod sys {
 
     pub(crate) fn count(_mask: &CpuMask) -> usize {
         0
+    }
+
+    pub(crate) fn current_cpu() -> Option<usize> {
+        None
     }
 
     pub(crate) fn cpus(_mask: &CpuMask, _out: &mut [u16]) -> usize {

@@ -606,12 +606,6 @@ impl Awake {
             .store(Self::REFUSED_SLOT + id, Ordering::SeqCst);
     }
 
-    /// Whether a broadcast of a plain token is under way (tests).
-    #[cfg(all(test, feature = "parallel", target_os = "linux"))]
-    pub(crate) fn is_broadcasting(&self) -> bool {
-        self.broadcasts.load(Ordering::SeqCst) != 0
-    }
-
     /// Whether worker `id` is kept out because it is owed its mask (tests).
     #[cfg(all(test, feature = "parallel"))]
     pub(crate) fn is_owed(&self, id: usize) -> bool {

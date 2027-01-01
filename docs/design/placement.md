@@ -181,9 +181,11 @@ refused with `Refused::ForkChild`, because its slots may share workers with its
 siblings; a call from a worker of the same pool is refused with
 `Refused::CallerInPool`, because the caller would occupy a participant. A
 caller that receives `Refused` takes its barrier-free path. Participants are
-the pool's workers `0..budget`, entered through one Rayon broadcast; a long
-task of another token on one of those workers delays the broadcast but cannot
-deadlock it. `can_broadcast` reports, without consuming the token, whether
+the pool's workers `0..budget`, entered through one Rayon broadcast, which
+waits for every worker of the pool: a long task of another token delays it, and
+so does a team that holds workers, until that team ends. The leader of such a
+team must therefore not make a plain `broadcast`: it would wait for workers that
+it holds itself. `can_broadcast` reports, without consuming the token, whether
 `broadcast` would be accepted on the calling thread at that moment. The rule of the
 token and the thread is one private function for both; whether a worker is kept out
 without its own mask (`OWED`, below) can change between the two calls, so a `broadcast`

@@ -1371,10 +1371,11 @@ fn a_restore_that_fails_while_a_broadcast_starts() {
     }
     let pool = pool(4);
     let awake = &pool.awake;
-    let _end = EndHooks(std::sync::Arc::clone(awake));
     for (step, runs) in [(11, false), (21, true)] {
         let masks = std::sync::Mutex::new(Vec::new());
         let r = std::thread::scope(|s| {
+            // In the scope: a failed wait must free the broadcast before the scope joins it.
+            let _end = EndHooks(std::sync::Arc::clone(awake));
             let call = Exec::new(&pool, 4)
                 .unwrap()
                 .team(|t| {
@@ -1409,7 +1410,6 @@ fn a_restore_that_fails_while_a_broadcast_starts() {
             assert_eq!(r, Err(crate::Refused::Unavailable));
             assert!(masks.is_empty(), "nothing runs");
         }
-        awake.refuse_restore.store(0, Ordering::SeqCst);
         eventually("the worker gets its mask", || !awake.any_owed());
         assert_eq!(participant_masks_of_workers(&pool), vec![set.clone(); 4]);
     }
@@ -1467,9 +1467,11 @@ fn a_waiting_broadcast_runs_when_a_restore_fails() {
                             done.store(true, Ordering::SeqCst);
                             r
                         });
-                        // Past its check, and queued on the reserved workers.
-                        eventually("the broadcast starts", || awake.is_broadcasting());
-                        std::thread::sleep(Duration::from_millis(5));
+                        // The free worker runs its share: the call is past its check, and
+                        // Rayon queues the shares of all workers together.
+                        eventually("the free worker is in the broadcast", || {
+                            arrived.load(Ordering::SeqCst) == 1
+                        });
                         assert!(!done.load(Ordering::SeqCst), "three workers are held");
                         if refuse {
                             awake.refuse_restore.store(set[2] + 1, Ordering::SeqCst);
@@ -1571,15 +1573,20 @@ fn a_waiting_broadcast_leaves_the_free_worker_free() {
     // Another thread, which a failure leaves behind: it hangs then.
     let (send, done) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let pool = pool(4);
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (pool, ran) = (pool(4), AtomicUsize::new(0));
         let r = std::thread::scope(|s| {
             Exec::new(&pool, 4)
                 .unwrap()
                 .team(|_| {
-                    let waiting = s.spawn(|| Exec::new(&pool, 4).unwrap().broadcast(|_| {}));
-                    eventually("the broadcast starts", || pool.awake.is_broadcasting());
-                    // Long enough for the free worker to take its job.
-                    std::thread::sleep(Duration::from_millis(5));
+                    let waiting = s.spawn(|| {
+                        Exec::new(&pool, 4).unwrap().broadcast(|_| {
+                            ran.fetch_add(1, Ordering::SeqCst);
+                        })
+                    });
+                    eventually("the free worker takes its job", || {
+                        ran.load(Ordering::SeqCst) == 1
+                    });
                     Exec::new(&pool, 4).unwrap().fork(4, |_, _| {});
                     waiting
                 })
@@ -1614,9 +1621,10 @@ fn a_lent_member_comes_back_from_a_waiting_broadcast() {
                     returned.store(true, Ordering::SeqCst);
                     r
                 });
-                let awake = &pool.awake;
-                eventually("the broadcast starts", || awake.is_broadcasting());
-                std::thread::sleep(Duration::from_millis(5));
+                // The jobs of the three held workers are queued with it.
+                eventually("the free worker takes its job", || {
+                    ran.load(Ordering::SeqCst) == 1
+                });
                 assert!(!returned.load(Ordering::SeqCst), "three workers are held");
                 team.exec(4).fork(2, |i, mut half| {
                     if i == 0 {

@@ -23,13 +23,14 @@ All notable changes to `threadteam` are recorded here. The format follows
   its token reports no place. Its entries pinned and restored the caller before (#108). A plain one-slot token is still
   pinned to the set (#106).
 - **A refused pin fails `into_team`** with `Refused::PinFailed`, after undoing the others. It was ignored before.
-- **A worker that the system refuses its own mask after a reservation is kept out until it gets it (#154).** It ran Rayon
-  work on the reservation's CPU before. The pool is one worker short meanwhile: team scopes that need it, and
-  an `Exec::broadcast` on a plain token that finds it when it starts, return `Refused::Unavailable`. A team scope that
-  would leave no other worker to serve Rayon is refused also when the restore fails while it opens. The worker still runs
-  the jobs in its own Rayon queue, on the CPU it has, while a broadcast that started before or an `Exec::external` call is
-  under way: its share of that broadcast, or of any `rayon::broadcast` in the callback. Two reservations can hold every
-  worker; when one ends this way, a plain `fork` by the leader of the other waits until the mask is back.
+- **A worker whose affinity-mask restore fails after a reservation is kept out of new teams until the restore succeeds
+  (#154).** It ran Rayon work on the reservation's CPU before. The pool is one worker short meanwhile: team scopes that
+  need it, and an `Exec::broadcast` on a plain token that finds it when it starts, return `Refused::Unavailable`. A team
+  scope that would leave no other worker to serve Rayon is refused also when the restore fails while it opens. The
+  worker still runs the jobs in its own Rayon queue, on the CPU it has, while a broadcast that started before or an
+  `Exec::external` call is under way: its share of that broadcast, or of any `rayon::broadcast` in the callback. Two
+  reservations can hold every worker; when one ends this way, a plain `fork` by the leader of the other waits until the
+  mask is back.
 - **A whole-team scope no longer places the team again**, and an `Exec::proc_bind` clause on a `Team`'s token moves
   nobody. Change the granularity by splitting the budget.
 

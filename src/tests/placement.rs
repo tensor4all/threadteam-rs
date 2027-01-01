@@ -1314,6 +1314,58 @@ fn a_waiting_broadcast_runs_when_a_restore_fails() {
     assert_eq!(participant_masks_of_workers(&pool), vec![set; 4]);
 }
 
+/// threadteam-rs#154: a library that calls `rayon::broadcast` inside `Exec::external` needs
+/// every worker, also one outside the team that the system refuses its own mask. That
+/// worker runs its share on the CPU it has, and stays out.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_rayon_broadcast_in_external_reaches_a_worker_without_its_mask() {
+    use std::sync::atomic::Ordering;
+    let set = own_cpus();
+    if set.len() < 4 {
+        eprintln!("skipped: need at least 4 allowed CPUs");
+        return;
+    }
+    for team_token in [false, true] {
+        let pool = pool(4);
+        let awake = std::sync::Arc::clone(&pool.awake);
+        let _end = EndHooks(std::sync::Arc::clone(&awake));
+        Exec::new(&pool, 4)
+            .unwrap()
+            .team(|t| {
+                t.run(|_, _| {});
+                awake.refuse_restore.store(set[2] + 1, Ordering::SeqCst);
+            })
+            .expect("the workers are free");
+        eventually("the restore fails", || awake.any_owed());
+        // Ends a call that hangs, so that the test can fail.
+        let (send, done) = std::sync::mpsc::channel::<()>();
+        let watch = {
+            let awake = std::sync::Arc::clone(&awake);
+            std::thread::spawn(move || {
+                let hung = done.recv_timeout(Duration::from_secs(10)).is_err();
+                if hung {
+                    awake.refuse_restore.store(0, Ordering::SeqCst);
+                }
+                hung
+            })
+        };
+        let call = |exec: Exec<'_>| exec.external(|_| rayon::broadcast(|_| own_cpus()));
+        let mut masks = if team_token {
+            let team = pool.into_team(3).expect("two workers are free");
+            call(team.exec(3))
+        } else {
+            call(Exec::new(&pool, 4).unwrap())
+        };
+        let _ = send.send(());
+        assert!(!watch.join().unwrap(), "waits for the worker");
+        assert!(awake.any_owed(), "the worker is still out");
+        masks.sort_by_key(Vec::len);
+        let full = set.clone();
+        assert_eq!(masks, [vec![set[2]], full.clone(), full.clone(), full]);
+    }
+}
+
 /// threadteam-rs#154: a plain broadcast that waits for the members of a team does not keep
 /// the one free worker from plain work, which the leader may need before it releases them.
 #[cfg(target_os = "linux")]

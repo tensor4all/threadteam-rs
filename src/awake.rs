@@ -21,8 +21,9 @@
 //! * `OWED`: unreserved, but the system refused to give the thread back the mask it
 //!   had before its reservation. Not claimable and no Rayon jobs: the member only
 //!   tries again, with sleeps, and is `IDLE` once it has its mask. While a plain
-//!   `Exec::broadcast` is under way it also serves the worker's own queue, where its
-//!   job of that broadcast is: nobody else can run it (`sched::broadcast`).
+//!   `Exec::broadcast` or an `Exec::external` is under way it also serves the worker's
+//!   own queue, where its job of that broadcast, or of a `rayon::broadcast` in the
+//!   callback, is: nobody else can run it (`sched::broadcast`).
 //!
 //! A leader publishes a [`Section`] (a stack object) by writing its address
 //! and an argument into the member's slot and bumping `gen`; the member runs
@@ -331,7 +332,8 @@ pub(crate) struct Awake {
     pub(crate) pin_skips: AtomicU64,
     /// Workers in the state `OWED`, or about to enter it.
     owed: AtomicUsize,
-    /// Broadcasts of plain tokens under way ([`Self::broadcasting`]).
+    /// Broadcasts of plain tokens, and `Exec::external` calls, under way
+    /// ([`Self::broadcasting`]).
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
     broadcasts: AtomicUsize,
     /// The CPU plus one of a placement whose end its member reports as refused; from
@@ -581,8 +583,10 @@ impl Awake {
         self.owed.load(Ordering::SeqCst) != 0
     }
 
+    /// The flag of a slot in `refuse_restore`: the top bit, which no CPU number and no
+    /// slot reaches, on a target of any width.
     #[cfg(test)]
-    const REFUSED_SLOT: usize = 1 << 32;
+    const REFUSED_SLOT: usize = 1 << (usize::BITS - 1);
 
     /// Refuses every restore of the member in slot `id`, until `refuse_restore` is 0
     /// (tests).
@@ -606,9 +610,9 @@ impl Awake {
             .is_some_and(|s| s.state.load(Ordering::Acquire) == OWED)
     }
 
-    /// Announces a broadcast of a plain token until the guard drops: a worker that is
-    /// owed its mask looks at its own queue meanwhile, or the broadcast would wait for
-    /// it (`sched::broadcast`).
+    /// Announces a broadcast of a plain token, or foreign code that may make one
+    /// (`Exec::external`), until the guard drops: a worker that is owed its mask looks at
+    /// its own queue meanwhile, or the broadcast would wait for it (`sched::broadcast`).
     #[cfg(feature = "parallel")]
     pub(crate) fn broadcasting(&self) -> impl Drop + '_ {
         struct Ended<'a>(&'a AtomicUsize);
@@ -1330,8 +1334,9 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
                     && matches!(rayon::yield_local(), Some(rayon::Yield::Executed))
                 {
                     // Ran its share of a broadcast that was queued before this state
-                    // (`sched::broadcast`), or another job of this worker's own queue, on
-                    // the mask it has. Look again at once: there may be more.
+                    // (`sched::broadcast`) or made inside `Exec::external`, or another job
+                    // of this worker's own queue, on the mask it has. Look again at once:
+                    // there may be more.
                 } else {
                     std::thread::sleep(retry);
                     retry = (retry * 2).min(NAP * 64);

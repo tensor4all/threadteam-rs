@@ -27,7 +27,7 @@ All notable changes to `threadteam` are recorded here. The format follows
   work on the reservation's CPU before. The pool is one worker short meanwhile: team scopes that need it and every
   `Exec::broadcast` on a plain token return `Refused::Unavailable`. A team scope that would leave no other worker to
   serve Rayon is refused also when the restore fails while it opens. A broadcast that already waits for the worker at
-  that moment runs, with that worker's share on the CPU it has.
+  that moment runs, with that worker's share on the CPU it has; so does a `rayon::broadcast` inside `Exec::external`.
 - **A whole-team scope no longer places the team again**, and an `Exec::proc_bind` clause on a `Team`'s token moves
   nobody. Change the granularity by splitting the budget.
 

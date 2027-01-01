@@ -947,12 +947,16 @@ How it works:
     is the one way to reach the job, and Rayon takes from it whatever is there: a job that
     this worker had queued for itself before its reservation, and that no other worker has
     stolen, or its share of a `rayon::broadcast`, runs there too.
+  * *`Exec::external`* counts as such a `broadcast` for the whole call, on a plain token
+    and on a `Team`'s: a `rayon::broadcast` in the callback needs every worker too, and no
+    check of ours comes before it. Its share on an `OWED` worker runs on the mask that
+    worker has.
 
-    Refusing the whole call instead was tried and dropped (2027-01-01): the participants
-    must then meet before the first share, and one that waits there is lost to everybody
-    else. A lent member did not come back to its team, and the one free worker did not
-    serve the plain `fork` of a team's leader, while the meeting waited for members that
-    only that team could release. Both hung, with no mask refused at all.
+  Refusing the whole `broadcast` instead was tried and dropped (2027-01-01): the participants
+  must then meet before the first share, and one that waits there is lost to everybody
+  else. A lent member did not come back to its team, and the one free worker did not
+  serve the plain `fork` of a team's leader, while the meeting waited for members that
+  only that team could release. Both hung, with no mask refused at all.
 
   A worker that was claimed again before
   it tried finds out in the opening section, and then the scope returns

@@ -1479,7 +1479,8 @@ impl<'p> Exec<'p> {
     /// exception: when the system refuses a thread its own mask, the thread serves the
     /// foreign work on the one CPU it has. It is not withheld, because a
     /// `rayon::broadcast` inside `f` needs every worker and would never return without
-    /// it. Both are back on their CPUs before they do team work again, also when `f` unwinds (two
+    /// it. For the same reason a worker outside the team that is refused its own mask
+    /// runs its share of such a broadcast there. Both are back on their CPUs before they do team work again, also when `f` unwinds (two
     /// `sched_setaffinity` per lent member and call, on that member), and whatever
     /// `f` did to their affinity. A member that the system does not let back runs no
     /// team work: this call panics when that member is the calling thread, else the
@@ -1503,6 +1504,9 @@ impl<'p> Exec<'p> {
             if self.budget.get() > 1 {
                 let width = self.budget;
                 let _released = self.track.release();
+                // `f` may call `rayon::broadcast`, which needs every worker, also one
+                // that is owed its mask.
+                let _under_way = pool.awake.broadcasting();
                 // A team token lends its reserved members to the pool for the
                 // call: the library's Rayon work runs on them as well.
                 // Lending members is this root's parallel use.

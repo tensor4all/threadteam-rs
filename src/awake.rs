@@ -1247,7 +1247,9 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
             RESERVED if slot.lent.load(Ordering::Acquire) => {
                 if !was_lent {
                     was_lent = true;
-                    // The thread serves the pool's jobs now: undo our pin first.
+                    // The thread serves the pool's jobs now: undo our pin first. When
+                    // the system refuses that, it serves them on its one CPU: without
+                    // it a `rayon::broadcast` in the callback would never return.
                     slot.saved.lend();
                     trace!(aw, Some(id), LentBegin);
                 }

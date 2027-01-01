@@ -112,7 +112,7 @@ pub enum Refused {
     /// example): the worker runs nothing until that succeeds, which it keeps trying,
     /// and the pool is one worker short meanwhile. An
     /// [`Exec::broadcast`](crate::Exec::broadcast) on a plain token, which needs every
-    /// worker, returns this too.
+    /// worker, returns this too, also when that happens to a worker it already waits for.
     #[error("the team members could not all be reserved without waiting for a running Rayon job")]
     Unavailable,
     /// [`Team::try_exec`](crate::Team::try_exec): another thread holds the

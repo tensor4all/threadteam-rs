@@ -1292,18 +1292,23 @@ impl<'p> Exec<'p> {
     ///   share workers with siblings. Roots from [`Exec::new`], and their
     ///   `reborrow`s and `limit`s, stay eligible.
     ///
-    /// Callers must handle `Refused` by falling back to a barrier-free path.
     /// * [`Refused::CallerInPool`]: the calling thread is a worker of the
     ///   token's pool and would occupy a slot.
     /// * [`Refused::Unavailable`]: a worker of the pool is kept out because the system
     ///   refuses to give it back its own affinity mask; a plain token needs them all.
+    ///   This can also happen to a participant while the broadcast waits for it, when
+    ///   another team holds that worker and then releases it.
+    ///
+    /// Callers must handle `Refused` by falling back to a barrier-free path.
     ///
     /// # Guarantee and limits
     ///
     /// Concurrent broadcasts on one pool are queued on every worker in the same
     /// order, so two of them cannot each hold half the workers. The participants
     /// are the pool's workers `0..budget`; if unrelated tasks that never finish
-    /// occupy those workers, the broadcast waits for them. Keep barrier kernels on a pool whose workers are not held
+    /// occupy those workers, the broadcast waits for them. On a plain token no
+    /// participant starts `f` before all of them have arrived, so those that are there
+    /// wait too. Keep barrier kernels on a pool whose workers are not held
     /// by blocking work of another token.
     ///
     /// On a plain token with budget above one, `broadcast` keeps Rayon's
@@ -1394,6 +1399,10 @@ impl<'p> Exec<'p> {
     /// `broadcast` then runs `f(0)` inline. The answer depends on the calling
     /// thread, so ask it on the thread that will broadcast.
     ///
+    /// It is the answer of this moment: a worker that another team holds now can be
+    /// refused its mask when it is released, and a broadcast that waits for it then
+    /// returns [`Refused::Unavailable`] after all. So handle the error also after `true`.
+    ///
     /// Use it before building an expensive setup that only a broadcast needs,
     /// instead of paying for the setup and then being refused.
     ///
@@ -1474,8 +1483,11 @@ impl<'p> Exec<'p> {
     /// own affinity mask and serves the pool's jobs until the call returns. The
     /// calling thread does the same when it is itself a pinned participant of
     /// this pool (for example a member that leads a [`fork`](Exec::fork) child),
-    /// so the foreign work never keeps a team's single-CPU placement. Both are back
-    /// on their CPUs before they do team work again, also when `f` unwinds (two
+    /// so the foreign work does not keep a team's single-CPU placement, with one
+    /// exception: when the system refuses a thread its own mask, the thread serves the
+    /// foreign work on the one CPU it has. It is not withheld, because a
+    /// `rayon::broadcast` inside `f` needs every worker and would never return without
+    /// it. Both are back on their CPUs before they do team work again, also when `f` unwinds (two
     /// `sched_setaffinity` per lent member and call, on that member), and whatever
     /// `f` did to their affinity. A member that the system does not let back runs no
     /// team work: this call panics when that member is the calling thread, else the

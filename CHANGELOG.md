@@ -25,7 +25,10 @@ All notable changes to `threadteam` are recorded here. The format follows
 - **A refused pin fails `into_team`** with `Refused::PinFailed`, after undoing the others. It was ignored before.
 - **A worker that the system refuses its own mask after a reservation runs nothing until it gets it (#154).** It ran Rayon
   work on the reservation's CPU before. The pool is one worker short meanwhile: team scopes that need it and every
-  `Exec::broadcast` on a plain token return `Refused::Unavailable`.
+  `Exec::broadcast` on a plain token return `Refused::Unavailable`. That includes a broadcast that already waits for
+  the worker when the restore fails, and a team scope that would leave no other worker to serve Rayon.
+- **The participants of a plain token's `Exec::broadcast` start together (#154):** none runs its share before all have
+  arrived, so the call can still be refused as a whole.
 - **A whole-team scope no longer places the team again**, and an `Exec::proc_bind` clause on a `Team`'s token moves
   nobody. Change the granularity by splitting the budget.
 

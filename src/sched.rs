@@ -296,7 +296,10 @@ pub(crate) fn broadcast(
     f: impl Fn(usize) + Sync,
 ) -> bool {
     let awake = &*pool.awake;
-    let polls = awake.spin_budget(crate::pin::oversubscribed(budget));
+    // The short spin whatever the width: the worker that is missing may be held by another
+    // team, or need the CPU that a spinning one is on (the caller and the workers together
+    // can outnumber the CPUs, and the full budget is milliseconds).
+    let polls = awake.spin_budget(true);
     let meeting = crate::park::Barrier::new(budget);
     let refused = crate::sync::AtomicBool::new(false);
     let _under_way = awake.broadcasting();
@@ -318,7 +321,7 @@ pub(crate) fn broadcast(
             sync.wake();
             return;
         }
-        let mut waiter = Waiter::new(crate::awake::throttle(polls));
+        let mut waiter = Waiter::new(polls);
         let all_here = meeting.arrive(&refused, Some(sync), &mut waiter);
         if waiter.slept() {
             awake.waits.barrier_sleeps.fetch_add(1, Ordering::Relaxed);

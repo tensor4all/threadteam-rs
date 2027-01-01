@@ -183,10 +183,13 @@ siblings; a call from a worker of the same pool is refused with
 caller that receives `Refused` takes its barrier-free path. Participants are
 the pool's workers `0..budget`, entered through one Rayon broadcast; a long
 task of another token on one of those workers delays the broadcast but cannot
-deadlock it. `can_broadcast` reports, without consuming the token, whether
-`broadcast` would be accepted on the calling thread: both go through one private
-refusal rule, so they cannot disagree. A kernel asks it before building a setup
-that only a broadcast needs.
+deadlock it. The participants meet before the first of them runs its share, so the
+broadcast can still be refused as a whole when one of them turns out to be unable to
+run ("A worker that is refused its own mask", below). `can_broadcast` reports, without
+consuming the token, whether `broadcast` would be accepted on the calling thread: both
+go through one private refusal rule, so they agree at that moment. Only a restore that
+fails afterwards, on a worker the broadcast waits for, makes it refuse after a `true`.
+A kernel asks it before building a setup that only a broadcast needs.
 
 The pool starts its workers through Rayon's `spawn_handler` with
 `std::thread::Builder` (same name and stack size) and keeps the join handles.
@@ -931,7 +934,23 @@ How it works:
   to 3.2 ms and is `IDLE` once it has its mask. Meanwhile the pool is one worker
   short: an acquisition counts the worker as taken and leaves one other free, as it
   does without it, and a plain `broadcast`, which needs every worker, returns
-  `Refused::Unavailable` instead of waiting. A worker that was claimed again before
+  `Refused::Unavailable` instead of waiting. A restore can fail after either has looked:
+  * *Acquisition* looks again once it has reserved its members, before the scope opens.
+    One of the workers it leaves must be able to serve Rayon; a released one that has not
+    come to its restore yet is waited for, at most the acquisition timeout. If none is
+    left, the members are released and the scope is `Refused::Unavailable`. A worker that
+    another reservation holds at that moment counts as free, as it always did: two
+    reservations can take all workers between them, and one that is refused its mask when
+    the other reservation ends is missing from then on.
+  * *A plain `broadcast`* may be queued already on a worker that another team holds. While
+    one is under way, an `OWED` worker serves its own Rayon queue (`rayon::yield_local`).
+    Its job of the broadcast runs no share: it cancels the meeting of the participants,
+    none of which has started, and the call returns `Refused::Unavailable`. That queue is
+    the one way to reach the job, and Rayon takes from it whatever is there: a job that
+    this worker had queued for itself before its reservation, and that no other worker has
+    stolen, or its share of a `rayon::broadcast`, runs on the mask the worker has.
+
+  A worker that was claimed again before
   it tried finds out in the opening section, and then the scope returns
   `Refused::Unavailable` (`into_team`: `PinFailed`) before any user code runs. A
   pool dropped in that state ends its threads instead of caching them.
@@ -977,7 +996,10 @@ How it works:
   places no leader, so it is still paced by its mask.
 * **Lending is the exception.** `Exec::external` lends the token's members to
   the pool for the call; each restores its own mask before it serves Rayon
-  work, and pins itself again before it does team work.
+  work, and pins itself again before it does team work. A member whose mask the system
+  refuses to widen is lent all the same and serves Rayon on its one CPU: a
+  `rayon::broadcast` inside the callback needs every worker, and would never return if
+  this one were withheld.
 
 #### A `Team`'s leader
 

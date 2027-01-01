@@ -771,6 +771,50 @@ fn a_rolled_back_pool_is_reusable_at_once() {
     assert_eq!(participant_masks_of_workers(&pool), vec![set; 4]);
 }
 
+/// threadteam-rs#154: a team of one pins nobody, also under an explicit CPU set: making
+/// it, its entries and its release write no affinity. A one-slot token of a placed
+/// team writes none either.
+#[cfg(target_os = "linux")]
+#[test]
+fn one_slot_tokens_of_a_team_write_no_affinity() {
+    let set = own_cpus();
+    if set.len() < 3 {
+        eprintln!("skipped: need at least 3 allowed CPUs");
+        return;
+    }
+    let cpus = [crate::CoreId::new(set[1]), crate::CoreId::new(set[2])];
+    let on_set = || Pool::builder().cpus(&cpus).build().unwrap();
+    let entries = |team: &mut crate::Team| {
+        for _ in 0..10 {
+            team.exec(1).fork(1, |_, _| {});
+            team.exec_mut(1).for_ranges(4, NonZeroUsize::MIN, |_| {});
+            team.exec(1).external(|_| {});
+            team.exec_mut(1).team(|t| t.run(|_, _| {})).unwrap();
+        }
+    };
+    let pool = on_set();
+    let before = crate::pin::affinity_writes();
+    let mut one = pool.into_team(1).unwrap();
+    entries(&mut one);
+    let pool = one.into_pool();
+    assert_eq!(crate::pin::affinity_writes(), before);
+    // A plain one-slot token is still pinned to the set, and back (#106).
+    Exec::new(&pool, 1).unwrap().fork(1, |_, _| {});
+    assert_eq!(crate::pin::affinity_writes(), before + 2);
+    drop(pool);
+
+    let mut team = Pool::builder()
+        .cpus(&cpus)
+        .acquire_timeout(Duration::from_secs(10))
+        .build()
+        .unwrap()
+        .into_team(2)
+        .unwrap();
+    let placed = crate::pin::affinity_writes();
+    entries(&mut team);
+    assert_eq!(crate::pin::affinity_writes(), placed);
+}
+
 /// The rendezvous that opens a scope which places nobody undoes a pin its members
 /// still have: a worker can be claimed again before it noticed the end of its
 /// previous, pinned reservation. (That race is rare, so the section is run on

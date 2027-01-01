@@ -83,7 +83,11 @@ fn layouts(threads: usize) -> Vec<Vec<usize>> {
     vec![
         vec![unit; 4],
         vec![2 * unit; 2],
-        vec![2 * unit, unit, unit],
+        if unit > 1 {
+            vec![2 * unit, unit, unit / 2, unit / 2]
+        } else {
+            vec![2, 1, 1]
+        },
         vec![threads],
     ]
 }

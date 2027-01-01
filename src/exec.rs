@@ -800,24 +800,17 @@ impl<'p> Exec<'p> {
     /// the CPU the region's map names until the guard drops, which gives its own
     /// mask back. `None` without a set, for a child (it selects what its parent
     /// placed), for a wider region, or when the leader's mask holds none of the
-    /// set.
+    /// set. `None` too for a token of a [`Team`](crate::Team): nothing but making
+    /// the team pins anybody, and a team of one pins nobody (threadteam-rs#154).
     fn inline_pin(&self) -> Option<crate::pin::LeaderPin> {
         let pool = self.pool?;
-        if self.budget.get() != 1 || self.child || self.origin.is_some() {
+        if self.budget.get() != 1 || self.child || self.origin.is_some() || self.team.is_some() {
             return None;
         }
         if !pool.awake.placer.has_cpus() {
             return None;
         }
-        // A prefix of a placed team's map reports places but carries no pin,
-        // so a `Team` token reads the CPU from the team's recorded placement,
-        // whose first participant it is.
-        let placed = self.team.and_then(|t| t.placement).and_then(|h| h.map());
-        let resolved = match placed {
-            Some(placed) => placed,
-            None => Arc::clone(self.resolved()),
-        };
-        match resolved.pin() {
+        match self.resolved().pin() {
             Pin::Cpus(cpus) => crate::pin::inline_pin(usize::from(*cpus.first()?)),
             _ => None,
         }
@@ -840,14 +833,12 @@ impl<'p> Exec<'p> {
         }
         if let Some(home) = self.team.and_then(|t| t.placement) {
             // A `Team` token: the participants are where the team put them when it
-            // was made. A single participant of a team that placed nobody (a team
-            // of one) under an explicit CPU set is placed like a plain token's,
-            // below.
-            match home.map() {
-                Some(placed) => return placer.prefix(&placed, width),
-                None if width >= 2 || !placer.has_cpus() => return placer.unknown(width),
-                None => {}
-            }
+            // was made. A team that placed nobody (a team of one is one) does not
+            // know where they are.
+            return match home.map() {
+                Some(placed) => placer.prefix(&placed, width),
+                None => placer.unknown(width),
+            };
         }
         let bind = self.proc_bind.unwrap_or_else(|| placer.bind(0));
         if bind == ProcBind::Unpinned || (width < 2 && !placer.has_cpus()) {
@@ -1496,8 +1487,10 @@ impl<'p> Exec<'p> {
                 // pool (the member that leads a `fork` child, or a token used
                 // from inside a share): it restores its own mask before it
                 // serves foreign work, as a lent member does.
-                let _unpinned = sched::unpin_worker(pool);
-                return sched::enter(pool, &self.track, move || f(width));
+                let unpinned = sched::unpin_worker(pool);
+                let out = sched::enter(pool, &self.track, move || f(width));
+                unpinned.repin();
+                return out;
             }
         }
         let _pin = self.inline_pin();
@@ -1652,13 +1645,6 @@ impl<'p> Exec<'p> {
             let _ = team.map.lock().set(Arc::clone(self.resolved()));
             let _home = if team.size().get() > 1 {
                 crate::pin::home_pin(placement_home(t), t.owner)
-            } else {
-                None
-            };
-            // One participant under an explicit set runs inline on the CPU its
-            // map names (the map is read above, before the pin).
-            let _inline = if team.size().get() == 1 {
-                self.inline_pin()
             } else {
                 None
             };

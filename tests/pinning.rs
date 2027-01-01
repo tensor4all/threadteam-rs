@@ -537,7 +537,11 @@ fn every_layout_of_the_budget_runs_on_the_same_placement() {
     let layouts = [
         vec![unit; 4],
         vec![2 * unit; 2],
-        vec![2 * unit, unit, unit],
+        if unit > 1 {
+            vec![2 * unit, unit, unit / 2, unit / 2]
+        } else {
+            vec![2, 1, 1]
+        },
         vec![width],
     ];
     let pool = builder(width, true).build().unwrap();

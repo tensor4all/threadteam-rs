@@ -7,7 +7,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Barrier, Mutex};
 use std::time::{Duration, Instant};
-use threadteam::{Exec, Pool, Refused, WaitOverride};
+use threadteam::{Exec, Pool, ProcBind, Refused, WaitOverride};
 
 fn watchdog() -> impl Drop {
     struct Stop(std::sync::mpsc::Sender<()>);
@@ -151,17 +151,31 @@ fn members_park_after_the_spin_but_stay_reserved_and_wake_on_dispatch() {
     assert_eq!(hits.load(Ordering::Relaxed), 8);
 }
 
-/// threadteam-rs#154: a thread leads one team at a time. The refusal hands the
-/// pool back unchanged, holds for a team that is not pinned too, and ends with the
-/// first team; another thread may lead a team of its own meanwhile.
+/// threadteam-rs#154: a thread leads one team with workers at a time, pinned or
+/// not (the workers would inherit the leader's one CPU). The refusal hands the pool
+/// back unchanged and ends with the first team; another thread may lead a team of
+/// its own meanwhile.
 #[test]
 fn a_second_team_on_a_leading_thread_is_refused() {
     let _w = watchdog();
-    for width in [4, 1] {
-        let first = pool(4, Duration::ZERO).into_team(width).unwrap();
-        let err = pool(2, Duration::ZERO)
-            .into_team(2)
-            .expect_err("this thread leads a team");
+    let unpinned = || {
+        Pool::builder()
+            .threads(2)
+            .proc_bind(&[ProcBind::Unpinned])
+            .acquire_timeout(Duration::from_secs(10))
+            .build()
+            .unwrap()
+    };
+    let pinned = || pool(2, Duration::ZERO);
+    // (the first team, the refused one): pinned or not, in every combination.
+    for (first, refused) in [
+        (pinned(), pinned()),
+        (pinned(), unpinned()),
+        (unpinned(), pinned()),
+        (unpinned(), unpinned()),
+    ] {
+        let first = first.into_team(2).unwrap();
+        let err = refused.into_team(2).expect_err("this thread leads a team");
         assert_eq!(err.reason(), Refused::AlreadyLeads);
         assert!(err.to_string().contains("already leads a team"));
         let second = err.into_pool();
@@ -186,6 +200,39 @@ fn a_second_team_on_a_leading_thread_is_refused() {
         panic!("unwinds through the team");
     }));
     assert!(r.is_err());
+    assert!(pool(2, Duration::ZERO).into_team(2).is_ok());
+}
+
+/// Owner decision on threadteam-rs#154: a team of one has no worker and pins nobody,
+/// so it may be made on a leading thread, and does not count as a team that leads.
+#[test]
+fn a_team_of_one_stands_next_to_another_team() {
+    let _w = watchdog();
+    let one = || pool(4, Duration::ZERO).into_team(1);
+    let sum = |team: &threadteam::Team| {
+        let hits = AtomicUsize::new(0);
+        let width = team.size().get();
+        team.exec(width).fork(8, |_, _| {
+            hits.fetch_add(1, Ordering::Relaxed);
+        });
+        hits.into_inner()
+    };
+    // Before the team with workers, next to it, and next to each other.
+    let before = one().expect("a free thread");
+    let team = pool(2, Duration::ZERO)
+        .into_team(2)
+        .expect("a team of one leads nobody");
+    let after = one().expect("a team of one is allowed here");
+    for t in [&before, &team, &after] {
+        assert_eq!(sum(t), 8);
+    }
+    // Releasing a team of one ends nothing of the other team's.
+    drop(before);
+    drop(after);
+    let err = pool(2, Duration::ZERO).into_team(2).unwrap_err();
+    assert_eq!(err.reason(), Refused::AlreadyLeads);
+    assert_eq!(sum(&team), 8);
+    drop(team);
     assert!(pool(2, Duration::ZERO).into_team(2).is_ok());
 }
 

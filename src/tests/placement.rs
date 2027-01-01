@@ -736,6 +736,206 @@ fn a_refused_pin_rolls_the_team_back() {
     assert_eq!(masks_in(team.exec(3)), want);
 }
 
+/// threadteam-rs#154: after a refused creation every member has its own mask back
+/// before the pool is handed back, so a reservation that claims the workers at once
+/// (no broadcast between) finds none of them pinned.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_rolled_back_pool_is_reusable_at_once() {
+    let set = own_cpus();
+    if set.len() < 4 {
+        eprintln!("skipped: need at least 4 allowed CPUs");
+        return;
+    }
+    let want: Vec<Vec<usize>> = set[..4].iter().map(|&c| vec![c]).collect();
+    let refuse = |pool: &Pool, cpu: usize| {
+        pool.awake
+            .refuse_pin
+            .store(cpu, std::sync::atomic::Ordering::Relaxed);
+    };
+    let mut pool = pool(4);
+    for round in 0..200 {
+        refuse(&pool, set[1 + round % 3] + 1);
+        pool = pool.into_team(4).expect_err("refused").into_pool();
+        assert_eq!(pool.awake.owed_masks(), 0, "round {round}: a pin is left");
+        refuse(&pool, 0);
+        if round % 2 == 0 {
+            let team = pool.into_team(4).expect("the workers are free");
+            assert_eq!(masks_in(team.exec(4)), want, "round {round}");
+            pool = team.into_pool();
+        } else {
+            let exec = Exec::new(&pool, 4).unwrap().proc_bind(ProcBind::Unpinned);
+            assert_eq!(masks_in(exec), vec![set.clone(); 4], "round {round}");
+        }
+    }
+    assert_eq!(participant_masks_of_workers(&pool), vec![set; 4]);
+}
+
+/// threadteam-rs#154: what foreign code does to a lent member's affinity ends with
+/// the call. The member is back on its CPU before team work, and the release gives
+/// it the mask it had before the reservation, not the one the callback left.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_callback_that_changes_affinity_loses_neither_the_pin_nor_the_mask() {
+    let set = own_cpus();
+    if set.len() < 4 {
+        eprintln!("skipped: need at least 4 allowed CPUs");
+        return;
+    }
+    let team = pool(4).into_team(4).expect("an idle pool");
+    let want: Vec<Vec<usize>> = set[..4].iter().map(|&c| vec![c]).collect();
+    let stray = [set[0], set[3]];
+    let members = team.reservation_ids().to_vec();
+    for unwinds in [false, true] {
+        // The member that leads a `fork` child calls foreign code itself.
+        let back = std::sync::Mutex::new(Vec::new());
+        team.exec(4).fork(2, |k, mut child| {
+            if k == 1 {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    child.reborrow().external(|_| {
+                        assert!(set_own_cpus(&stray));
+                        assert!(!unwinds, "boom");
+                    })
+                }));
+                assert_eq!(r.is_err(), unwinds);
+                back.lock().unwrap().push(own_cpus());
+            }
+        });
+        assert_eq!(back.into_inner().unwrap(), [vec![set[2]]], "{unwinds}");
+        // The lent members run the foreign library's jobs.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            team.exec(4).external(|_| {
+                // Members only: the pool's spare worker has no placement to lose.
+                rayon::broadcast(|ctx| {
+                    if members.contains(&ctx.index()) {
+                        assert!(set_own_cpus(&stray));
+                    }
+                });
+                assert!(!unwinds, "boom");
+            })
+        }));
+        assert_eq!(r.is_err(), unwinds);
+        assert_eq!(masks_in(team.exec(4)), want, "{unwinds}");
+    }
+    assert_eq!(own_cpus(), set[..1], "the leader was not touched");
+    let pool = team.into_pool();
+    assert_eq!(participant_masks_of_workers(&pool), vec![set; 4]);
+}
+
+/// threadteam-rs#154: a member that the system does not let back on its CPU runs no
+/// team work. Its share panics on the leader instead, until a retry succeeds.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_member_that_cannot_return_to_its_cpu_runs_no_team_work() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let set = own_cpus();
+    if set.len() < 4 {
+        eprintln!("skipped: need at least 4 allowed CPUs");
+        return;
+    }
+    let caught = |f: &mut dyn FnMut()| {
+        let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).expect_err("refused");
+        *p.downcast::<String>().expect("a message")
+    };
+    let want: Vec<Vec<usize>> = set[..4].iter().map(|&c| vec![c]).collect();
+    let team = pool(4).into_team(4).expect("an idle pool");
+    let refuse = |cpu: usize| team.pool().awake.refuse_pin.store(cpu, Ordering::Relaxed);
+    let ran = AtomicUsize::new(0);
+    for by_member in [true, false] {
+        refuse(set[2] + 1);
+        if by_member {
+            // Participant 2 leads child 1, calls out, and cannot come back.
+            let msg = caught(&mut || {
+                team.exec(4).fork(2, |k, mut child| {
+                    if k == 1 {
+                        child.reborrow().external(|_| {});
+                        ran.fetch_add(100, Ordering::Relaxed);
+                    }
+                });
+            });
+            assert_eq!(msg, crate::pin::REBIND_REFUSED);
+        } else {
+            team.exec(4)
+                .external(|_| std::thread::sleep(Duration::from_millis(20)));
+        }
+        for _ in 0..2 {
+            let msg = caught(&mut || {
+                team.exec(4).fork(4, |k, _| {
+                    assert_ne!(k, 2, "the displaced member ran its share");
+                    ran.fetch_add(1, Ordering::Relaxed);
+                });
+            });
+            assert_eq!(msg, crate::pin::REBIND_REFUSED);
+        }
+        assert_eq!(ran.swap(0, Ordering::Relaxed), 6, "the others ran theirs");
+        refuse(0);
+        assert_eq!(masks_in(team.exec(4)), want, "the next section retries");
+    }
+    // Released while a member is still away.
+    refuse(set[2] + 1);
+    team.exec(4)
+        .external(|_| std::thread::sleep(Duration::from_millis(20)));
+    let pool = team.into_pool();
+    assert_eq!(participant_masks_of_workers(&pool), vec![set; 4]);
+}
+
+/// threadteam-rs#154: the budget is split four ways in turn, `[8, 4, 2, 2]` at 16
+/// participants among them. Every participant reads its mask and its own count of
+/// affinity writes in every layout: the masks are right and the count never moves.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cycle_of_layouts_writes_no_affinity_on_any_participant() {
+    let set = own_cpus();
+    let Some(width) = [16, 8, 4].into_iter().find(|&w| w <= set.len()) else {
+        eprintln!("skipped: need at least 4 allowed CPUs");
+        return;
+    };
+    eprintln!("width {width}");
+    let unit = width / 4;
+    let mixed = if unit > 1 {
+        vec![2 * unit, unit, unit / 2, unit / 2]
+    } else {
+        vec![2, 1, 1]
+    };
+    let layouts = [vec![unit; 4], vec![2 * unit; 2], mixed, vec![width]];
+    let team = pool(width).into_team(width).expect("an idle pool");
+    let writes = || {
+        let seen = std::sync::Mutex::new(vec![0; width]);
+        team.exec(width)
+            .broadcast(|i| seen.lock().unwrap()[i] = crate::pin::affinity_writes())
+            .unwrap();
+        seen.into_inner().unwrap()
+    };
+    let before = writes();
+    assert!(before.iter().all(|&n| n > 0), "the counter sees the pins");
+    for round in 0..25 {
+        for layout in &layouts {
+            for scope in [false, true] {
+                let seen = std::sync::Mutex::new(Vec::new());
+                let starts: Vec<usize> = (0..layout.len())
+                    .map(|g| layout[..g].iter().sum())
+                    .collect();
+                team.exec(width)
+                    .fork_sized(layout, |g, mut group| {
+                        let note =
+                            |i: usize| seen.lock().unwrap().push((starts[g] + i, own_cpus()));
+                        if scope {
+                            group.team(|t| t.run(|i, _| note(i))).unwrap();
+                        } else {
+                            group.broadcast(note).unwrap();
+                        }
+                    })
+                    .unwrap();
+                let mut seen = seen.into_inner().unwrap();
+                seen.sort();
+                let want: Vec<_> = (0..width).map(|k| (k, vec![set[k]])).collect();
+                assert_eq!(seen, want, "round {round}, layout {layout:?}");
+            }
+        }
+    }
+    assert_eq!(writes(), before, "affinity writes per participant");
+}
+
 /// The masks of a pool's workers outside any team.
 #[cfg(target_os = "linux")]
 fn participant_masks_of_workers(pool: &Pool) -> Vec<Vec<usize>> {

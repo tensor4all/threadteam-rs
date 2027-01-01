@@ -526,8 +526,9 @@ fn place(wide: &CpuMask, home: usize, owner: Owner) -> bool {
 }
 
 /// Whether the calling thread leads a team already: a live [`Team`](crate::Team)
-/// it created ([`Leads`]), or a root scope that placed it. A `Team` outlives the
-/// scope it is made in, so neither may be replaced by a second `Team`.
+/// with workers that it created ([`Leads::claim`]), or a root scope that placed
+/// it. A `Team` outlives the scope it is made in, so neither may be replaced by a
+/// second `Team`.
 pub(crate) fn leads_here() -> bool {
     LEADS.with(core::cell::Cell::get) || PLACED.with(|p| p.get()).is_some()
 }
@@ -541,6 +542,8 @@ pub(crate) fn leads_here() -> bool {
 /// on the thread that was bound.
 pub(crate) struct Leads {
     owner: Owner,
+    /// This value set the thread's mark (`false` for a team of one).
+    marked: bool,
     /// The record is in this thread's `PLACED`.
     _thread_bound: core::marker::PhantomData<*const ()>,
 }
@@ -555,8 +558,19 @@ impl Leads {
         LEADS.with(|l| l.set(true));
         Some(Leads {
             owner: next_owner(),
+            marked: true,
             _thread_bound: core::marker::PhantomData,
         })
+    }
+
+    /// The leader of a team of one: it has no worker and is pinned nowhere, so it
+    /// neither marks the thread nor minds that the thread leads another team.
+    pub(crate) fn alone() -> Leads {
+        Leads {
+            owner: NO_OWNER,
+            marked: false,
+            _thread_bound: core::marker::PhantomData,
+        }
     }
 
     /// The owner this team's leader pin is recorded under.
@@ -581,6 +595,9 @@ impl Leads {
     /// Gives the calling thread its set `S` back. Nothing happens when it is not
     /// bound.
     pub(crate) fn unbind(&self) {
+        if !self.marked {
+            return;
+        }
         let Some(placed) = PLACED.with(|p| p.get()) else {
             return;
         };
@@ -597,9 +614,28 @@ impl Leads {
 impl Drop for Leads {
     fn drop(&mut self) {
         self.unbind();
-        LEADS.with(|l| l.set(false));
+        if self.marked {
+            LEADS.with(|l| l.set(false));
+        }
     }
 }
+
+#[cfg(test)]
+std::thread_local! {
+    static AFFINITY_WRITES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// How many times the calling thread has set its affinity through this crate
+/// (tests). Every thread counts its own, so tests that run at once do not mix.
+#[cfg(all(test, feature = "parallel", target_os = "linux"))]
+pub(crate) fn affinity_writes() -> usize {
+    AFFINITY_WRITES.with(core::cell::Cell::get)
+}
+
+/// The panic of a member that cannot return to its CPU ([`SavedMask::resume`]).
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+pub(crate) const REBIND_REFUSED: &str =
+    "threadteam: a team member that was lent to other work could not be pinned on its CPU again";
 
 /// Whether the calling thread's mask is exactly `{cpu}`: the check that a pin
 /// took effect.
@@ -688,7 +724,8 @@ pub(crate) fn home_pin(home: Home, owner: Owner) -> Option<LeaderPin> {
 }
 
 /// Pins the calling thread onto `home` for one inline region of a single
-/// participant (the width-1 case of `PoolBuilder::cpus`), and gives it the mask
+/// participant of a plain token (the width-1 case of `PoolBuilder::cpus`; a
+/// `Team`'s tokens never come here), and gives it the mask
 /// it had when the guard drops, on return and on unwind. The previous mask is a
 /// stack `CpuMask`: nothing allocates.
 ///
@@ -741,8 +778,13 @@ pub(crate) fn on_callers_set<R>(f: impl FnOnce() -> R) -> R {
     }
 }
 
-/// The mask a member saved before it pinned itself, the CPU it is placed on, and
-/// whether it is pinned now.
+/// What a member keeps of its placement: the mask it had before the reservation
+/// pinned it, the CPU it is placed on, and whether it is away from that CPU.
+///
+/// The three are separate on purpose (threadteam-rs#154). The mask is saved once,
+/// by the first [`pin`](Self::pin), and only [`restore`](Self::restore) gives it
+/// up, so nothing that happens while the member is lent (foreign code may set the
+/// thread's affinity) can replace it.
 ///
 /// Written and read only by the thread that owns the slot: a slot id `i` is
 /// only ever entered by the worker with index `i` (`claim_job` uses
@@ -754,20 +796,24 @@ pub(crate) fn on_callers_set<R>(f: impl FnOnce() -> R) -> R {
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 pub(crate) struct SavedMask {
     mask: core::cell::UnsafeCell<core::mem::MaybeUninit<CpuMask>>,
-    pinned: AtomicBool,
+    /// `mask` holds the member's own mask, which it is still owed.
+    saved: AtomicBool,
     /// The CPU the reservation placed this member on plus one, `0` for none.
-    /// It survives [`lend`](Self::lend), so the member can go back to it.
     cpu: AtomicUsize,
+    /// The member has a CPU and is not known to be on it: it is lent, or its
+    /// return was refused. It runs no team work until [`resume`](Self::resume)
+    /// succeeds.
+    away: AtomicBool,
 }
 
-// SAFETY: the `UnsafeCell` is only reached through `pin`, `lend`, `resume` and
-// `restore`, and all are called exclusively from threads that own the slot: a
+// SAFETY: the `UnsafeCell` is only reached through `pin`, `lend` and `restore`,
+// and all are called exclusively from threads that own the slot: a
 // pool worker with index `i` is one fixed thread, it runs the member loop (and
 // the sections) of slot `i` only, and `Awake::lend_member(i)`
 // (`sched::unpin_worker`) is called on that same worker. The state those calls
-// leave behind (a saved mask, `pinned`, `cpu`) is restored before the loop
-// returns the thread to Rayon, so no other thread observes it. `pinned` and
-// `cpu` are atomics, so even a spurious read from elsewhere would be sound.
+// leave behind is restored before the loop
+// returns the thread to Rayon, so no other thread observes it. `saved`, `cpu` and
+// `away` are atomics, so even a spurious read from elsewhere would be sound.
 unsafe impl Sync for SavedMask {}
 
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
@@ -775,17 +821,19 @@ impl SavedMask {
     pub(crate) const fn new() -> Self {
         SavedMask {
             mask: core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()),
-            pinned: AtomicBool::new(false),
+            saved: AtomicBool::new(false),
             cpu: AtomicUsize::new(0),
+            away: AtomicBool::new(false),
         }
     }
 
-    /// Pins the calling thread, this slot's member, onto `cpu` and reads the
-    /// mask back. The mask it had is saved first unless the member is pinned
-    /// already, so it restores what it had before the reservation. `false` when
-    /// the kernel refuses or reports another mask.
+    /// Places the calling thread, this slot's member, on `cpu` and reads the mask
+    /// back. The mask it had is saved first unless one is saved already, so
+    /// [`restore`](Self::restore) gives back what it had before the reservation.
+    /// `false` when the kernel refuses or reports another mask: the member then
+    /// has no place, and keeps the saved mask for `restore`.
     pub(crate) fn pin(&self, cpu: usize) -> bool {
-        if !self.pinned.load(Ordering::Relaxed) {
+        if !self.saved.load(Ordering::Relaxed) {
             // `read_here` is `None` off Linux and when the kernel refuses a mask
             // larger than `cpu_set_t`: then nothing is changed.
             let Some(mask) = read_here() else {
@@ -793,47 +841,79 @@ impl SavedMask {
             };
             // SAFETY: this thread owns the cell (see the `Sync` note).
             unsafe { (*self.mask.get()).write(mask) };
-            self.pinned.store(true, Ordering::Relaxed);
+            self.saved.store(true, Ordering::Relaxed);
         }
-        self.cpu.store(cpu + 1, Ordering::Relaxed);
-        set_here_to(cpu) && is_here(cpu)
+        let placed = set_here_to(cpu) && is_here(cpu);
+        self.cpu
+            .store(if placed { cpu + 1 } else { 0 }, Ordering::Relaxed);
+        self.away.store(false, Ordering::Relaxed);
+        placed
     }
 
     /// Gives the calling thread its saved mask for work that is not its team's.
-    /// The member keeps its place: [`resume`](Self::resume) takes it back.
-    /// Whether the mask changed.
-    ///
-    /// Best effort: when the kernel refuses the saved mask (a cpuset changed
-    /// under us) the saved value is kept for a later attempt.
+    /// `true` when it was on its CPU: [`resume`](Self::resume) has to follow,
+    /// whatever that work does to the thread's mask and also when the kernel
+    /// refuses the saved mask (a cpuset changed under us), which leaves the
+    /// thread where it is.
     pub(crate) fn lend(&self) -> bool {
-        if !self.pinned.load(Ordering::Relaxed) {
+        if self.cpu.load(Ordering::Relaxed) == 0 || self.is_away() {
             return false;
         }
-        // SAFETY: written by `pin` on this thread (see `Sync`).
-        let mask = unsafe { (*self.mask.get()).assume_init_ref() };
-        let wide = set_here(mask);
-        if wide {
-            self.pinned.store(false, Ordering::Relaxed);
-        }
-        wide
+        // SAFETY: a member with a CPU was pinned, which wrote the mask, on this
+        // thread (see `Sync`).
+        let _ = set_here(unsafe { (*self.mask.get()).assume_init_ref() });
+        self.away.store(true, Ordering::Relaxed);
+        true
     }
 
-    /// Puts a member that was lent back on its CPU, before it runs team work
-    /// again. Nothing happens when it is pinned, or has no place.
-    pub(crate) fn resume(&self) {
-        if self.pinned.load(Ordering::Relaxed) {
+    /// Whether the member has a CPU and is not known to be on it.
+    #[inline]
+    pub(crate) fn is_away(&self) -> bool {
+        self.away.load(Ordering::Relaxed)
+    }
+
+    /// Puts a member that is away back on its CPU, before it runs team work
+    /// again. `false` when that failed: the member is still away.
+    pub(crate) fn resume(&self) -> bool {
+        if !self.is_away() {
+            return true;
+        }
+        let Some(cpu) = self.cpu.load(Ordering::Relaxed).checked_sub(1) else {
+            return true;
+        };
+        let back = is_here(cpu) || (set_here_to(cpu) && is_here(cpu));
+        self.away.store(!back, Ordering::Relaxed);
+        back
+    }
+
+    /// Gives the calling thread the mask it had before the reservation, whatever
+    /// mask it has now, and forgets its place: the reservation ends, or its
+    /// placement does. Nothing happens when nothing is saved.
+    ///
+    /// Best effort: when the kernel refuses the saved mask it is kept for a later
+    /// attempt.
+    pub(crate) fn restore(&self) {
+        if !self.saved.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(cpu) = self.cpu.load(Ordering::Relaxed).checked_sub(1) {
-            let _ = self.pin(cpu);
+        // SAFETY: written by `pin` on this thread (see `Sync`).
+        if set_here(unsafe { (*self.mask.get()).assume_init_ref() }) {
+            self.saved.store(false, Ordering::Relaxed);
         }
+        self.cpu.store(0, Ordering::Relaxed);
+        self.away.store(false, Ordering::Relaxed);
     }
 
-    /// Restores the saved mask on the calling thread and forgets its place: the
-    /// reservation ends, or its placement does.
-    pub(crate) fn restore(&self) {
-        self.lend();
-        self.cpu.store(0, Ordering::Relaxed);
+    /// Whether the member is still owed its own mask (tests).
+    #[cfg(test)]
+    pub(crate) fn owes_mask(&self) -> bool {
+        self.saved.load(Ordering::Relaxed)
+    }
+
+    /// The CPU of its placement plus one, `0` for none (tests).
+    #[cfg(test)]
+    pub(crate) fn place(&self) -> usize {
+        self.cpu.load(Ordering::Relaxed)
     }
 }
 
@@ -881,6 +961,8 @@ mod sys {
     /// Sets the calling thread's mask. `false` when the kernel refuses it; the
     /// thread keeps the mask it had.
     pub(crate) fn set_here(mask: &CpuMask) -> bool {
+        #[cfg(test)]
+        super::AFFINITY_WRITES.with(|n| n.set(n.get() + 1));
         // SAFETY: reads a valid `cpu_set_t` of the right size for pid 0 (the
         // calling thread): the calling thread is the one being moved.
         let r = unsafe { libc::sched_setaffinity(0, mem::size_of::<libc::cpu_set_t>(), &mask.set) };

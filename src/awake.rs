@@ -617,10 +617,26 @@ impl Awake {
 
     /// Puts member `id` back on the CPU its team gave it.
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
-    pub(crate) fn resume_member(&self, id: usize) {
-        if let Some(slot) = self.slots.get(id) {
-            slot.saved.resume();
+    ///
+    /// `false` when the system refused: the member stays away
+    /// ([`crate::pin::SavedMask::is_away`]), and a section it is given before a
+    /// later attempt succeeds fails instead of running its share elsewhere.
+    pub(crate) fn resume_member(&self, id: usize) -> bool {
+        let Some(slot) = self.slots.get(id) else {
+            return true;
+        };
+        #[cfg(test)]
+        if slot.saved.is_away() && self.refuse_pin.load(Ordering::Relaxed) == slot.saved.place() {
+            return false;
         }
+        slot.saved.resume()
+    }
+
+    /// The members that are still owed their own mask (tests). Meaningful after a
+    /// join with them.
+    #[cfg(all(test, feature = "parallel", target_os = "linux"))]
+    pub(crate) fn owed_masks(&self) -> usize {
+        self.slots.iter().filter(|s| s.saved.owes_mask()).count()
     }
 
     /// Restores the saved mask of member `id` and forgets its place.
@@ -1026,7 +1042,8 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
                     was_lent = false;
                     // Back on its own CPU before it waits for, or runs, a
                     // section of its team (threadteam-rs#154).
-                    slot.saved.resume();
+                    // A refusal is retried, and reported, at its next section.
+                    let _ = aw.resume_member(id);
                     trace!(aw, Some(id), LentEnd);
                 }
                 idle_since = None;
@@ -1053,7 +1070,9 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
                     trace!(aw, Some(id), SectionBegin);
                     // SAFETY: as above; `aw` outlives this loop, so the wake
                     // after the last decrement does not touch the section.
-                    unsafe { Section::execute_member(aw, ptr, arg) };
+                    // A member that could not return to its CPU fails its share.
+                    let bound = !slot.saved.is_away() || aw.resume_member(id);
+                    unsafe { Section::execute_member(aw, ptr, arg, bound) };
                     trace!(aw, Some(id), SectionEnd);
                 }
             }
@@ -1215,13 +1234,17 @@ impl Section {
     /// member's group, after publishing the section to the rest of the group
     /// when the member is its head.
     ///
+    /// With `bound` false the member is not on the CPU of its placement and the
+    /// system refused to put it back: its share is not run, it fails with a panic,
+    /// which the leader re-raises like any participant's.
+    ///
     /// # Safety
     ///
     /// `ptr` is the section published for this member; it stays alive until
     /// its completion counter reaches zero, which needs this share's finish
     /// (and, for a head, its whole group's). It is not used after that finish.
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
-    unsafe fn execute_member(aw: &Awake, ptr: *const Section, arg: usize) {
+    unsafe fn execute_member(aw: &Awake, ptr: *const Section, arg: usize, bound: bool) {
         // The pool's waiting state outlives the section: read it now, use it
         // after the decrement that may let the leader free the section.
         let waits = (*ptr).waits;
@@ -1236,7 +1259,10 @@ impl Section {
                 }
                 head
             });
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sec.call_here(arg)));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert!(bound, "{}", crate::pin::REBIND_REFUSED);
+                sec.call_here(arg);
+            }));
             if let Err(p) = r {
                 sec.fail(p);
             }

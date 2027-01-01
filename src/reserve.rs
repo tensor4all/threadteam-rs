@@ -299,13 +299,23 @@ impl Pool {
     ///
     /// As [`into_team`](Pool::into_team).
     pub fn into_team_with(self, width: usize, over: WaitOverride) -> Result<Team, IntoTeamError> {
-        let Some(leads) = crate::pin::Leads::claim() else {
-            return Err(IntoTeamError {
-                pool: self,
-                reason: Refused::AlreadyLeads,
-            });
-        };
         let width = width.clamp(1, self.width().get());
+        // A team of one has no worker that could inherit the leader's one CPU and
+        // pins nobody, so it may stand next to another team. Any other team is
+        // refused on a leading thread, pinned or not.
+        let leads = if width == 1 {
+            crate::pin::Leads::alone()
+        } else {
+            match crate::pin::Leads::claim() {
+                Some(leads) => leads,
+                None => {
+                    return Err(IntoTeamError {
+                        pool: self,
+                        reason: Refused::AlreadyLeads,
+                    })
+                }
+            }
+        };
         let policy = self.wait_policy().with(over);
         // On drop the members leave at once.
         let release = WaitPolicy::new(Duration::ZERO, false);
@@ -359,7 +369,8 @@ impl Pool {
 impl Team {
     /// Pins every participant, the calling thread included, on its own CPU: the one
     /// placement of the team's life. Every participant acknowledges on its own
-    /// thread. `false` when a pin failed; releasing the team undoes the others.
+    /// thread. `false` when a pin failed: the members' pins are undone by then, and
+    /// releasing the team undoes the leader's.
     fn place(&self) -> bool {
         let mut token = self.exec(self.size().get());
         token
@@ -373,7 +384,18 @@ impl Team {
                         true
                     }
                     Placing::Unplaced => true,
-                    Placing::Placed { leader, members } => leader && members,
+                    Placing::Placed {
+                        leader: true,
+                        members: true,
+                    } => true,
+                    Placing::Placed { .. } => {
+                        // Every member has its own mask back, on its own thread,
+                        // when this section returns. Only then may the release
+                        // make the slots claimable: a reservation that took one
+                        // right away would find the member still pinned.
+                        team.unpin_section();
+                        false
+                    }
                 }
             })
             .unwrap_or(false)

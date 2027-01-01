@@ -58,10 +58,28 @@ pub(crate) struct UnpinnedWorker<'a> {
 }
 
 #[cfg(feature = "parallel")]
+impl UnpinnedWorker<'_> {
+    /// Ends the foreign work: the member is on its CPU when this returns.
+    ///
+    /// # Panics
+    ///
+    /// When the system refuses to put it there, so that it does not go on with its
+    /// share somewhere else.
+    pub(crate) fn repin(mut self) {
+        if let Some(id) = self.worker.take() {
+            let back = self.awake.resume_member(id);
+            assert!(back, "{}", crate::pin::REBIND_REFUSED);
+        }
+    }
+}
+
+#[cfg(feature = "parallel")]
 impl Drop for UnpinnedWorker<'_> {
     fn drop(&mut self) {
+        // Unwinding: the share is lost already, and a refusal is retried before
+        // the member's next section (`awake::member_loop`).
         if let Some(id) = self.worker {
-            self.awake.resume_member(id);
+            let _ = self.awake.resume_member(id);
         }
     }
 }

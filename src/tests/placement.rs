@@ -1231,7 +1231,204 @@ impl Drop for EndHooks {
         use std::sync::atomic::Ordering;
         self.0.refuse_restore.store(0, Ordering::SeqCst);
         self.0.hold_members.store(false, Ordering::SeqCst);
+        self.0.step.store(0, Ordering::SeqCst);
     }
+}
+
+/// threadteam-rs#154: a worker that waits in a `rayon::join` of a plain `fork`, or of a
+/// callback of `Exec::external`, joins no team. It would sit in the member loop on top of
+/// that join: the call would return only after the reservation, and not at all while the
+/// system refuses the worker its own mask.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_that_waits_inside_other_work_joins_no_team() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let set = own_cpus();
+    if set.len() < 3 {
+        eprintln!("skipped: need at least 3 allowed CPUs");
+        return;
+    }
+    for external in [false, true] {
+        let pool = Pool::builder()
+            .threads(3)
+            .acquire_timeout(Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let awake = std::sync::Arc::clone(&pool.awake);
+        let _end = EndHooks(std::sync::Arc::clone(&awake));
+        let (started, waits) = (AtomicUsize::new(0), AtomicUsize::new(usize::MAX));
+        let (go, done) = (AtomicBool::new(false), AtomicBool::new(false));
+        // Both halves run at once, on two workers; the first one ends and its worker
+        // waits for the other in the join.
+        let half = |k: usize| {
+            started.fetch_add(1, Ordering::SeqCst);
+            while started.load(Ordering::SeqCst) < 2 {
+                std::thread::yield_now();
+            }
+            if k == 0 {
+                waits.store(rayon::current_thread_index().unwrap(), Ordering::SeqCst);
+            } else {
+                while !go.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+            }
+        };
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let exec = Exec::new(&pool, 2).unwrap();
+                if external {
+                    exec.external(|_| {
+                        rayon::join(|| half(0), || half(1));
+                    });
+                } else {
+                    exec.fork(2, |k, _| half(k));
+                }
+                done.store(true, Ordering::SeqCst);
+            });
+            eventually("one half ended", || {
+                waits.load(Ordering::SeqCst) != usize::MAX
+            });
+            let waiting = waits.load(Ordering::SeqCst);
+            let both = Exec::new(&pool, 3).unwrap().team(|_| ());
+            let one = Exec::new(&pool, 2).unwrap().team(|t| {
+                let id = t.ids[0];
+                t.run(|_, _| {});
+                awake.refuse_restore_of(id);
+                id
+            });
+            go.store(true, Ordering::SeqCst);
+            let started = std::time::Instant::now();
+            while !done.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(10) {
+                std::thread::yield_now();
+            }
+            let returned = done.load(Ordering::SeqCst);
+            // Also lets a call that hangs end, so that the test can fail.
+            awake.refuse_restore.store(0, Ordering::SeqCst);
+            assert_eq!(both, Err(crate::Refused::Unavailable), "one worker is free");
+            assert_ne!(one.expect("one worker is free"), waiting);
+            assert!(
+                returned,
+                "the call waits for the worker, external {external}"
+            );
+        });
+        eventually("the worker gets its mask", || !awake.any_owed());
+        assert_eq!(participant_masks_of_workers(&pool), vec![set.clone(); 3]);
+    }
+}
+
+/// threadteam-rs#154: the restore of a released member fails just when an acquisition that
+/// claimed it is undone without a section, and its leader did not see the refusal. The
+/// worker stays out all the same; it does not go back to Rayon on the old mask.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refusal_that_races_an_undone_acquisition_keeps_the_worker_out() {
+    use std::sync::atomic::Ordering;
+    let set = own_cpus();
+    if set.len() < 4 {
+        eprintln!("skipped: need at least 4 allowed CPUs");
+        return;
+    }
+    let pool = pool(4);
+    let awake = std::sync::Arc::clone(&pool.awake);
+    let _end = EndHooks(std::sync::Arc::clone(&awake));
+    let mut id = usize::MAX;
+    Exec::new(&pool, 2)
+        .unwrap()
+        .team(|t| {
+            id = t.ids[0];
+            t.run(|_, _| {});
+            awake.refuse_restore_of(id);
+            awake.step.store(1, Ordering::SeqCst);
+        })
+        .expect("the workers are free");
+    // The member saw the end of its reservation and has not tried its restore.
+    eventually("the member is at its restore", || {
+        awake.step.load(Ordering::SeqCst) == 2
+    });
+    let undone = awake
+        .acquire(&pool, 1, pool.wait_policy(), 0)
+        .expect("the member is idle");
+    assert_eq!(undone.ids, [id]);
+    drop(undone);
+    assert_eq!(awake.step.load(Ordering::SeqCst), 5, "the interleaving ran");
+    eventually("the worker is kept out", || awake.is_owed(id));
+    awake.refuse_restore.store(0, Ordering::SeqCst);
+    eventually("the worker gets its mask", || !awake.any_owed());
+    assert_eq!(participant_masks_of_workers(&pool), vec![set; 4]);
+}
+
+/// threadteam-rs#154: a restore that fails while a plain broadcast starts. Before the
+/// check of the announced broadcast, the call is refused and nothing runs; after it, the
+/// broadcast runs, with the worker's share on the CPU it has.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_restore_that_fails_while_a_broadcast_starts() {
+    use std::sync::atomic::Ordering;
+    let set = own_cpus();
+    if set.len() < 4 {
+        eprintln!("skipped: need at least 4 allowed CPUs");
+        return;
+    }
+    let pool = pool(4);
+    let awake = &pool.awake;
+    let _end = EndHooks(std::sync::Arc::clone(awake));
+    for (step, runs) in [(11, false), (21, true)] {
+        let masks = std::sync::Mutex::new(Vec::new());
+        let r = std::thread::scope(|s| {
+            let call = Exec::new(&pool, 4)
+                .unwrap()
+                .team(|t| {
+                    let id = t.ids[0];
+                    t.run(|_, _| {});
+                    awake.step.store(step, Ordering::SeqCst);
+                    let call = s.spawn(|| {
+                        let exec = Exec::new(&pool, 4).unwrap();
+                        exec.broadcast(|_| masks.lock().unwrap().push(own_cpus()))
+                    });
+                    eventually("the broadcast is at the step", || {
+                        awake.step.load(Ordering::SeqCst) == step + 1
+                    });
+                    awake.refuse_restore_of(id);
+                    call
+                })
+                .expect("the workers are free");
+            eventually("the restore fails", || awake.any_owed());
+            awake.step.store(step + 2, Ordering::SeqCst);
+            eventually("the broadcast returns", || call.is_finished());
+            assert!(awake.any_owed(), "the worker is still out");
+            call.join().unwrap()
+        });
+        let mut masks = masks.into_inner().unwrap();
+        masks.sort_by_key(Vec::len);
+        if runs {
+            assert_eq!(r, Ok(()));
+            assert_eq!(masks.len(), 4);
+            assert_eq!(masks[0].len(), 1, "on the CPU it has");
+            assert_eq!(masks[1..], vec![set.clone(); 3]);
+        } else {
+            assert_eq!(r, Err(crate::Refused::Unavailable));
+            assert!(masks.is_empty(), "nothing runs");
+        }
+        awake.refuse_restore.store(0, Ordering::SeqCst);
+        eventually("the worker gets its mask", || !awake.any_owed());
+        assert_eq!(participant_masks_of_workers(&pool), vec![set.clone(); 4]);
+    }
+}
+
+/// An acquisition timeout that no `Instant` can be added to.
+#[test]
+fn the_longest_acquisition_timeout_opens_a_team() {
+    let pool = Pool::builder()
+        .threads(3)
+        .acquire_timeout(Duration::MAX)
+        .build()
+        .unwrap();
+    for _ in 0..2 {
+        let size = Exec::new(&pool, 3).unwrap().team(|t| t.size().get());
+        assert_eq!(size, Ok(3));
+    }
+    let team = pool.into_team(3).expect("the workers are free");
+    assert_eq!(team.size().get(), 3);
 }
 
 /// threadteam-rs#154: a plain broadcast that is already queued on a worker when the

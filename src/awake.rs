@@ -225,6 +225,10 @@ struct Slot {
     /// has seen `IDLE`; the count tells the member, at the first section of the new
     /// reservation, that the placement it still has is the old one's.
     released: AtomicUsize,
+    /// How many pieces of pool work this worker has unfinished on its stack
+    /// ([`Awake::working`]); only that worker touches it.
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    working: AtomicUsize,
     /// The mask this member saved before pinning itself; only the member thread
     /// of this slot touches it (see [`crate::pin::SavedMask`]).
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
@@ -246,6 +250,7 @@ impl Slot {
             spin_budget: AtomicU32::new(crate::park::THROTTLED_POLLS),
             lent: AtomicBool::new(false),
             released: AtomicUsize::new(0),
+            working: AtomicUsize::new(0),
             saved: crate::pin::SavedMask::new(),
             park: Parker::new(),
         }
@@ -353,6 +358,9 @@ pub(crate) struct Awake {
     /// goes on once a worker is `OWED` (tests): a restore that fails in between.
     #[cfg(all(test, feature = "parallel"))]
     pub(crate) owe_in_acquire: AtomicBool,
+    /// Where the threads of a test that forces an interleaving are ([`Self::meet`]).
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) step: AtomicUsize,
     /// The NUMA node each slot's member was pinned onto by the last root scope
     /// that placed it, `pin::NO_NODE` when unknown. Written only when the team
     /// row has a multi-node term, read only to price a section (Relaxed: a
@@ -417,6 +425,8 @@ impl Awake {
             hold_members: AtomicBool::new(false),
             #[cfg(all(test, feature = "parallel"))]
             owe_in_acquire: AtomicBool::new(false),
+            #[cfg(all(test, feature = "parallel"))]
+            step: AtomicUsize::new(0),
             nodes: (0..width)
                 .map(|_| AtomicU16::new(crate::pin::NO_NODE))
                 .collect(),
@@ -625,13 +635,47 @@ impl Awake {
         Ended(&self.broadcasts)
     }
 
+    /// Marks worker `id`, the calling thread, as having pool work on its stack until the
+    /// guard drops. A worker that waits in a `rayon::join` of that work runs other jobs
+    /// meanwhile, and takes no claim job ([`claim_job`]): the member loop would sit on top
+    /// of the join, which could not return before the reservation ends, nor while the
+    /// system refuses the worker its own mask.
+    #[cfg(feature = "parallel")]
+    pub(crate) fn working(&self, id: usize) -> impl Drop + '_ {
+        struct Done<'a>(&'a AtomicUsize);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .store(self.0.load(Ordering::Relaxed) - 1, Ordering::Relaxed);
+            }
+        }
+        // One thread reads and writes it: no read-modify-write is needed.
+        let n = &self.slots[id].working;
+        n.store(n.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+        Done(n)
+    }
+
+    /// At step `at` of a test: goes to `next` and waits there for step `until`, or for 0,
+    /// which ends the test's interleaving. Nothing happens at any other step.
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) fn meet(&self, at: usize, next: usize, until: usize) {
+        let (seq, step) = (Ordering::SeqCst, &self.step);
+        if step.compare_exchange(at, next, seq, seq).is_ok() {
+            while ![until, 0].contains(&step.load(seq)) {
+                std::thread::yield_now();
+            }
+        }
+    }
+
     /// Whether a worker outside `ids`, which the caller has just reserved, can serve
     /// Rayon: it is not `OWED`, nor about to be. A released member that has not come to
-    /// its restore yet is waited for until `deadline`, and then counts as not free.
+    /// its restore yet is waited for, for the acquisition timeout in all, and then counts
+    /// as not free.
     ///
     /// A worker that another reservation holds counts as free, as it does when no
     /// restore is refused: two reservations can take all workers between them.
-    fn leaves_a_worker(&self, ids: &[usize], deadline: std::time::Instant) -> bool {
+    fn leaves_a_worker(&self, ids: &[usize]) -> bool {
+        let started = std::time::Instant::now();
         // From the end: the scan that claims starts at slot 0, so this finds the free
         // worker at once unless something is owed.
         self.slots.iter().enumerate().rev().any(|(i, s)| {
@@ -647,7 +691,7 @@ impl Awake {
                     IDLE if s.saved.owes_mask() => {}
                     _ => return true,
                 }
-                if std::time::Instant::now() >= deadline {
+                if started.elapsed() >= self.acquire_timeout {
                     return false;
                 }
                 nap.poll();
@@ -667,14 +711,20 @@ impl Awake {
             // Before `IDLE`: the claim that reads `IDLE`, and so every section it
             // publishes, comes after this count.
             s.released.fetch_add(1, Ordering::Relaxed);
-            // The sections were joined, so the flag is what the member left.
+            // The sections were joined, so the flag is what the member left. After an
+            // acquisition that ran none, the member may be at the restore of its previous
+            // reservation: it looks at the slot again after that (`member_loop`).
             let next = if s.saved.is_refused() {
                 self.owed.fetch_add(1, Ordering::SeqCst);
                 OWED
             } else {
                 IDLE
             };
+            #[cfg(all(test, feature = "parallel"))]
+            self.meet(2, 3, 4);
             s.state.store(next, Ordering::SeqCst);
+            #[cfg(all(test, feature = "parallel"))]
+            self.meet(4, 5, 5);
             s.park.wake();
         }
     }
@@ -1019,8 +1069,7 @@ impl Awake {
                 return Err(Refused::Unavailable);
             }
         }
-        let deadline = std::time::Instant::now() + self.acquire_timeout;
-        if need > 0 && !self.leaves_a_worker(&ids, deadline) {
+        if need > 0 && !self.leaves_a_worker(&ids) {
             self.release(&ids, policy);
             return Err(Refused::Unavailable);
         }
@@ -1047,9 +1096,11 @@ impl Awake {
             let (aw, a) = (Arc::clone(self), Arc::clone(&acq));
             pool.inner().spawn(move || claim_job(&aw, &a));
         }
-        let deadline = Instant::now() + self.acquire_timeout;
+        // Elapsed time, not a deadline: `Instant + Duration` overflows for a huge timeout,
+        // and a panic here would leave the members reserved.
+        let started = Instant::now();
         let mut nap = Nap::new(self.waits.spin_polls);
-        while acq.joined() < missing && Instant::now() < deadline {
+        while acq.joined() < missing && started.elapsed() < self.acquire_timeout {
             nap.poll();
         }
         let n = acq.close();
@@ -1151,14 +1202,16 @@ fn claim_job(aw: &std::sync::Arc<Awake>, acq: &std::sync::Arc<Acq>) {
     let Some(slot) = aw.slots.get(w) else {
         return;
     };
-    if slot
-        .state
-        .compare_exchange(ABSENT, RESERVED, Ordering::AcqRel, Ordering::Relaxed)
-        .is_err()
+    if slot.working.load(Ordering::Relaxed) > 0
+        || slot
+            .state
+            .compare_exchange(ABSENT, RESERVED, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
     {
-        // Stolen by a resident member that is serving Rayon (idle_runs_rayon):
-        // its thread cannot host a second loop. Hand the job back to the pool
-        // unless the acquisition is already over.
+        // Taken by a worker that waits inside other work of the pool
+        // ([`Awake::working`]), or by a resident member that is serving Rayon
+        // (idle_runs_rayon): its thread cannot host a second loop. Hand the job back to
+        // the pool unless the acquisition is already over.
         if acq.joined.load(Ordering::Acquire) & Acq::CLOSED == 0 {
             let (aw, acq) = (std::sync::Arc::clone(aw), std::sync::Arc::clone(acq));
             rayon::spawn(move || claim_job(&aw, &acq));
@@ -1223,6 +1276,10 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
             reserved = true;
         } else if reserved {
             reserved = false;
+            #[cfg(test)]
+            if state == IDLE {
+                aw.meet(1, 2, 3);
+            }
             if !aw.unpin_member(id) && state == IDLE {
                 // Out of reach of a new leader until the mask is back. One that was
                 // faster finds out in its first section, before it runs anything.
@@ -1233,6 +1290,13 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
                     .is_err()
                 {
                     aw.owed.fetch_sub(1, Ordering::SeqCst);
+                    // Claimed meanwhile, and perhaps released again without a section, by
+                    // a leader that did not see the refusal: the slot would be `IDLE` with
+                    // the mask still owed. So the next look counts as the end of a
+                    // reservation whatever it finds.
+                    reserved = true;
+                    #[cfg(test)]
+                    aw.meet(3, 4, 5);
                 }
                 continue;
             }

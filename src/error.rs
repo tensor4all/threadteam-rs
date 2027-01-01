@@ -109,10 +109,13 @@ pub enum Refused {
     ///
     /// Also when a worker is missing because the system refuses to give it back the
     /// CPU affinity mask it had before a reservation (a cpuset that changed, for
-    /// example): the worker takes no new work until that succeeds, which it keeps trying,
-    /// and the pool is one worker short meanwhile. An
-    /// [`Exec::broadcast`](crate::Exec::broadcast) on a plain token, which needs every
-    /// worker, returns this too.
+    /// example): the worker joins no team and serves no Rayon work of other workers until
+    /// that succeeds, which it keeps trying, and the pool is one worker short meanwhile. An
+    /// [`Exec::broadcast`](crate::Exec::broadcast) on a plain token that finds such a
+    /// worker when it starts returns this too. The worker still runs what is in its own
+    /// Rayon queue, on the CPU it has, while a broadcast that started before or an
+    /// [`Exec::external`](crate::Exec::external) call is under way: its share of that
+    /// broadcast, or of a `rayon::broadcast` in the callback, also a new one.
     #[error("the team members could not all be reserved without waiting for a running Rayon job")]
     Unavailable,
     /// [`Team::try_exec`](crate::Team::try_exec): another thread holds the
@@ -140,8 +143,8 @@ pub enum Refused {
     /// earlier reservation.
     ///
     /// Every participant that was pinned has asked for its own mask back before this
-    /// is returned. A worker that the system refuses this as well runs nothing and is
-    /// in no reservation until a later attempt, which it makes by itself, succeeds;
+    /// is returned. A worker that the system refuses this as well is kept out, and
+    /// in no reservation, until a later attempt, which it makes by itself, succeeds;
     /// the pool is one worker short meanwhile ([`Refused::Unavailable`]). A calling
     /// thread that is refused it stays on the one CPU.
     ///

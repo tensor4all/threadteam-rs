@@ -23,11 +23,13 @@ All notable changes to `threadteam` are recorded here. The format follows
   its token reports no place. Its entries pinned and restored the caller before (#108). A plain one-slot token is still
   pinned to the set (#106).
 - **A refused pin fails `into_team`** with `Refused::PinFailed`, after undoing the others. It was ignored before.
-- **A worker that the system refuses its own mask after a reservation runs nothing until it gets it (#154).** It ran Rayon
-  work on the reservation's CPU before. The pool is one worker short meanwhile: team scopes that need it and every
-  `Exec::broadcast` on a plain token return `Refused::Unavailable`. A team scope that would leave no other worker to
-  serve Rayon is refused also when the restore fails while it opens. A broadcast that already waits for the worker at
-  that moment runs, with that worker's share on the CPU it has; so does a `rayon::broadcast` inside `Exec::external`.
+- **A worker that the system refuses its own mask after a reservation is kept out until it gets it (#154).** It ran Rayon
+  work on the reservation's CPU before. The pool is one worker short meanwhile: team scopes that need it, and
+  an `Exec::broadcast` on a plain token that finds it when it starts, return `Refused::Unavailable`. A team scope that
+  would leave no other worker to serve Rayon is refused also when the restore fails while it opens. The worker still runs
+  the jobs in its own Rayon queue, on the CPU it has, while a broadcast that started before or an `Exec::external` call is
+  under way: its share of that broadcast, or of any `rayon::broadcast` in the callback. Two reservations can hold every
+  worker; when one ends this way, a plain `fork` by the leader of the other waits until the mask is back.
 - **A whole-team scope no longer places the team again**, and an `Exec::proc_bind` clause on a `Team`'s token moves
   nobody. Change the granularity by splitting the budget.
 
@@ -41,6 +43,10 @@ All notable changes to `threadteam` are recorded here. The format follows
   and goes on fails at its end.
 - **A worker claimed right after a pinned scope no longer carries that pin into an unpinned one**, nor does it try to
   return to the CPU of the earlier reservation when that return had been refused (#154).
+- **A worker that waits inside a plain `fork`, `for_ranges` or `broadcast`, or in the callback of `Exec::external`, joins
+  no team (#154).** It could be claimed there, and the call then returned only after that team ended. An acquisition that
+  counted on such a worker returns `Refused::Unavailable`.
+- **`PoolBuilder::acquire_timeout(Duration::MAX)` no longer panics in an acquisition**, which left members reserved.
 - **A `Pool` built by a placed leader starts its workers on the leader's whole CPU set**, not on its one CPU.
 
 ### Added

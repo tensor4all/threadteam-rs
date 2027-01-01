@@ -184,8 +184,10 @@ caller that receives `Refused` takes its barrier-free path. Participants are
 the pool's workers `0..budget`, entered through one Rayon broadcast; a long
 task of another token on one of those workers delays the broadcast but cannot
 deadlock it. `can_broadcast` reports, without consuming the token, whether
-`broadcast` would be accepted on the calling thread: both go through one private
-refusal rule, so they cannot disagree. A kernel asks it before building a setup
+`broadcast` would be accepted on the calling thread at that moment. The rule of the
+token and the thread is one private function for both; whether a worker is kept out
+without its own mask (`OWED`, below) can change between the two calls, so a `broadcast`
+after a `true` can still be refused. A kernel asks it before building a setup
 that only a broadcast needs.
 
 The pool starts its workers through Rayon's `spawn_handler` with
@@ -424,8 +426,13 @@ claimable and no Rayon work, see "How it works" under the placement).
 2. Missing members are requested with claim jobs spawned into the pool. A job
    that lands on a free worker registers itself in the acquisition and starts
    the member loop; a job that lands on a resident member serving Rayon hands
-   itself back to the pool. A worker executing any other Rayon job takes no
-   claim job, so it is simply unavailable.
+   itself back to the pool. A worker executing other work of the pool takes no
+   claim job, so it is simply unavailable. Rayon does offer it one while it waits
+   in a `rayon::join`; the worker knows from its slot (`Awake::working`, set around
+   every task of a plain entry) that it has work on its stack and hands the job back.
+   Otherwise the join would wait for the end of the reservation. Work that
+   the callback of `Exec::external` spreads over other workers is not seen: a
+   worker that waits in a nested join of such work can be claimed.
 3. The leader waits at most `acquire_timeout` (default 2 ms) for free workers to
    wake. This bounds the wait for *idle* workers; it is never a wait for a
    running job. At the deadline the claim is closed (a late job does nothing),
@@ -873,9 +880,8 @@ leave threads unpinned unless asked; this crate differs on purpose.
 How it works:
 
 * At the start of a **root team scope** — `Exec::team_with` on the acquisition
-  path, and on the carried path when the token is the root token minted by a
-  persistent `Team` (`Team::exec`/`try_exec`; not a child, a reborrow or a
-  sub-team) — the leader reads **its own** mask `S` with
+  path — and when `Pool::into_team` makes a `Team` (no scope of a `Team`'s token
+  places anybody), the leader reads **its own** mask `S` with
   `sched_getaffinity(0, ...)` and runs one pin section through the ordinary
   section machinery (it also serves as the rendezvous, replacing
   `acknowledge`). The leader pins itself to `S[0]` with `sched_setaffinity(0, {S[0]})`
@@ -938,9 +944,12 @@ How it works:
     left, the members are released and the scope is `Refused::Unavailable`. A worker that
     another reservation holds at that moment counts as free, as it always did: two
     reservations can take all workers between them, and one that is refused its mask when
-    the other reservation ends is missing from then on.
-  * *A plain `broadcast`* may be queued already on a worker that another team holds, and
-    Rayon cannot take that job back. So this is the exception to "runs nothing": while a
+    the other reservation ends is missing from then on. A plain `fork` by the leader of
+    the remaining reservation then waits for itself until the mask is back (accepted
+    limit, in the docs of `Exec::fork`).
+  * *A plain `broadcast`* is announced first and then checks, once, that no worker is
+    `OWED`. It may wait for a worker that another team holds, and when that worker's
+    restore fails after the check, Rayon cannot take the job back. So this is the exception to "runs nothing": while a
     plain `broadcast` is under way, an `OWED` worker serves its own Rayon queue
     (`rayon::yield_local`) and runs its share on the mask it has. Withholding it would
     hang the call, and the other participants may be inside a barrier with it. That queue

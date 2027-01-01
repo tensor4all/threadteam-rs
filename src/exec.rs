@@ -747,12 +747,12 @@ impl<'p> Exec<'p> {
     /// inputs have been seen; later reads are a field access.
     ///
     /// * A token of a [`Team`](crate::Team) reports where the team's members
-    ///   are pinned (the last root scope over the whole team), its first
-    ///   `budget()` participants; its clause takes effect at that team's next
-    ///   whole-team scope.
+    ///   were pinned when the team was made, its first `budget()` participants;
+    ///   its `proc_bind` clause changes nothing.
     /// * A token of a plain pool reports what a root team scope it opens here
     ///   pins (its `fork` and `for_ranges` tasks run on pool workers it does
-    ///   not pin).
+    ///   not pin, and wait when none is left: see
+    ///   [`fork`](Exec::fork#when-no-worker-is-left)).
     /// * The children of [`fork`](Exec::fork) and
     ///   [`fork_sized`](Exec::fork_sized) report the places their members
     ///   inherited from the parent (their slice of the parent's participants,
@@ -919,6 +919,19 @@ impl<'p> Exec<'p> {
     ///
     /// One task, a serial token, or `jobs <= 1` runs inline on the calling
     /// thread without any scheduler call. Returns when every job has finished.
+    ///
+    /// # When no worker is left
+    ///
+    /// On a plain token the tasks need a worker that no team holds. Two reservations
+    /// can hold all workers of a pool between them, and a worker that the system refuses
+    /// its own affinity mask when its reservation ends stays out of Rayon until it gets
+    /// it ([`Refused::Unavailable`]). If that leaves no worker, this call waits until the
+    /// worker has its mask or the other reservation ends. **The leader of that other
+    /// reservation must not make the call then: it waits for itself,** for as long as the
+    /// mask is refused. The same holds for [`for_ranges`](Exec::for_ranges) and
+    /// [`external`](Exec::external) on a plain token. Avoid it with teams that leave a
+    /// worker of the pool free between them, or split the token of the team
+    /// ([`TeamExec`]) instead of a plain one.
     ///
     /// # Examples
     ///
@@ -1228,7 +1241,8 @@ impl<'p> Exec<'p> {
     /// possibly the last, and together the ranges cover `0..len` exactly once.
     /// When one task suffices (`len <= grain`, a serial token) `f(0..len)` runs
     /// inline on the calling thread without any scheduler call. `len == 0` does
-    /// nothing.
+    /// nothing. On a plain token it needs a worker that no team holds, as
+    /// [`fork`](Exec::fork#when-no-worker-is-left) does.
     ///
     /// # Examples
     ///
@@ -1296,8 +1310,9 @@ impl<'p> Exec<'p> {
     ///   token's pool and would occupy a slot.
     /// * [`Refused::Unavailable`]: a worker of the pool is kept out because the system
     ///   refuses to give it back its own affinity mask; a plain token needs them all.
-    ///   When that happens to a worker the broadcast already waits for, the call is not
-    ///   refused any more: that worker runs its share on the one CPU it has.
+    ///   The call checks this once, before it queues the participants. A worker that is
+    ///   refused its mask after that check, for example when a team that holds it ends,
+    ///   runs its share on the one CPU it has, and the call returns `Ok`.
     ///
     /// Callers must handle `Refused` by falling back to a barrier-free path.
     ///
@@ -1307,7 +1322,10 @@ impl<'p> Exec<'p> {
     /// order, so two of them cannot each hold half the workers. The participants
     /// are the pool's workers `0..budget`; if unrelated tasks that never finish
     /// occupy those workers, the broadcast waits for them. Keep barrier kernels on a pool whose workers are not held
-    /// by blocking work of another token.
+    /// by blocking work of another token. On a plain token it waits for every worker of the
+    /// pool, also those a team holds, until that team ends: the leader of such a team must
+    /// not make the call, with or without a refused mask
+    /// (see [`fork`](Exec::fork#when-no-worker-is-left) for the entries that need one worker).
     ///
     /// On a plain token with budget above one, `broadcast` keeps Rayon's
     /// stealing wait (unlike [`fork`](Exec::fork),
@@ -1341,7 +1359,7 @@ impl<'p> Exec<'p> {
     where
         F: Fn(usize) + Sync,
     {
-        if let Some(refused) = self.refusal() {
+        if let Some(refused) = self.ineligible() {
             return Err(refused);
         }
         if let Some(t) = self.team {
@@ -1376,13 +1394,13 @@ impl<'p> Exec<'p> {
         };
         let _released = self.track.release();
         #[cfg(feature = "parallel")]
-        sched::broadcast(pool, &self.track, self.budget.get(), f);
+        return sched::broadcast(pool, &self.track, self.budget.get(), f);
         #[cfg(not(feature = "parallel"))]
         {
             let _ = pool;
             f(0);
+            Ok(())
         }
-        Ok(())
     }
 
     /// Whether [`broadcast`](Exec::broadcast) would run right now, without
@@ -1393,7 +1411,9 @@ impl<'p> Exec<'p> {
     /// worker of its pool, and no worker is kept out
     /// ([`Refused::Unavailable`]). A serial or budget-one token returns true, because
     /// `broadcast` then runs `f(0)` inline. The answer depends on the calling
-    /// thread, so ask it on the thread that will broadcast.
+    /// thread, so ask it on the thread that will broadcast. It is about this moment: a
+    /// worker can be kept out, or come back, before the `broadcast` that follows, which
+    /// may then be refused after a `true`. Handle its `Refused` all the same.
     ///
     /// Use it before building an expensive setup that only a broadcast needs,
     /// instead of paying for the setup and then being refused.
@@ -1414,11 +1434,23 @@ impl<'p> Exec<'p> {
     /// # Ok::<(), threadteam::Error>(())
     /// ```
     pub fn can_broadcast(&self) -> bool {
-        self.refusal().is_none()
+        self.ineligible().is_none() && self.all_workers_serve()
     }
 
-    /// The single refusal rule shared by `broadcast` and `can_broadcast`.
-    fn refusal(&self) -> Option<Refused> {
+    /// Whether a broadcast of this token finds every worker it needs: `broadcast` asks the
+    /// same once it is announced (`sched::broadcast`).
+    fn all_workers_serve(&self) -> bool {
+        match self.pool {
+            Some(pool) if self.team.is_none() && self.budget.get() > 1 => {
+                pool.awake.all_have_their_masks()
+            }
+            _ => true,
+        }
+    }
+
+    /// The refusal rule of the token and the calling thread, shared by `broadcast` and
+    /// `can_broadcast`.
+    fn ineligible(&self) -> Option<Refused> {
         if self.team.is_some() {
             return None;
         }
@@ -1431,11 +1463,6 @@ impl<'p> Exec<'p> {
         }
         if sched::in_pool(pool) {
             return Some(Refused::CallerInPool);
-        }
-        // Every worker has to take a job of the broadcast, and one that is owed its
-        // mask should run nothing.
-        if !pool.awake.all_have_their_masks() {
-            return Some(Refused::Unavailable);
         }
         None
     }
@@ -1480,11 +1507,16 @@ impl<'p> Exec<'p> {
     /// foreign work on the one CPU it has. It is not withheld, because a
     /// `rayon::broadcast` inside `f` needs every worker and would never return without
     /// it. For the same reason a worker outside the team that is refused its own mask
-    /// runs its share of such a broadcast there. Both are back on their CPUs before they do team work again, also when `f` unwinds (two
-    /// `sched_setaffinity` per lent member and call, on that member), and whatever
-    /// `f` did to their affinity. A member that the system does not let back runs no
+    /// runs its share of such a broadcast there, and whatever else is in its own Rayon
+    /// queue. The lent members and the calling thread are back on their CPUs before they do
+    /// team work again, also when `f` unwinds (two `sched_setaffinity` per lent member and
+    /// call, on that member), and whatever `f` did to their affinity. A member that the system does not let back runs no
     /// team work: this call panics when that member is the calling thread, else the
     /// next section does, until a retry succeeds.
+    ///
+    /// While `f` runs, its thread joins no team when it waits in a `rayon::join`. Another
+    /// worker that runs a part of `f`'s Rayon work can, in a join of its own: that part
+    /// then ends only after the reservation, and after the worker has its own mask back.
     ///
     /// With a budget of one, `f` runs on the calling thread as it is. The leader of a
     /// [`Team`](crate::Team) is on one CPU: a library that starts threads of its own

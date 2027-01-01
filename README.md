@@ -147,8 +147,9 @@ the token to kernels by value. Kernels never store a token and never mint one.
   barrier-free path. Concurrent broadcasts on one pool queue in the same order on every
   worker (no interleaving); participants are the pool's workers `0..budget`, so
   blocking work of another token on those workers delays the broadcast.
-  `can_broadcast` applies the same rule through one private helper, so the two
-  cannot disagree.
+  `can_broadcast` applies the same rules at the moment it is asked. A worker that the
+  system refuses its own mask in between makes the `broadcast` after a `true` return
+  `Refused::Unavailable`, so handle that all the same.
 * **Shutdown.** Dropping a `Pool` ends its team members and waits until they
   left. A pool with a `thread_name`, an `on_start` hook, a `stack_size` or a
   `qos` of its own has dedicated workers, and its drop joins them: when `drop`

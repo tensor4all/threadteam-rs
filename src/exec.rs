@@ -751,8 +751,8 @@ impl<'p> Exec<'p> {
     ///   its `proc_bind` clause changes nothing.
     /// * A token of a plain pool reports what a root team scope it opens here
     ///   pins (its `fork` and `for_ranges` tasks run on pool workers it does
-    ///   not pin, and wait when none is left: see
-    ///   [`fork`](Exec::fork#when-no-worker-is-left)).
+    ///   not pin, and wait when none is left: see "When no worker is left"
+    ///   in [`fork`](Exec::fork)).
     /// * The children of [`fork`](Exec::fork) and
     ///   [`fork_sized`](Exec::fork_sized) report the places their members
     ///   inherited from the parent (their slice of the parent's participants,
@@ -1242,7 +1242,7 @@ impl<'p> Exec<'p> {
     /// When one task suffices (`len <= grain`, a serial token) `f(0..len)` runs
     /// inline on the calling thread without any scheduler call. `len == 0` does
     /// nothing. On a plain token it needs a worker that no team holds, as
-    /// [`fork`](Exec::fork#when-no-worker-is-left) does.
+    /// [`fork`](Exec::fork) does (see "When no worker is left" there).
     ///
     /// # Examples
     ///
@@ -1325,7 +1325,7 @@ impl<'p> Exec<'p> {
     /// by blocking work of another token. On a plain token it waits for every worker of the
     /// pool, also those a team holds, until that team ends: the leader of such a team must
     /// not make the call, with or without a refused mask
-    /// (see [`fork`](Exec::fork#when-no-worker-is-left) for the entries that need one worker).
+    /// (see [`fork`](Exec::fork) for the entries that need one worker).
     ///
     /// On a plain token with budget above one, `broadcast` keeps Rayon's
     /// stealing wait (unlike [`fork`](Exec::fork),

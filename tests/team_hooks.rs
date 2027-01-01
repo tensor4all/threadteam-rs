@@ -128,7 +128,11 @@ fn team() -> Team {
 }
 
 fn run_section(team: &Team, hits: &AtomicUsize) {
-    team.exec(2).fork(2, |_, _| {
+    run_on(team.exec(2), hits);
+}
+
+fn run_on(exec: threadteam::Exec<'_>, hits: &AtomicUsize) {
+    exec.fork(2, |_, _| {
         hits.fetch_add(1, Ordering::SeqCst);
     });
 }
@@ -174,10 +178,11 @@ fn member_paused_then_dispatch(point: Point, mutation: Mutation) -> bool {
     test_hooks::set_mutation(mutation);
 
     let (done_tx, done_rx) = channel();
-    let (team_ref, hits_ref) = (&team, &hits);
+    // The `Team` stays here; its token dispatches from the other thread.
+    let (exec, hits_ref) = (team.exec(2), &hits);
     let finished = std::thread::scope(|s| {
         s.spawn(move || {
-            run_section(team_ref, hits_ref); // section B
+            run_on(exec, hits_ref); // section B
             let _ = done_tx.send(());
         });
         // B has published (or is blocked on the lock) while the member is paused.
@@ -186,7 +191,7 @@ fn member_paused_then_dispatch(point: Point, mutation: Mutation) -> bool {
         let finished = done_rx.recv_timeout(Duration::from_millis(600)).is_ok();
         if !finished {
             test_hooks::set_mutation(Mutation::None);
-            test_hooks::wake_parked(team_ref.pool());
+            test_hooks::wake_parked(team.pool());
         }
         finished
     });
@@ -249,10 +254,11 @@ fn a_leader_paused_between_bumping_and_reading_parked_does_not_lose_the_member()
     // The leader of B bumps the generation, then pauses before reading `parked`.
     wake.arm();
     let (done_tx, done_rx) = channel();
-    let (team_ref, hits_ref) = (&team, &hits);
+    // The `Team` stays here; its token dispatches from the other thread.
+    let (exec, hits_ref) = (team.exec(2), &hits);
     std::thread::scope(|s| {
         s.spawn(move || {
-            run_section(team_ref, hits_ref);
+            run_on(exec, hits_ref);
             let _ = done_tx.send(());
         });
         wake.wait_reached();

@@ -255,7 +255,7 @@ fn member_budgets(team: &crate::Team) -> Vec<u32> {
 }
 
 /// threadteam-rs#33. A `Team`'s token is a team of `|S|` CPUs even though its
-/// leader is placed only for a section: two participants on a two-CPU set are
+/// leader runs on one of them: two participants on a two-CPU set are
 /// not oversubscribed, so the members keep the pool's spin budget instead of
 /// `THROTTLED_POLLS`.
 #[test]
@@ -265,7 +265,7 @@ fn a_team_token_minted_by_its_leader_keeps_the_pool_spin_budget() {
     on_two_cpus(|| {
         let set = own_cpus();
         let team = spinning_pool(2, budget).into_team(2).expect("an idle pool");
-        assert_eq!(own_cpus(), set, "into_team leaves the caller's mask");
+        assert_eq!(own_cpus(), set[..1], "into_team pins the caller");
         assert_eq!(crate::pin::available(), 2, "the leader leads |S| CPUs");
         let exec = team.exec(2);
         let budgets = member_budgets(&team);
@@ -287,7 +287,7 @@ fn a_fork_sized_child_of_a_team_token_is_not_oversubscribed() {
     on_two_cpus(|| {
         let set = own_cpus();
         let team = spinning_pool(2, budget).into_team(2).expect("an idle pool");
-        assert_eq!(own_cpus(), set, "into_team leaves the caller's mask");
+        assert_eq!(own_cpus(), set[..1], "into_team pins the caller");
         let seen = std::sync::Mutex::new(None);
         team.exec(2)
             .fork_sized(&[2], |_, mut child| {
@@ -585,15 +585,11 @@ fn a_placed_team_is_priced_at_the_nodes_its_placement_spans() {
     assert_eq!(children, [one, one]);
 }
 
-/// threadteam-rs#62: the memo is refreshed by the pin section of a whole-team
-/// scope, not by a mint and not by a narrower scope. On a thread another library
-/// restricts while nothing is placed, the mints before the next whole-team scope
-/// keep the count the thread had, and that scope is paced by it; its pin section
-/// then reads the mask anyway, so every mint after it is paced by the restricted
-/// set.
+/// threadteam-rs#49, #154: the set the team was placed in decides its pace, not
+/// the mask its leader has at the moment. Other code that narrows or widens the
+/// leader changes no budget.
 #[test]
-fn a_mask_changed_by_another_library_is_seen_by_the_scope_that_follows() {
-    use crate::park::THROTTLED_POLLS;
+fn the_saved_set_paces_a_placed_team_whatever_the_leaders_mask_is() {
     let all = own_cpus();
     if all.len() < 4 {
         eprintln!("skipped: need at least 4 allowed CPUs for a 4-participant team");
@@ -601,79 +597,18 @@ fn a_mask_changed_by_another_library_is_seen_by_the_scope_that_follows() {
     }
     let budget = 50_000;
     let team = spinning_pool(4, budget).into_team(4).expect("an idle pool");
-    // One mint on the wide mask caches the count of that mask. No scope, so
-    // nothing moves the thread and the memo keeps it.
-    drop(team.exec(4));
-    // Restrict the calling thread behind the crate: one CPU for four
-    // participants.
-    if !set_own_cpus(&all[..1]) {
-        eprintln!("skipped: cannot restrict the calling thread to one CPU");
-        return;
+    for mask in [&all[..1], &all[1..2], &all[..]] {
+        assert!(set_own_cpus(mask), "a mask other code sets");
+        let over = team
+            .exec(4)
+            .team(|t| t.over)
+            .expect("a team token opens its scope");
+        assert!(!over, "4 participants placed on {} CPUs", all.len());
+        let kept = member_budgets(&team);
+        assert!(kept.iter().all(|&b| b == budget), "{kept:?}");
     }
-    // A narrower root scope runs no pin section, so it reads nothing. With no
-    // placement recorded (this team never opened a whole-team scope) it pins
-    // nothing either, so the memo keeps the old count however many of them run.
-    // Once a placement exists the narrower scope pins its leader at the home CPU
-    // and gives it its mask back, and those two mask changes clear the memo (see
-    // the last case of this test).
-    for _ in 0..3 {
-        team.exec(2)
-            .team(|_| {})
-            .expect("a narrower team token opens its scope");
-    }
-    let exec = team.exec(4);
-    let stale = member_budgets(&team);
-    assert!(
-        stale.iter().all(|&b| b == budget),
-        "neither a mint nor a narrower scope reads the mask: {stale:?}"
-    );
-    drop(exec);
-    // The whole-team scope reads the mask in its pin section, but it is still
-    // paced by the count the thread had: the budgets are set at the mint.
-    let inside = std::sync::Mutex::new(None);
-    team.exec(4)
-        .team(|t| {
-            let awake = t.awake.expect("a pool");
-            let budgets: Vec<u32> = t.ids.iter().map(|&id| awake.slot_spin_budget(id)).collect();
-            *inside.lock().unwrap() = Some((t.over, budgets));
-        })
-        .expect("a team token opens its scope");
-    let (over, budgets) = inside.into_inner().unwrap().expect("the scope ran");
-    assert!(!over, "the scope itself keeps the stale decision");
-    assert!(
-        budgets.iter().all(|&b| b == budget),
-        "and the stale budget: {budgets:?}"
-    );
-    // Every mint after it is paced by the restricted set.
-    let exec = team.exec(4);
-    let throttled = member_budgets(&team);
-    assert!(
-        throttled.iter().all(|&b| b == THROTTLED_POLLS),
-        "the pin section refreshed the memo: {throttled:?}"
-    );
-    drop(exec);
-    // A narrower scope does refresh the memo once the team has a placement: the
-    // narrower token pins its leader at the home CPU and gives it its mask back,
-    // and both are mask changes of ours. Four participants on the two CPUs that
-    // hold the home are oversubscribed, so a refreshed count shows as the
-    // throttled budget.
-    assert!(set_own_cpus(&all[..4]), "widening the calling thread");
-    team.exec(4)
-        .team(|_| {})
-        .expect("a whole-team scope records the placement");
-    drop(team.exec(4));
-    assert!(set_own_cpus(&all[..2]), "two CPUs that hold the home");
-    team.exec(2)
-        .team(|_| {})
-        .expect("a narrower scope pins its leader home");
-    let exec = team.exec(4);
-    let refreshed = member_budgets(&team);
-    assert!(
-        refreshed.iter().all(|&b| b == THROTTLED_POLLS),
-        "the home pin of the narrower scope cleared the memo: {refreshed:?}"
-    );
-    drop(exec);
-    assert!(set_own_cpus(&all), "restoring the calling thread mask");
+    drop(team);
+    assert_eq!(own_cpus(), all, "the original set, not one seen meanwhile");
 }
 
 /// threadteam-rs#62: with participant pinning off no scope of this crate touches
@@ -718,173 +653,143 @@ fn a_pool_with_pinning_off_never_refreshes_the_count() {
     assert!(set_own_cpus(&all), "restoring the calling thread mask");
 }
 
-/// threadteam-rs#77: an outermost section of a team token finds the leader
-/// already placed on the CPU no member takes, and pins nothing. The check counts
-/// the placements this thread made (`pin::leader_pins`), so a section that re-pins
-/// the leader shows up however the mask happens to look: the leader is home either
-/// way, and only the syscalls tell "held" from "taken again and given back".
-///
-/// The second half is what keeps the count honest: a token minted per section
-/// holds its own pin, so the counter does move there.
+/// Every participant's `(index, mask)` in one section of `team`.
+#[cfg(target_os = "linux")]
+fn masks_in(exec: Exec<'_>) -> Vec<Vec<usize>> {
+    let seen = std::sync::Mutex::new(Vec::new());
+    let _ = exec.broadcast(|i| seen.lock().unwrap().push((i, own_cpus())));
+    let mut rows = seen.into_inner().unwrap();
+    rows.sort_by_key(|&(index, _)| index);
+    rows.into_iter().map(|(_, mask)| mask).collect()
+}
+
+/// threadteam-rs#154: the leader is pinned when the team is made and by nothing
+/// else: no token of either kind, no section and no scope takes a pin
+/// (`pin::leader_pins` counts them), and the mask stays the home between them.
 #[cfg(target_os = "linux")]
 #[test]
-fn an_outermost_section_does_not_re_pin_the_leader() {
+fn only_making_the_team_pins_the_leader() {
     let set = own_cpus();
     if set.len() < 3 {
         eprintln!("skipped: need at least 3 allowed CPUs");
         return;
     }
     let width = set.len().min(4);
-    let team = pool(width).into_team(width).expect("an idle pool");
     let home = vec![set[0]];
-    let mut exec = team.exec(width);
     let before = crate::pin::leader_pins();
-    for _ in 0..8 {
-        // Every outermost entry a token dispatches without opening a scope.
-        exec.reborrow()
-            .for_ranges(width, NonZeroUsize::MIN, |_r| {});
-        exec.reborrow().fork(width, |_, _| {});
-        let _ = exec.reborrow().broadcast(|_i| {});
-        assert_eq!(
-            own_cpus(),
-            home,
-            "the leader stays on the CPU no member takes"
-        );
-    }
-    assert_eq!(
-        crate::pin::leader_pins() - before,
-        1,
-        "one pin for the token, none for its sections"
-    );
-    assert_eq!(own_cpus(), home, "the pin is in force between sections");
-    drop(exec);
-    assert_eq!(own_cpus(), set, "the token gives the caller its set back");
-
-    let per_token = crate::pin::leader_pins();
+    let mut team = pool(width).into_team(width).expect("an idle pool");
+    assert_eq!(crate::pin::leader_pins() - before, 1);
+    assert_eq!(own_cpus(), home, "pinned before any token");
     for _ in 0..8 {
         team.exec(width)
             .for_ranges(width, NonZeroUsize::MIN, |_r| {});
-    }
-    assert_eq!(
-        crate::pin::leader_pins() - per_token,
-        8,
-        "a token minted per section holds a pin of its own"
-    );
-    assert_eq!(own_cpus(), set, "and gives it back with the token");
-}
-
-/// threadteam-rs#77 and #123: an exclusive token (`Team::exec_mut`) pins its
-/// leader at its first parallel entry, not at mint, holds the pin across its
-/// sections and gives the set back when it drops; a token that stayed inline
-/// pins nothing.
-#[cfg(target_os = "linux")]
-#[test]
-fn an_exclusive_token_holds_its_pin_from_its_first_parallel_entry() {
-    let set = own_cpus();
-    if set.len() < 3 {
-        eprintln!("skipped: need at least 3 allowed CPUs");
-        return;
-    }
-    let width = set.len().min(4);
-    let mut team = pool(width).into_team(width).expect("an idle pool");
-    let home = vec![set[0]];
-    let before = crate::pin::leader_pins();
-    {
-        let mut exec = team.exec_mut(width);
-        exec.reborrow().fork(1, |_, _| {});
-        assert_eq!(own_cpus(), set, "inline work pins nothing");
-        assert_eq!(crate::pin::leader_pins(), before);
-        for _ in 0..8 {
-            exec.reborrow()
-                .for_ranges(width, NonZeroUsize::MIN, |_r| {});
-            exec.reborrow().fork(width, |_, _| {});
-            let _ = exec.reborrow().broadcast(|_i| {});
-            assert_eq!(own_cpus(), home, "the leader stays home");
-        }
-        assert_eq!(
-            crate::pin::leader_pins() - before,
-            1,
-            "one pin for the token"
-        );
-    }
-    assert_eq!(own_cpus(), set, "the token gives the caller its set back");
-    let inline = crate::pin::leader_pins();
-    for _ in 0..4 {
+        team.exec(width).fork(width, |_, _| {});
+        team.exec_mut(width).fork(width, |_, _| {});
         team.exec_mut(width).fork(1, |_, _| {});
+        let _ = team.exec(width).broadcast(|_i| {});
+        for clause in [ProcBind::Close, ProcBind::Spread, ProcBind::Unpinned] {
+            team.exec(width)
+                .proc_bind(clause)
+                .team(|t| t.run(|_, _| {}))
+                .expect("a team token opens its scope");
+        }
+        assert_eq!(own_cpus(), home, "still home between tokens");
     }
-    assert_eq!(
-        crate::pin::leader_pins(),
-        inline,
-        "inline tokens pin nothing"
-    );
-    assert_eq!(own_cpus(), set);
-    // Unwinding out of a parallel entry still gives the set back.
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         team.exec_mut(width).fork(width, |i, _| assert_ne!(i, 0));
     }));
     assert!(r.is_err());
-    assert_eq!(own_cpus(), set, "restored on unwind");
+    assert_eq!(own_cpus(), home, "a panic in a section ends no placement");
+    assert_eq!(crate::pin::leader_pins() - before, 1, "one pin in all");
+    drop(team);
+    assert_eq!(own_cpus(), set, "the team gives the caller its set back");
 }
 
-/// threadteam-rs#77: a token whose leader already holds the pin still places its
-/// members when it opens a whole-team root scope. The leader runs on `{S[0]}` and
-/// cannot read `S` from its own mask, so `exec::pin_scope` takes the set from the
-/// placement the token holds (`pin::placed_set`); without that the scope would
-/// read one CPU, place nobody and count a skip.
+/// threadteam-rs#154: a refused member pin fails the creation, undoes the pins
+/// that were made, and leaves a pool that makes a team afterwards.
+#[cfg(target_os = "linux")]
 #[test]
-fn a_scope_of_a_placed_token_still_places_its_members() {
+fn a_refused_pin_rolls_the_team_back() {
+    let set = own_cpus();
+    if set.len() < 3 {
+        eprintln!("skipped: need at least 3 allowed CPUs");
+        return;
+    }
+    let pool = pool(3);
+    pool.awake
+        .refuse_pin
+        .store(set[2] + 1, std::sync::atomic::Ordering::Relaxed);
+    let err = pool.into_team(3).expect_err("one member is not pinned");
+    assert_eq!(err.reason(), crate::Refused::PinFailed);
+    assert_eq!(own_cpus(), set, "the caller has its set back");
+    let pool = err.into_pool();
+    assert_eq!(
+        participant_masks_of_workers(&pool),
+        vec![set.clone(); 3],
+        "and so has every worker"
+    );
+    pool.awake
+        .refuse_pin
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    let team = pool.into_team(3).expect("the thread leads no team now");
+    let want: Vec<Vec<usize>> = set[..3].iter().map(|&c| vec![c]).collect();
+    assert_eq!(masks_in(team.exec(3)), want);
+}
+
+/// The masks of a pool's workers outside any team.
+#[cfg(target_os = "linux")]
+fn participant_masks_of_workers(pool: &Pool) -> Vec<Vec<usize>> {
+    pool.inner().broadcast(|_| own_cpus())
+}
+
+/// threadteam-rs#154: members lent by `external` are back on their CPUs in the
+/// next section, without a new root scope, also when the call unwinds; so is the
+/// member that leads a `fork` child and calls `external` itself.
+#[cfg(target_os = "linux")]
+#[test]
+fn lent_members_are_pinned_again_before_team_work() {
     let set = own_cpus();
     if set.len() < 4 {
         eprintln!("skipped: need at least 4 allowed CPUs");
         return;
     }
-    let width = set.len().min(4);
-    let team = pool(width).into_team(width).expect("an idle pool");
-    let mut exec = team.exec(width);
-    // The token's pin, taken by an outermost section.
-    exec.reborrow()
-        .for_ranges(width, NonZeroUsize::MIN, |_r| {});
-    assert_eq!(own_cpus(), vec![set[0]], "the leader is home");
-    let skips = team.pool().pin_skips();
-    let seen = std::sync::Mutex::new(Vec::new());
-    exec.team(|mut team| {
-        team.reborrow().run_with(|p| {
-            seen.lock().unwrap().push((p.index(), own_cpus()));
+    let team = pool(4).into_team(4).expect("an idle pool");
+    let want: Vec<Vec<usize>> = set[..4].iter().map(|&c| vec![c]).collect();
+    let mut exec = team.exec(4);
+    let nap = || std::thread::sleep(Duration::from_millis(5));
+    for round in 0..20 {
+        let inside = exec.reborrow().external(|_| {
+            nap();
+            own_cpus()
         });
-    })
-    .expect("the token opens its scope");
-    assert_eq!(
-        team.pool().pin_skips(),
-        skips,
-        "the scope places the members from the set the token holds"
-    );
-    let mut rows = seen.into_inner().unwrap();
-    rows.sort_by_key(|&(index, _)| index);
-    assert_eq!(rows.len(), width, "every participant ran a share");
-    assert_eq!(rows[0].1, vec![set[0]], "the leader stays home");
-    let members: Vec<usize> = rows[1..].iter().map(|(_, mask)| mask[0]).collect();
-    let mut sorted = members.clone();
-    sorted.sort_unstable();
-    sorted.dedup();
-    assert_eq!(
-        sorted.len(),
-        width - 1,
-        "each member on its own CPU: {members:?}"
-    );
-    assert!(
-        !members.contains(&set[0]),
-        "and none of them on the leader's CPU: {members:?}"
-    );
-    assert_eq!(own_cpus(), vec![set[0]], "the pin survives the scope");
-    drop(exec);
-    assert_eq!(own_cpus(), set, "the token gives the caller its set back");
+        assert_eq!(inside, set, "lent work runs on the whole set");
+        assert_eq!(masks_in(exec.reborrow()), want, "round {round}");
+    }
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        exec.reborrow().external(|_| {
+            nap();
+            panic!("boom")
+        })
+    }));
+    assert!(r.is_err());
+    assert_eq!(masks_in(exec.reborrow()), want, "after an unwind");
+    let after = std::sync::Mutex::new(Vec::new());
+    exec.reborrow().fork(2, |k, mut child| {
+        if k == 1 {
+            let wide = child.reborrow().external(|_| own_cpus());
+            after.lock().unwrap().push((wide, own_cpus()));
+        }
+    });
+    let after = after.into_inner().unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].0, set);
+    assert_eq!(after[0].1.len(), 1, "the child's leader goes on pinned");
+    assert_eq!(masks_in(exec), want);
 }
 
 /// threadteam-rs#77: a root scope of *another* pool entered while this thread
-/// holds a team token's leader pin still reads the one-CPU mask and places
-/// nobody, as it did before. `pin::placed_set` answers only for the token that
-/// holds the pin: another pool's members would otherwise be mapped onto the CPUs
-/// of a team that is still using them.
+/// leads a `Team` reads the one-CPU mask and places nobody: another pool's members
+/// would otherwise be mapped onto the CPUs of a team that is still using them.
 #[test]
 fn a_root_scope_of_another_pool_places_nobody_on_a_held_leader() {
     let set = own_cpus();
@@ -909,7 +814,8 @@ fn a_root_scope_of_another_pool_places_nobody_on_a_held_leader() {
     );
     assert_eq!(own_cpus(), vec![set[0]], "and the token's pin is untouched");
     drop(exec);
-    assert_eq!(own_cpus(), set, "the token gives the caller its set back");
+    drop(team);
+    assert_eq!(own_cpus(), set, "the team gives the caller its set back");
 }
 
 /// The region's own `proc_bind` clause pins the members, not only the place

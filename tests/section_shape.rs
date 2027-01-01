@@ -230,7 +230,8 @@ fn parked_group_heads_keep_a_section_flat() {
     let hot = team(u32::MAX);
     section(&hot);
     assert!(section(&hot) > 0, "hot members took the flat shape");
-    // Members park almost at once; wait until every member is asleep.
+    drop(hot); // a thread leads one team at a time
+               // Members park almost at once; wait until every member is asleep.
     let cold = team(1);
     section(&cold);
     let deadline = std::time::Instant::now() + Duration::from_secs(30);

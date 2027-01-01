@@ -140,9 +140,10 @@ fn members_park_after_the_spin_but_stay_reserved_and_wake_on_dispatch() {
     }
     // A Rayon job runs on the single free worker, never on a parked member.
     let hits = AtomicUsize::new(0);
+    let pool = team.pool();
     std::thread::scope(|s| {
         s.spawn(|| {
-            Exec::new(team.pool(), 2).unwrap().fork(8, |_, _| {
+            Exec::new(pool, 2).unwrap().fork(8, |_, _| {
                 hits.fetch_add(1, Ordering::Relaxed);
             });
         });
@@ -150,32 +151,42 @@ fn members_park_after_the_spin_but_stay_reserved_and_wake_on_dispatch() {
     assert_eq!(hits.load(Ordering::Relaxed), 8);
 }
 
+/// threadteam-rs#154: a thread leads one team at a time. The refusal hands the
+/// pool back unchanged, holds for a team that is not pinned too, and ends with the
+/// first team; another thread may lead a team of its own meanwhile.
 #[test]
-fn concurrent_mint_from_two_threads_serializes_the_leaders() {
+fn a_second_team_on_a_leading_thread_is_refused() {
     let _w = watchdog();
-    let team = pool(4, Duration::from_millis(1)).into_team(4).unwrap();
-    let inside = AtomicUsize::new(0);
-    let max_inside = AtomicUsize::new(0);
-    let order = Mutex::new(Vec::new());
-    std::thread::scope(|s| {
-        for t in 0..3 {
-            let (team, inside, max_inside, order) = (&team, &inside, &max_inside, &order);
+    for width in [4, 1] {
+        let first = pool(4, Duration::ZERO).into_team(width).unwrap();
+        let err = pool(2, Duration::ZERO)
+            .into_team(2)
+            .expect_err("this thread leads a team");
+        assert_eq!(err.reason(), Refused::AlreadyLeads);
+        assert!(err.to_string().contains("already leads a team"));
+        let second = err.into_pool();
+        assert_eq!(second.resident_members(), 0, "nothing was reserved");
+        // `Pool` is `Send`: the other way out is another thread.
+        std::thread::scope(|s| {
             s.spawn(move || {
-                for _ in 0..5 {
-                    let mut exec = team.exec(4);
-                    let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
-                    max_inside.fetch_max(now, Ordering::SeqCst);
-                    exec.reborrow()
-                        .fork(4, |_, _| std::thread::sleep(Duration::from_micros(300)));
-                    order.lock().unwrap().push(t);
-                    inside.fetch_sub(1, Ordering::SeqCst);
-                    drop(exec);
-                }
+                let team = second.into_team(2).expect("a thread of its own");
+                let hits = AtomicUsize::new(0);
+                team.exec(2).fork(2, |_, _| {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                });
+                assert_eq!(hits.into_inner(), 2);
             });
-        }
-    });
-    assert_eq!(max_inside.load(Ordering::SeqCst), 1);
-    assert_eq!(order.into_inner().unwrap().len(), 15);
+        });
+        let pool = first.into_pool();
+        drop(pool.into_team(2).expect("the first team is gone"));
+    }
+    // A failed creation leaves no mark either.
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        let _team = pool(2, Duration::ZERO).into_team(2).unwrap();
+        panic!("unwinds through the team");
+    }));
+    assert!(r.is_err());
+    assert!(pool(2, Duration::ZERO).into_team(2).is_ok());
 }
 
 #[test]
@@ -184,9 +195,9 @@ fn try_exec_reports_busy_and_exec_panics_on_reentry() {
     let team = pool(3, Duration::from_millis(1)).into_team(3).unwrap();
     let exec = team.exec(3);
     assert_eq!(team.try_exec(3).unwrap_err(), Refused::Busy);
-    std::thread::scope(|s| {
-        s.spawn(|| assert_eq!(team.try_exec(3).unwrap_err(), Refused::Busy));
-    });
+    // The token may travel; it is the team's one token wherever it is.
+    let exec = std::thread::scope(|s| s.spawn(move || exec).join().unwrap());
+    assert_eq!(team.try_exec(3).unwrap_err(), Refused::Busy);
     let r = catch_unwind(AssertUnwindSafe(|| {
         let _ = team.exec(3);
     }));
@@ -284,9 +295,10 @@ fn plain_tokens_are_unchanged_next_to_a_team() {
     let _w = watchdog();
     let team = pool(4, Duration::from_millis(1)).into_team(3).unwrap(); // 2 members, 2 free workers
     let hits = AtomicUsize::new(0);
+    let pool = team.pool();
     std::thread::scope(|s| {
         s.spawn(|| {
-            Exec::new(team.pool(), 2).unwrap().fork(8, |_, _| {
+            Exec::new(pool, 2).unwrap().fork(8, |_, _| {
                 hits.fetch_add(1, Ordering::Relaxed);
             });
         });
@@ -358,13 +370,12 @@ fn lend_the_members_through_external_and_take_them_back() {
                                                    // free worker that enters the pool plus the three lent members.
     let threads = Mutex::new(HashSet::new());
     let b = Barrier::new(4);
+    let inner = team.pool(); // `Pool` is `Sync`, the `Team` is not
     let width = exec.reborrow().external(|w| {
-        Exec::new(team.pool(), w.get())
-            .unwrap()
-            .fork(w.get(), |_, _| {
-                threads.lock().unwrap().insert(std::thread::current().id());
-                b.wait();
-            });
+        Exec::new(inner, w.get()).unwrap().fork(w.get(), |_, _| {
+            threads.lock().unwrap().insert(std::thread::current().id());
+            b.wait();
+        });
         w.get()
     });
     assert_eq!(width, 4, "the width handed over stays the budget");

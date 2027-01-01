@@ -125,6 +125,9 @@ fn team_broadcast_from_a_foreign_worker_does_not_nest() {
         .unwrap()
         .into_team(WIDTH)
         .unwrap();
+    // A `Team` stays on its thread (threadteam-rs#154); its token travels, and the
+    // outer items take turns with it.
+    let token = std::sync::Mutex::new(team.exec(WIDTH));
     let max = AtomicUsize::new(0);
     let runs = AtomicUsize::new(0);
     let items = 500usize;
@@ -138,7 +141,10 @@ fn team_broadcast_from_a_foreign_worker_does_not_nest() {
             d.get()
         });
         max.fetch_max(depth, Ordering::Relaxed);
-        team.exec(WIDTH)
+        token
+            .lock()
+            .unwrap()
+            .reborrow()
             .broadcast(|i| {
                 std::hint::black_box(i);
                 runs.fetch_add(1, Ordering::Relaxed);

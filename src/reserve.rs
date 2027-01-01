@@ -138,7 +138,7 @@ pub struct Team {
     /// The creating thread's side: the mark that it leads a team and its pin on
     /// `S[0]`. Makes the `Team` neither `Send` nor `Sync`.
     leads: crate::pin::Leads,
-    core: TeamCore,
+    pub(crate) core: TeamCore,
 }
 
 /// The part of a [`Team`] its tokens refer to. It is `Sync`, so tokens and their

@@ -1181,12 +1181,11 @@ mod tests {
         );
     }
 
-    /// A pin a team token holds answers for that token only: a scope of another
-    /// team, or of a plain pool token, reads the one-CPU mask and places nobody
-    /// instead of mapping its members onto the CPUs this team is using
-    /// (threadteam-rs#77).
+    /// The team binding of a thread: one at a time, `S` stays the set the thread
+    /// leads in, a leader that other code widened is put back for good, and the
+    /// drop restores `S` (threadteam-rs#154).
     #[test]
-    fn a_held_pin_answers_only_for_the_token_that_holds_it() {
+    fn a_thread_is_bound_once_and_gets_its_set_back() {
         let Some(wide) = read_here() else {
             return; // not Linux, or no affinity support: nothing to place
         };
@@ -1196,34 +1195,24 @@ mod tests {
         let mut first_cpu = [0u16; 1];
         assert_eq!(cpus(&wide, &mut first_cpu), 1, "a CPU in a non-empty mask");
         let home = usize::from(first_cpu[0]);
-        let owner = next_owner();
-        if !super::place(&wide, home, owner) {
+        assert!(!leads_here());
+        let leads = Leads::claim().expect("a free thread");
+        assert!(Leads::claim().is_none(), "one team at a time, also unbound");
+        if !leads.bind(&wide, home) {
             eprintln!("skipped: the kernel refused to pin this thread");
             return;
         }
-        let here = read_here().expect("a mask to read");
-        assert_eq!(count(&here), 1, "the pin narrowed this thread");
-        assert_eq!(
-            placed_set(&here, owner).map(|set| count(&set)),
-            Some(count(&wide)),
-            "its own token gets the set it leads in"
-        );
-        for (owner, why) in [
-            (next_owner(), "a token of another team"),
-            (NO_OWNER, "a plain pool token"),
-        ] {
-            assert!(
-                placed_set(&here, owner).is_none(),
-                "{why} is told nothing and places nobody"
-            );
-        }
-        release(owner);
-        assert_eq!(
-            count(&read_here().expect("a mask to read")),
-            count(&wide),
-            "the token gives the set back"
-        );
-        assert!(placed_set(&wide, owner).is_none(), "and records nothing");
+        assert!(is_here(home));
+        assert_eq!(available(), count(&wide), "it leads |S| CPUs");
+        assert!(home_pin(home + 1, leads.owner()).is_none());
+        // Other code widens the thread: the next entry puts the pin back and
+        // hands out no guard that would undo it.
+        assert!(set_here(&wide));
+        assert!(home_pin(home + 1, leads.owner()).is_none());
+        assert!(is_here(home), "back home, and staying there");
+        drop(leads);
+        assert_eq!(read_here().map(|m| count(&m)), Some(count(&wide)));
+        assert!(!leads_here(), "the thread may lead another team");
     }
 
     /// threadteam-rs#62: the CPU count is read once per thread, and a mask

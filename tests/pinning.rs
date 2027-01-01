@@ -379,7 +379,7 @@ fn team_external_widens_the_leader_for_the_call_and_restores_the_pin() {
     })
     .expect("a team token opens its scope");
     drop(exec);
-    assert_eq!(own_cpus(), before, "the token's end leaves the mask alone");
+    assert_eq!(own_cpus(), home, "the token's end leaves the mask alone");
     drop(team);
     assert_eq!(own_cpus(), before, "the leader's mask after the team");
 }
@@ -427,14 +427,11 @@ fn leader_share(exec: Exec<'_>) -> (Option<usize>, Vec<usize>) {
     seen.into_inner().unwrap().unwrap_or_else(sample)
 }
 
-/// The thread that creates a `Team` keeps its own CPU set (#52): every token it
-/// mints dispatches with the leader on `{S[0]}` without opening a team scope
-/// (`fork_sized`, `for_ranges`, any budget), and **holds that pin until it
-/// drops**, so the leader stays off the CPUs its members hold between sections
-/// (threadteam-rs#77). `into_team`, and the caller after the token is dropped,
-/// see their whole set.
+/// threadteam-rs#154: making a `Team` pins the calling thread on `S[0]`, where it
+/// stays between sections, between tokens and across a panic, until the team is
+/// released. Every token dispatches with the leader on `{S[0]}`.
 #[test]
-fn a_team_token_holds_its_leaders_pin_until_it_drops() {
+fn a_team_holds_its_leaders_pin_until_it_is_released() {
     let _w = watchdog();
     let set = own_cpus();
     if set.len() < 3 {
@@ -443,47 +440,42 @@ fn a_team_token_holds_its_leaders_pin_until_it_drops() {
     }
     let width = set.len().min(4);
     let pool = builder(width, true).build().unwrap();
-    let before = own_cpus();
+    assert_eq!(own_cpus(), set, "a pool pins nobody");
     let team = pool.into_team(width).expect("an idle pool");
-    let width = team.size().get();
     let home = vec![set[0]];
-    assert_eq!(own_cpus(), before, "the leader after into_team");
+    assert_eq!(own_cpus(), home, "the leader after into_team");
     for round in 0..10 {
         let budget = if round % 2 == 0 { width } else { 2 };
         let mut exec = team.exec(budget);
-        // The token's pin: the leader is home from the first section on, and
-        // stays there between sections, which is what keeps it off the CPUs the
-        // members are pinned to (threadteam-rs#77).
         for call in 0..3 {
             let (cpu, mask) = leader_share(exec.reborrow());
             assert_eq!(mask, home, "round {round}, call {call}: the leader's share");
             assert_eq!(cpu, Some(set[0]), "round {round}, call {call}: its CPU");
-            assert_eq!(own_cpus(), home, "round {round}, call {call}: still placed");
         }
-        // The masks the ranges ran under: the leader's chunk must be on home,
-        // which is what `home_pin` in `Exec::for_ranges` is for. Without the
-        // assertion the call leaves no trace and the guard can be deleted.
         let masks = Mutex::new(Vec::new());
         exec.for_ranges(64, NonZeroUsize::new(16).unwrap(), |_| {
             masks.lock().unwrap().push(own_cpus());
         });
-        let masks = masks.into_inner().unwrap();
-        assert!(
-            masks.contains(&home),
-            "round {round}: for_ranges ran the leader off {home:?}: {masks:?}"
-        );
-        // `for_ranges` consumed the token, so its drop just gave the caller its
-        // own set back.
+        assert!(masks.into_inner().unwrap().contains(&home));
         assert_eq!(
             own_cpus(),
-            before,
+            home,
             "round {round}: the caller after the token"
         );
     }
     assert_eq!(team.pool().pin_skips(), 0);
     drop(team);
-    assert_eq!(own_cpus(), before, "the caller after the team");
+    assert_eq!(own_cpus(), set, "the caller after the team");
+    // Also when a panic unwinds through the team's owner.
+    let unwound = std::panic::catch_unwind(|| {
+        let team = builder(width, true).build().unwrap().into_team(width);
+        let team = team.expect("an idle pool");
+        team.exec(width).fork(width, |k, _| assert_ne!(k, 1));
+    });
+    assert!(unwound.is_err());
+    assert_eq!(own_cpus(), set, "the caller after an unwind");
 }
+
 /// A `Team` token's `broadcast` places its leader too: it is one of the section
 /// entries a token dispatches without opening a scope (`Exec::broadcast`), and
 /// nothing else in this file reaches it through a team token.
@@ -512,7 +504,7 @@ fn a_team_broadcast_places_its_leader() {
     assert_eq!(seen.len(), width, "every participant ran");
 }
 
-/// `into_pool` changes no mask either.
+/// `into_pool` releases the team, so the caller has its set back.
 #[test]
 fn into_pool_gives_the_leader_its_mask_back() {
     let _w = watchdog();
@@ -523,48 +515,72 @@ fn into_pool_gives_the_leader_its_mask_back() {
     }
     let pool = builder(3, true).build().unwrap();
     let team = pool.into_team(3).expect("an idle pool");
-    assert_eq!(own_cpus(), set, "the caller after into_team");
+    assert_eq!(own_cpus(), set[..1], "the caller after into_team");
     let _pool = team.into_pool();
     assert_eq!(own_cpus(), set);
 }
 
-/// #52: `into_team` gives the calling thread its own CPU set back, also while
-/// the team lives and after a section it dispatched. The engine-construction
-/// path (`CpuEngine::new`, `pool.into_team(width)`) runs on a caller thread
-/// that is not ours, and its mask decides what a vendor thread pool built there
-/// gets.
+/// The layouts of threadteam-rs#154: one team, successive operations that split
+/// its budget differently, a fresh token for each. Every participant is on its own
+/// CPU in every layout, and it is the same CPU each time: participant `k` of the
+/// team is always on `S[k]`, and a group is a run of neighbours.
 #[test]
-fn into_team_leaves_the_callers_cpu_set_as_it_was() {
+fn every_layout_of_the_budget_runs_on_the_same_placement() {
     let _w = watchdog();
     let set = own_cpus();
-    if set.len() < 2 {
-        eprintln!("skipped: the process has fewer than 2 allowed CPUs");
+    let width = [16, 8, 4].into_iter().find(|&w| w <= set.len());
+    let Some(width) = width else {
+        eprintln!("skipped: need at least 4 allowed CPUs");
         return;
-    }
-    let width = set.len().min(4);
+    };
+    let unit = width / 4;
+    let layouts = [
+        vec![unit; 4],
+        vec![2 * unit; 2],
+        vec![2 * unit, unit, unit],
+        vec![width],
+    ];
     let pool = builder(width, true).build().unwrap();
-    let before = own_cpus();
     let team = pool.into_team(width).expect("an idle pool");
-    let width = team.size().get();
-    assert_eq!(own_cpus(), before, "the caller's set after into_team");
-    // A section it dispatches narrows the leader for that section only.
-    let shares = flat_shares(team.exec(width));
-    assert_eq!(
-        shares[0].1,
-        vec![set[0]],
-        "the leader's mask in the section"
-    );
-    assert_eq!(own_cpus(), before, "the caller's set after the section");
+    for round in 0..5 {
+        for layout in &layouts {
+            for scope in [false, true] {
+                let seen = Mutex::new(Vec::new());
+                let starts: Vec<usize> = layout
+                    .iter()
+                    .scan(0, |at, &n| Some(std::mem::replace(at, *at + n)))
+                    .collect();
+                let mut slots = vec![0usize; layout.len()];
+                team.exec(width)
+                    .fork_sized_slots(layout, &mut slots, |g, slot, mut group| {
+                        *slot = group.budget().get();
+                        let record = |i: usize| {
+                            seen.lock().unwrap().push((starts[g] + i, own_cpus()));
+                        };
+                        if scope {
+                            group.team(|t| t.run(|i, _| record(i))).unwrap();
+                        } else {
+                            group.broadcast(record).unwrap();
+                        }
+                    })
+                    .unwrap();
+                assert_eq!(&slots, layout, "every group has its budget");
+                let mut seen = seen.into_inner().unwrap();
+                seen.sort();
+                let want: Vec<_> = (0..width).map(|k| (k, vec![set[k]])).collect();
+                assert_eq!(seen, want, "round {round}, layout {layout:?}");
+            }
+        }
+    }
     assert_eq!(team.pool().pin_skips(), 0);
-    drop(team);
-    assert_eq!(own_cpus(), before, "the caller's set after the team");
 }
 
-/// #52: a thread started while a team lives inherits the caller's whole set,
-/// not the one CPU the leader holds during a section. A vendor library that
-/// builds its thread pool from the engine's thread is this shape.
+/// The cost of the held pin, as documented on `Team`: a thread and a child process
+/// started by the leader inherit its one CPU; started inside `TeamExec::external`
+/// they have the whole set. A `Pool` this crate builds there is not confined, and
+/// neither is a team made from it on a thread of its own.
 #[test]
-fn a_thread_spawned_while_a_team_lives_is_not_confined_to_one_cpu() {
+fn what_the_leader_starts_inherits_one_cpu_unless_external_starts_it() {
     let _w = watchdog();
     let set = own_cpus();
     if set.len() < 2 {
@@ -572,21 +588,45 @@ fn a_thread_spawned_while_a_team_lives_is_not_confined_to_one_cpu() {
         return;
     }
     let width = set.len().min(4);
-    let pool = builder(width, true).build().unwrap();
-    let before = own_cpus();
-    let team = pool.into_team(width).expect("an idle pool");
-    let width = team.size().get();
-    let spawned = std::thread::scope(|s| s.spawn(own_cpus).join().unwrap());
-    assert_eq!(spawned, before, "a thread started after into_team");
-    // The same after a section of the team: the leader has its set back.
-    flat_shares(team.exec(width));
-    let spawned = std::thread::scope(|s| s.spawn(own_cpus).join().unwrap());
-    assert_eq!(spawned, before, "a thread started after a section");
+    let team = builder(width, true)
+        .build()
+        .unwrap()
+        .into_team(width)
+        .expect("an idle pool");
+    let thread = || std::thread::scope(|s| s.spawn(own_cpus).join().unwrap());
+    let child = || {
+        let out = std::process::Command::new("nproc")
+            .env_remove("OMP_NUM_THREADS")
+            .env_remove("OMP_THREAD_LIMIT")
+            .output()
+            .expect("nproc runs");
+        String::from_utf8_lossy(&out.stdout).trim().parse::<usize>()
+    };
+    assert_eq!(thread(), set[..1]);
+    assert_eq!(child(), Ok(1));
+    team.exec(width)
+        .team(|mut t| {
+            t.external(|| {
+                assert_eq!(thread(), set);
+                assert_eq!(child(), Ok(set.len()));
+                // Building a pool in here must not end the widening.
+                let (pool, origin) = origin_pool(2, true);
+                assert_eq!(own_cpus(), set);
+                // Every worker has started, and recorded its mask, after this.
+                Exec::new(&pool, 2).unwrap().broadcast(|_| {}).unwrap();
+                assert_eq!(origin.all(), vec![set.clone(); 2]);
+            });
+        })
+        .expect("a team token opens its scope");
+    let (pool, origin) = origin_pool(2, true);
+    assert_eq!(own_cpus(), set[..1], "the leader is home after the build");
+    Exec::new(&pool, 2).unwrap().broadcast(|_| {}).unwrap();
+    assert_eq!(origin.all(), vec![set.clone(); 2], "its workers have S");
 }
 
 /// A root scope opened on the creating thread places the members in the
 /// caller's `S`, widens the leader in `external` for the call, leaves the
-/// leader on `{S[0]}` for the scope and gives it `S` back at the end of it.
+/// leader on `{S[0]}` for the scope and after it.
 #[test]
 fn a_scope_on_the_creating_thread_places_the_members_in_the_teams_set() {
     let _w = watchdog();
@@ -611,7 +651,7 @@ fn a_scope_on_the_creating_thread_places_the_members_in_the_teams_set() {
                 assert_eq!(own_cpus(), home, "after external");
             })
             .expect("a team token opens its scope");
-        assert_eq!(own_cpus(), before, "after the scope");
+        assert_eq!(own_cpus(), home, "after the scope");
     }
     for (index, mask) in seen.take() {
         assert_eq!(mask, vec![set[index]], "participant {index}");
@@ -619,9 +659,9 @@ fn a_scope_on_the_creating_thread_places_the_members_in_the_teams_set() {
     assert_eq!(team.pool().pin_skips(), 0);
 }
 
-/// A team is `Send` and `Sync`. A token used on another thread places that
-/// thread for its sections, from the set the team recorded, and leaves its mask
-/// as it found it; the creating thread is not touched.
+/// A `Team` stays on its thread, but its token may travel. A token used on another
+/// thread places that thread for its sections, on the team's `S[0]`, and leaves its
+/// mask as it found it; the team's own thread is not touched.
 #[test]
 fn a_token_used_on_another_thread_places_only_that_thread() {
     let _w = watchdog();
@@ -631,19 +671,23 @@ fn a_token_used_on_another_thread_places_only_that_thread() {
         return;
     }
     let width = set.len().min(4);
-    let pool = builder(width, true).build().unwrap();
-    let team = pool.into_team(width).expect("an idle pool");
-    let width = team.size().get();
-    let home = vec![set[0]];
-    std::thread::scope(|s| {
-        s.spawn(|| {
-            let mine = own_cpus();
-            let (_, mask) = leader_share(team.exec(width));
+    let (tx, rx) = std::sync::mpsc::channel::<Exec<'static>>();
+    // Started before the team, so that it has the whole set.
+    let other = std::thread::spawn({
+        let (home, set) = (vec![set[0]], set.clone());
+        move || {
+            let exec = rx.recv().unwrap();
+            assert_eq!(own_cpus(), set);
+            let (_, mask) = leader_share(exec);
             assert_eq!(mask, home, "the other thread leads on the team's S[0]");
-            assert_eq!(own_cpus(), mine, "nor moved by the drop");
-        });
+            assert_eq!(own_cpus(), set, "and has its set back");
+        }
     });
-    assert_eq!(own_cpus(), set, "the creating thread keeps its own mask");
+    let pool = builder(width, true).build().unwrap();
+    let team = Box::leak(Box::new(pool.into_team(width).expect("an idle pool")));
+    tx.send(team.exec(width)).unwrap();
+    other.join().unwrap();
+    assert_eq!(own_cpus(), set[..1], "the team's own thread stays home");
 }
 
 /// A team token reborrowed before it opens its scope is still the team: the
@@ -681,11 +725,11 @@ fn a_reborrowed_team_token_places_its_leader_for_the_scope() {
         Some(home.clone()),
         "the leader's mask in its share"
     );
-    // A scope of a reborrowed token does not end the leader's pin either: the
-    // token holds it (threadteam-rs#77).
+    // Neither a scope nor a token ends the leader's pin: the team holds it.
     assert_eq!(own_cpus(), home, "the leader's mask after the scope");
     drop(exec);
-    assert_eq!(own_cpus(), before, "the caller's mask after the token");
+    drop(team);
+    assert_eq!(own_cpus(), before, "the caller's mask after the team");
 }
 
 /// A child token that was handed out without a dispatch of its own
@@ -708,7 +752,7 @@ fn a_child_reached_without_a_dispatch_still_places_its_leader() {
     let seen = Mutex::new(None);
     team.exec(width)
         .fork_sized(&[width], |_, child| {
-            assert_eq!(own_cpus(), before, "an inline share pins nothing");
+            assert_eq!(own_cpus(), home, "an inline share runs at home");
             child.fork(width, |k, _| {
                 if k == 0 {
                     *seen.lock().unwrap() = Some(own_cpus());
@@ -718,10 +762,12 @@ fn a_child_reached_without_a_dispatch_still_places_its_leader() {
         .unwrap();
     assert_eq!(
         seen.into_inner().unwrap(),
-        Some(home),
+        Some(home.clone()),
         "the leader's mask in the child's section"
     );
-    assert_eq!(own_cpus(), before, "the caller's mask afterwards");
+    assert_eq!(own_cpus(), home, "the caller's mask afterwards");
+    drop(team);
+    assert_eq!(own_cpus(), before);
 }
 
 /// A member that leads a child keeps its own share's CPU: a lent call restores
@@ -769,141 +815,57 @@ fn a_member_led_child_keeps_its_own_cpu_after_a_lent_call() {
     );
 }
 
-/// A whole-team root scope decides the placement of the team, and a section a
-/// token dispatches afterwards follows it: the leader goes home to the CPU the
-/// members of the latest placement left free, also when the team was created on
-/// a mask too small for it.
+/// The placement is decided once, from the caller's set when the team is made: a
+/// team that did not fit then stays unplaced when the caller's set grows, and no
+/// scope, clause or narrower mask moves the participants of a placed one. At the
+/// end the caller has its original set, not one it had meanwhile.
 #[test]
-fn a_whole_team_scope_replaces_the_teams_placement() {
-    let _w = watchdog();
-    let all = own_cpus();
-    if all.len() < 5 {
-        eprintln!("skipped: need at least 5 allowed CPUs");
-        return;
-    }
-    // A team created on two CPUs cannot place four participants.
-    let Some(_two) = Restrict::to(&all[..2]) else {
-        eprintln!("skipped: cannot restrict the calling thread to two CPUs");
-        return;
-    };
-    let pool = builder(4, true).build().unwrap();
-    let team = pool.into_team(4).expect("an idle pool");
-    let width = team.size().get();
-    assert_eq!(
-        team.pool().pin_skips(),
-        1,
-        "the creation scope placed nobody"
-    );
-    // Widened, the next whole-team scope places the team, and records it.
-    let set = all[..4].to_vec();
-    let Some(_four) = Restrict::to(&set) else {
-        eprintln!("skipped: cannot restrict the calling thread to four CPUs");
-        return;
-    };
-    let seen = Seen::default();
-    team.exec(width)
-        .team(|mut t| t.reborrow().run_with(|p| seen.record(p.index())))
-        .expect("a team token opens its scope");
-    for (index, mask) in seen.take() {
-        assert_eq!(mask, vec![set[index]], "participant {index} in the scope");
-    }
-    // A section dispatched without a scope goes home, to a CPU no member has.
-    let shares = flat_shares(team.exec(width));
-    assert_eq!(shares[0].1, vec![set[0]], "the leader's mask in a section");
-    for (k, (_, mask)) in shares.iter().enumerate().skip(1) {
-        assert_eq!(mask, &vec![set[k]], "member {k} in a section");
-    }
-    assert_eq!(team.pool().pin_skips(), 1, "no further skip");
-}
-
-/// A second whole-team scope **replaces** the recorded placement, so a section
-/// that follows goes home to the CPU *that* placement left free. A team of two
-/// on four CPUs is enough: the first scope records `all[0]`, the second records
-/// a different first CPU, and the following section's leader must move to it.
-#[test]
-fn a_second_placement_replaces_the_recorded_home() {
+fn nothing_after_into_team_changes_the_placement() {
     let _w = watchdog();
     let all = own_cpus();
     if all.len() < 4 {
         eprintln!("skipped: need at least 4 allowed CPUs");
         return;
     }
-    let pool = builder(2, true).build().unwrap();
-    let team = pool.into_team(2).expect("an idle pool");
-    let width = team.size().get();
-    assert_eq!(width, 2);
-    // First placement: the leader's home is `all[0]`, the member's CPU `all[1]`.
-    let Some(_first) = Restrict::to(&all[..2]) else {
-        eprintln!("skipped: cannot restrict the calling thread to two CPUs");
-        return;
-    };
-    team.exec(width)
-        .team(|mut t| t.reborrow().run_with(|_| ()))
-        .expect("a team token opens its scope");
-    assert_eq!(team.pool().pin_skips(), 0, "two participants, two CPUs");
-    // Second placement on a set whose first CPU is not the first one: the
-    // record has to move from `all[0]` to `all[1]`.
-    let second = all[1..4].to_vec();
-    let Some(_second) = Restrict::to(&second) else {
-        eprintln!("skipped: cannot restrict the calling thread to three CPUs");
-        return;
-    };
-    team.exec(width)
-        .team(|mut t| t.reborrow().run_with(|_| ()))
-        .expect("a team token opens its scope");
-    assert_eq!(team.pool().pin_skips(), 0, "two participants, three CPUs");
-    // A section dispatched without a scope follows the *second* placement. It
-    // fails when the record keeps the first home (`all[0]`, outside this set, so
-    // nothing is pinned and the leader keeps all three CPUs), which is the
-    // update `a_whole_team_scope_replaces_the_teams_placement` cannot see on a
-    // four-CPU host: that test's scopes place once.
-    let shares = flat_shares(team.exec(width));
-    assert_eq!(
-        shares[0].1,
-        vec![second[0]],
-        "the leader's mask in a section of the second placement"
-    );
-    for (k, (_, mask)) in shares.iter().enumerate().skip(1) {
-        assert_eq!(mask, &vec![second[k]], "member {k} in a section");
+    {
+        let Some(_two) = Restrict::to(&all[..2]) else {
+            eprintln!("skipped: cannot restrict the calling thread to two CPUs");
+            return;
+        };
+        let pool = builder(4, true).build().unwrap();
+        let team = pool.into_team(4).expect("an idle pool");
+        assert_eq!(team.pool().pin_skips(), 1, "it was not placed");
+        assert_eq!(own_cpus(), all[..2], "so the caller keeps its set");
+        assert!(set_own_cpus(&all));
+        for (k, (_, mask)) in flat_shares(team.exec(4)).iter().enumerate() {
+            assert!(mask.len() > 1, "participant {k} was placed on {mask:?}");
+        }
+        assert_eq!(team.pool().pin_skips(), 1, "nothing tried again");
+        drop(team);
+        assert_eq!(own_cpus(), all, "an unplaced team restores nothing");
     }
-}
-
-/// A scope that cannot be placed clears the placement, so a later section does
-/// not send its leader to a CPU a member of an older placement holds.
-#[test]
-fn a_scope_that_cannot_be_placed_clears_the_placement() {
-    let _w = watchdog();
-    let set = own_cpus();
-    if set.len() < 4 {
-        eprintln!("skipped: need at least 4 allowed CPUs");
-        return;
+    assert!(set_own_cpus(&all));
+    let team = builder(3, true)
+        .build()
+        .unwrap()
+        .into_team(3)
+        .expect("an idle pool");
+    for mask in [&all[..1], &all[1..3], &all[2..4], &all[..]] {
+        assert!(set_own_cpus(mask));
+        for clause in [ProcBind::Spread, ProcBind::Unpinned, ProcBind::Close] {
+            team.exec(3)
+                .proc_bind(clause)
+                .team(|t| t.run(|_, _| {}))
+                .expect("a team token opens its scope");
+        }
+        for (k, (_, mask)) in flat_shares(team.exec(3)).iter().enumerate().skip(1) {
+            assert_eq!(mask, &vec![all[k]], "member {k}");
+        }
     }
-    let pool = builder(3, true).build().unwrap();
-    let team = pool.into_team(3).expect("an idle pool");
-    let width = team.size().get();
-    let before = own_cpus();
-    let shares = flat_shares(team.exec(width));
-    assert_eq!(shares[0].1, vec![set[0]], "the leader's mask in a section");
-    // One CPU cannot host three participants: the members are unpinned and the
-    // placement is cleared.
-    let Some(_one) = Restrict::to(&set[2..3]) else {
-        eprintln!("skipped: cannot restrict the calling thread to one CPU");
-        return;
-    };
-    team.exec(width)
-        .team(|mut t| {
-            t.reborrow().run_with(|p| {
-                if p.index() > 0 {
-                    assert!(own_cpus().len() > 1, "member {} was placed", p.index());
-                }
-            })
-        })
-        .expect("a team token opens its scope");
-    drop(_one);
-    assert_eq!(team.pool().pin_skips(), 1, "the scope could not be placed");
-    // The leader is not sent home to a CPU that may now be a member's.
-    let shares = flat_shares(team.exec(width));
-    assert_eq!(shares[0].1, before, "the leader stays where its caller is");
+    assert_eq!(own_cpus(), all[..1], "a widened leader went back home");
+    assert_eq!(team.pool().pin_skips(), 0);
+    drop(team);
+    assert_eq!(own_cpus(), all);
 }
 
 #[test]
@@ -944,53 +906,17 @@ fn an_unrelated_token_of_a_placed_teams_pool_never_pins_its_caller() {
 }
 
 #[test]
-fn a_released_or_unpinned_team_leaves_its_caller_alone() {
+fn a_released_team_leaves_its_pool_unplaced() {
     let _w = watchdog();
     let set = own_cpus();
     if set.len() < 3 {
         eprintln!("skipped: need at least 3 allowed CPUs");
         return;
     }
-    let width = set.len().min(3);
-    let pool = builder(width, true).build().unwrap();
-    let team = pool.into_team(width).expect("an idle pool");
-    let width = team.size().get();
-    // A root scope that cannot be placed (entered from another thread with a
-    // one-CPU mask) unpins the members.
-    let entered = std::thread::scope(|s| {
-        s.spawn(|| {
-            if !set_own_cpus(&set[..1]) {
-                eprintln!("skipped: cannot restrict a thread to one CPU");
-                return false;
-            }
-            team.exec(width)
-                .team(|_| assert_eq!(own_cpus(), vec![set[0]]))
-                .expect("a team token opens its scope");
-            true
-        })
-        .join()
-        .unwrap()
-    });
-    if !entered {
-        return;
-    }
-    assert_eq!(team.pool().pin_skips(), 1);
-    // The members are unpinned and the placement is cleared, so nothing sends
-    // the leader anywhere either.
-    let shares = flat_shares(team.exec(width));
-    assert_eq!(shares[0].1, set, "the leader's mask");
-    for (k, (_, mask)) in shares.iter().enumerate().skip(1) {
-        assert!(mask.len() > 1, "member {k} kept a pin: {mask:?}");
-    }
-
-    // Placed again, then released: the pool keeps nothing of the team's.
-    team.exec(width)
-        .team(|_| {})
-        .expect("a team token opens its scope");
-    assert_eq!(own_cpus(), set, "the team pins nobody between sections");
-    let pool = team.into_pool();
-    assert_eq!(own_cpus(), set, "into_pool changed the mask");
-    let (_, mask) = leader_share(Exec::new(&pool, width).unwrap());
+    let pool = builder(3, true).build().unwrap();
+    let pool = pool.into_team(3).expect("an idle pool").into_pool();
+    assert_eq!(own_cpus(), set);
+    let (_, mask) = leader_share(Exec::new(&pool, 3).unwrap());
     assert_eq!(mask, set, "the caller's mask after the team");
 }
 
@@ -1124,7 +1050,8 @@ fn a_narrower_root_scope_places_its_leader_on_the_teams_home() {
         "the leader's mask through a reborrow"
     );
     drop(exec);
-    assert_eq!(own_cpus(), set, "the scope gives the caller its mask back");
+    drop(team);
+    assert_eq!(own_cpus(), set, "the team gives the caller its mask back");
 }
 
 /// The path of #33 and #45: a team from `into_team` and nothing but plain team
@@ -1225,7 +1152,6 @@ fn a_lent_member_restores_its_mask_before_it_serves_rayon() {
     }
     let width = set.len().min(4);
     let (pool, origin) = origin_pool(width, true);
-    let before = own_cpus();
     let team = pool.into_team(width).expect("an idle pool");
     let width = team.size().get();
     let mut exec = team.exec(width);
@@ -1236,9 +1162,10 @@ fn a_lent_member_restores_its_mask_before_it_serves_rayon() {
     // and the jobs it forks run on the others.
     let inside = AtomicUsize::new(0);
     let job_masks = Mutex::new(Vec::new());
+    let inner = team.pool(); // `Pool` is `Sync`, the `Team` is not
     let lent_caller = exec.external(|width| {
         let here = own_cpus();
-        Exec::new(team.pool(), width.get())
+        Exec::new(inner, width.get())
             .unwrap()
             .fork(width.get(), |_, _| {
                 inside.fetch_add(1, Ordering::Relaxed);
@@ -1247,7 +1174,7 @@ fn a_lent_member_restores_its_mask_before_it_serves_rayon() {
         here
     });
     assert_eq!(
-        lent_caller, before,
+        lent_caller, set,
         "the thread that ran the lent call kept a pin"
     );
     assert_eq!(inside.load(Ordering::Relaxed), width);
@@ -1303,65 +1230,6 @@ fn a_team_wider_than_the_callers_set_is_not_pinned_and_the_skip_is_counted() {
     }
     assert_eq!(pool.pin_skips(), 1, "the skip is counted");
     assert_eq!(own_cpus(), before, "the leader's mask after the scope");
-}
-
-/// A scope whose caller cannot be home for the team's recorded set places
-/// nobody: the members pinned earlier restore their own masks instead of
-/// keeping a placement whose leader CPU this caller is not allowed on.
-#[test]
-fn a_persistent_team_pinned_on_a_wide_set_unpins_when_a_scope_cannot_be_placed() {
-    let _w = watchdog();
-    let all = own_cpus();
-    if all.len() < 4 {
-        eprintln!("skipped: need at least 4 allowed CPUs");
-        return;
-    }
-    let width = 4;
-    let (pool, origin) = origin_pool(width, true);
-    let team = pool.into_team(width).expect("an idle pool");
-    // First scope from the whole set: the members are pinned.
-    let pinned = Seen::default();
-    team.exec(width)
-        .team(|mut t| t.reborrow().run_with(|p| pinned.record(p.index())))
-        .expect("a team token opens its scope");
-    for (index, mask) in &pinned.take()[1..] {
-        assert_eq!(
-            mask,
-            &vec![all[*index]],
-            "participant {index} on the wide set"
-        );
-    }
-    // Second scope from another thread that is allowed two CPUs, neither of
-    // them the team's `S[0]`: the leader cannot be home there and two CPUs
-    // cannot host four participants, so nobody is placed and the members pinned
-    // by the first scope restore their own masks for this one.
-    let cpus = vec![all[1], all[2]];
-    let narrow = Seen::default();
-    let entered = std::thread::scope(|s| {
-        s.spawn(|| {
-            if !set_own_cpus(&cpus) {
-                eprintln!("skipped: cannot restrict a thread to {cpus:?}");
-                return false;
-            }
-            team.exec(width)
-                .team(|mut t| t.reborrow().run_with(|p| narrow.record(p.index())))
-                .expect("a team token opens its scope");
-            true
-        })
-        .join()
-        .unwrap()
-    });
-    if !entered {
-        return;
-    }
-    for (index, mask) in &narrow.take()[1..] {
-        assert!(mask.len() > 1, "participant {index} kept a pin: {mask:?}");
-        assert!(
-            origin.all().contains(mask),
-            "participant {index} on {mask:?}"
-        );
-    }
-    assert_eq!(team.pool().pin_skips(), 1);
 }
 
 #[test]
@@ -1505,8 +1373,8 @@ fn a_team_as_wide_as_the_mask_gives_every_participant_its_own_cpu() {
     assert_eq!(team.size().get(), width, "a team as wide as the mask");
     assert_eq!(
         own_cpus(),
-        set,
-        "into_team leaves the creating thread's set alone"
+        set[..1],
+        "into_team pins the creating thread on S[0]"
     );
     {
         let mut exec = team.exec(width);
@@ -1579,31 +1447,29 @@ fn external_lets_a_nested_team_place_its_own_leader() {
         .unwrap()
         .into_team(2)
         .expect("an idle pool");
-    let team_b = builder(2, true)
-        .build()
-        .unwrap()
-        .into_team(2)
-        .expect("an idle pool");
+    let pool_b = builder(2, true).build().unwrap();
     let home = vec![set[0]];
-    let wide = own_cpus();
+    let wide = set.clone();
     team_a
         .exec(2)
         .team(|mut t| {
             assert_eq!(own_cpus(), home, "the leader of a at scope entry");
             t.external(|| {
                 assert_eq!(own_cpus(), wide, "a's leader is wide inside external");
-                team_b
-                    .exec(2)
-                    .broadcast(|i| {
-                        if i == 0 {
-                            assert_eq!(
-                                own_cpus(),
-                                home,
-                                "b's leader runs on b's home, not on a's wide mask"
-                            );
-                        }
+                // A second `Team` would outlive this call, so it is refused here
+                // as anywhere on a leading thread; a scope is fine.
+                let err = builder(2, true).build().unwrap().into_team(2);
+                assert_eq!(err.unwrap_err().reason(), threadteam::Refused::AlreadyLeads);
+                Exec::new(&pool_b, 2)
+                    .unwrap()
+                    .team(|_| {
+                        assert_eq!(
+                            own_cpus(),
+                            home,
+                            "b's leader runs on b's home, not on a's wide mask"
+                        );
                     })
-                    .expect("a root token from a plain thread");
+                    .expect("an idle pool");
                 assert_eq!(own_cpus(), wide, "the wide mask is back after b's section");
             });
             // The enclosing placement *record* has to survive the nested section
@@ -1622,8 +1488,8 @@ fn external_lets_a_nested_team_place_its_own_leader() {
         .expect("a team token opens its scope");
     assert_eq!(
         own_cpus(),
-        wide,
-        "the caller keeps its mask after both scopes"
+        home,
+        "the caller still leads a after both scopes"
     );
 }
 
@@ -1650,41 +1516,31 @@ fn two_nested_externals_each_place_their_own_leader() {
         .unwrap()
         .into_team(2)
         .expect("an idle pool");
-    let team_b = builder(2, true)
-        .build()
-        .unwrap()
-        .into_team(2)
-        .expect("an idle pool");
-    let team_c = builder(2, true)
-        .build()
-        .unwrap()
-        .into_team(2)
-        .expect("an idle pool");
+    let pool_b = builder(2, true).build().unwrap();
+    let pool_c = builder(2, true).build().unwrap();
     let home = vec![set[0]];
-    let wide = own_cpus();
+    let wide = set.clone();
     team_a
         .exec(2)
         .team(|mut ta| {
             ta.external(|| {
                 assert_eq!(own_cpus(), wide, "level 1 is wide");
-                team_b
-                    .exec(2)
+                Exec::new(&pool_b, 2)
+                    .unwrap()
                     .team(|mut tb| {
                         assert_eq!(own_cpus(), home, "b's leader placed inside a's external");
                         tb.external(|| {
                             assert_eq!(own_cpus(), wide, "level 2 is wide");
-                            team_c
-                                .exec(2)
-                                .broadcast(|i| {
-                                    if i == 0 {
-                                        assert_eq!(
-                                            own_cpus(),
-                                            home,
-                                            "c's leader placed inside b's external"
-                                        );
-                                    }
+                            Exec::new(&pool_c, 2)
+                                .unwrap()
+                                .team(|_| {
+                                    assert_eq!(
+                                        own_cpus(),
+                                        home,
+                                        "c's leader placed inside b's external"
+                                    );
                                 })
-                                .expect("a root token from a plain thread");
+                                .expect("an idle pool");
                             assert_eq!(own_cpus(), wide, "level 2 is wide again");
                         });
                         assert_eq!(own_cpus(), home, "b's leader is back on its home");
@@ -1695,7 +1551,7 @@ fn two_nested_externals_each_place_their_own_leader() {
             assert_eq!(own_cpus(), home, "a's leader is back on its home");
         })
         .expect("a team token opens its scope");
-    assert_eq!(own_cpus(), wide, "the caller keeps its mask");
+    assert_eq!(own_cpus(), home, "the caller still leads a");
 }
 
 /// The protection on the other side still holds: a leader already confined to
@@ -1721,11 +1577,7 @@ fn a_second_placement_in_the_same_scope_is_refused() {
         .unwrap()
         .into_team(2)
         .expect("an idle pool");
-    let nested = builder(2, true)
-        .build()
-        .unwrap()
-        .into_team(2)
-        .expect("an idle pool");
+    let nested = builder(2, true).build().unwrap();
     let home = vec![inner[0]];
     team.exec(2)
         .team(|_t| {
@@ -1733,73 +1585,14 @@ fn a_second_placement_in_the_same_scope_is_refused() {
             // (a) Same scope, no widening: the thread is already on the one CPU
             // this placement gives it, so a second placement is refused and the
             // nested section runs on that CPU.
-            nested
-                .exec(2)
-                .broadcast(|i| {
-                    if i == 0 {
-                        assert_eq!(own_cpus(), home, "no second placement inside the scope");
-                    }
+            Exec::new(&nested, 2)
+                .unwrap()
+                .team(|_| {
+                    assert_eq!(own_cpus(), home, "no second placement inside the scope");
                 })
-                .expect("a root token from a plain thread");
+                .expect("an idle pool");
+            assert_eq!(nested.pin_skips(), 1);
             assert_eq!(own_cpus(), home, "the mask after the nested section");
-        })
-        .expect("a team token opens its scope");
-}
-
-/// A mask that has left the recorded placement is refused rather than narrowed:
-/// the leader is never moved outside the set its own placement was made in.
-#[test]
-fn a_mask_that_left_the_placement_is_not_narrowed() {
-    let _w = watchdog();
-    let set = own_cpus();
-    if set.len() < 3 {
-        eprintln!("skipped: need at least 3 allowed CPUs");
-        return;
-    }
-    let _restrict = match Restrict::to(&set[..2]) {
-        Some(r) => r,
-        None => {
-            eprintln!("skipped: cannot restrict the calling thread to 2 CPUs");
-            return;
-        }
-    };
-    let inner = own_cpus();
-    let team = builder(2, true)
-        .build()
-        .unwrap()
-        .into_team(2)
-        .expect("an idle pool");
-    let nested = builder(2, true)
-        .build()
-        .unwrap()
-        .into_team(2)
-        .expect("an idle pool");
-    let home = vec![inner[0]];
-    team.exec(2)
-        .team(|mut t| {
-            assert_eq!(own_cpus(), home, "the leader of the first scope");
-            t.external(|| {
-                assert_eq!(own_cpus(), inner, "the recorded set inside external");
-                if !set_own_cpus(&set[..3]) {
-                    eprintln!("skipped: cannot widen the calling thread");
-                    return;
-                }
-                let widened = own_cpus();
-                assert!(widened.len() > inner.len(), "{widened:?} vs {inner:?}");
-                nested
-                    .exec(2)
-                    .broadcast(|i| {
-                        if i == 0 {
-                            assert_eq!(
-                                own_cpus(),
-                                widened,
-                                "a mask outside the placement is refused, not narrowed"
-                            );
-                        }
-                    })
-                    .expect("a root token from a plain thread");
-                assert_eq!(own_cpus(), widened, "the widened mask is left alone");
-            });
         })
         .expect("a team token opens its scope");
 }
@@ -1851,7 +1644,7 @@ fn the_default_placement_places_inside_the_callers_set() {
 
 /// The leader and member invariants of the placement under the default
 /// (`[Auto, Close]`), which the tests above check under an explicit `Close`: the leader
-/// keeps `S` between sections and after `into_team`, `TeamExec::external`
+/// is home from `into_team` until the team is released, `TeamExec::external`
 /// widens it to `S` for the call and puts `{S[0]}` back, and every member
 /// restores the mask it saved before it returns its thread to Rayon.
 #[test]
@@ -1877,7 +1670,7 @@ fn the_default_placement_keeps_the_leader_and_member_invariants() {
     let home = vec![set[0]];
     let team = pool.into_team(width).expect("an idle pool");
     let width = team.size().get();
-    assert_eq!(own_cpus(), before, "the leader keeps S after into_team");
+    assert_eq!(own_cpus(), home, "the leader is pinned by into_team");
     for round in 0..3 {
         let mut exec = team.exec(width);
         exec.team(|mut t| {
@@ -1892,7 +1685,7 @@ fn the_default_placement_keeps_the_leader_and_member_invariants() {
         assert_eq!(mask, home, "round {round}: the leader for one section");
         assert_eq!(own_cpus(), home, "round {round}: the pin between sections");
         drop(exec);
-        assert_eq!(own_cpus(), before, "round {round}: S after the token");
+        assert_eq!(own_cpus(), home, "round {round}: home after the token");
     }
     let pool = team.into_pool();
     assert_eq!(own_cpus(), before, "the leader's mask after the team");

@@ -134,12 +134,13 @@ fn an_exclusive_width_one_token_is_pinned_to_the_set() {
     let _restore = Restore(wide.clone());
     let mut team = pool_on(&set).into_team(1).unwrap();
     check_exclusive_entries(&mut team, &wide, &set);
+    drop(team);
+    // A team of two holds its leader on the set's first CPU, entries or not.
     let mut team = pool_on(&set).into_team(2).unwrap();
-    team.exec_mut(2)
-        .team(|t| assert_eq!(t.size().get(), 2))
-        .unwrap();
+    assert_eq!(own_cpus(), set[..1]);
+    check_exclusive_entries(&mut team, &set[..1], &set);
+    drop(team);
     assert_eq!(own_cpus(), wide);
-    check_exclusive_entries(&mut team, &wide, &set);
 }
 
 #[test]
@@ -155,12 +156,11 @@ fn a_width_one_token_of_a_placed_team_is_pinned_to_the_set() {
     let Some((wide, set)) = setup() else { return };
     let _restore = Restore(wide.clone());
     let team = pool_on(&set).into_team(2).unwrap();
-    // A whole-team scope places the members and records the team's placement.
-    team.exec(2)
-        .team(|t| assert_eq!(t.size().get(), 2))
-        .unwrap();
+    // Making the team placed it: the leader is home between the entries too.
+    assert_eq!(own_cpus(), set[..1]);
+    check_entries(&team, &set[..1], &set);
+    drop(team);
     assert_eq!(own_cpus(), wide);
-    check_entries(&team, &wide, &set);
 }
 
 #[test]

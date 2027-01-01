@@ -1192,7 +1192,8 @@ fn a_refused_restore_at_the_end_of_a_reservation_refuses_the_next_one() {
                 );
             }
             let mut next = Exec::new(&pool, 4).unwrap().proc_bind(clause);
-            let r = next.team(|_| panic!("a scope opened with a member on a wrong mask"));
+            // `Ok` is a scope that opened with a member on a wrong mask.
+            let r = next.team(|_| ());
             awake.hold_members.store(false, Ordering::SeqCst);
             assert_eq!(r, Err(crate::Refused::Unavailable), "{hold} {clause:?}");
             assert_eq!(own_cpus(), set, "the leader has its set back");
@@ -1212,8 +1213,11 @@ fn a_refused_restore_at_the_end_of_a_reservation_refuses_the_next_one() {
         .expect("the workers are free");
     let alive = |tid: &i32| std::path::Path::new(&format!("/proc/self/task/{tid}")).exists();
     assert!(tids.iter().all(alive));
+    let awake = std::sync::Arc::clone(awake);
     drop(pool);
-    assert!(!tids.iter().any(alive), "kept for the next pool");
+    assert!(awake.any_owed(), "the drop saw the worker without its mask");
+    // `/proc` can list a thread for a moment after it was joined.
+    eventually("kept for the next pool", || !tids.iter().any(alive));
 }
 
 /// threadteam-rs#154: the budget is split four ways in turn, `[8, 4, 2, 2]` at 16

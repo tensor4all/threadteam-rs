@@ -213,6 +213,11 @@ struct Slot {
     /// Set by the leader while the member's thread is lent to Rayon
     /// (`Exec::external` on a team token).
     lent: AtomicBool,
+    /// Reservations of this member that ended, counted by the releasing leader
+    /// before it stores `IDLE`. A new leader can claim the slot before the member
+    /// has seen `IDLE`; the count tells the member, at the first section of the new
+    /// reservation, that the placement it still has is the old one's.
+    released: AtomicUsize,
     /// The mask this member saved before pinning itself; only the member thread
     /// of this slot touches it (see [`crate::pin::SavedMask`]).
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
@@ -233,6 +238,7 @@ impl Slot {
             idle_yield: AtomicBool::new(false),
             spin_budget: AtomicU32::new(crate::park::THROTTLED_POLLS),
             lent: AtomicBool::new(false),
+            released: AtomicUsize::new(0),
             saved: crate::pin::SavedMask::new(),
             park: Parker::new(),
         }
@@ -320,6 +326,11 @@ pub(crate) struct Awake {
     /// The CPU plus one whose pin a member reports as refused (tests).
     #[cfg(test)]
     pub(crate) refuse_pin: AtomicUsize,
+    /// Members look at nothing in their slot until the next section is published
+    /// (tests): a release and a new claim then always come before the member has
+    /// seen the end of its reservation.
+    #[cfg(test)]
+    pub(crate) hold_members: AtomicBool,
     /// The NUMA node each slot's member was pinned onto by the last root scope
     /// that placed it, `pin::NO_NODE` when unknown. Written only when the team
     /// row has a multi-node term, read only to price a section (Relaxed: a
@@ -376,6 +387,8 @@ impl Awake {
             pin_skips: AtomicU64::new(0),
             #[cfg(test)]
             refuse_pin: AtomicUsize::new(0),
+            #[cfg(test)]
+            hold_members: AtomicBool::new(false),
             nodes: (0..width)
                 .map(|_| AtomicU16::new(crate::pin::NO_NODE))
                 .collect(),
@@ -544,6 +557,9 @@ impl Awake {
             s.idle_spin_ns.store(ns, Ordering::Relaxed);
             s.idle_yield
                 .store(policy.idle_runs_rayon(), Ordering::Relaxed);
+            // Before `IDLE`: the claim that reads `IDLE`, and so every section it
+            // publishes, comes after this count.
+            s.released.fetch_add(1, Ordering::Relaxed);
             s.state.store(IDLE, Ordering::SeqCst);
             s.park.wake();
         }
@@ -999,8 +1015,15 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
     let mut transient: Option<Nap> = None;
     let mut was_lent = false;
     let mut reserved = true;
+    // The reservations of this slot whose end the member acted on. No section has
+    // run in this loop yet, so there is no placement an earlier end could leave.
+    let mut released = slot.released.load(Ordering::Relaxed);
     trace!(aw, Some(id), Enter);
     loop {
+        #[cfg(test)]
+        while aw.hold_members.load(Ordering::SeqCst) && slot.gen.load(Ordering::SeqCst) == seen {
+            std::thread::yield_now();
+        }
         let state = slot.state.load(Ordering::Acquire);
         // Pinning ends with the reservation, and it ends on this thread: a
         // member restores its own mask before it leaves `RESERVED` and before
@@ -1062,6 +1085,16 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
                 } else {
                     seen = g;
                     waiter = None;
+                    // The first section of a new reservation: a placement that is
+                    // left belongs to the previous one, whose end this member may
+                    // not have seen (claimed again at once). It goes before the
+                    // check below could retry it. `gen` was read with Acquire, so
+                    // the count is at least that of the claim behind this section.
+                    let ended = slot.released.load(Ordering::Relaxed);
+                    if ended != released {
+                        released = ended;
+                        slot.saved.restore();
+                    }
                     let ptr = slot.ptr.load(Ordering::Relaxed);
                     let arg = slot.arg.load(Ordering::Relaxed);
                     // SAFETY: the leader keeps the section alive until its

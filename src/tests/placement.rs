@@ -953,6 +953,68 @@ fn a_member_that_cannot_return_to_its_cpu_runs_no_team_work() {
     assert_eq!(participant_masks_of_workers(&pool), vec![set; 4]);
 }
 
+/// threadteam-rs#154: a placement ends with its reservation also for a member that is
+/// claimed again before it saw the release. A member that could not return to its CPU
+/// does not try that CPU again for the next reservation, which opens as on any idle
+/// worker while the system still refuses the old pin.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_member_reclaimed_after_a_failed_rebind_has_no_old_place() {
+    use std::sync::atomic::Ordering;
+    let set = own_cpus();
+    if set.len() < 4 {
+        eprintln!("skipped: need at least 4 allowed CPUs");
+        return;
+    }
+    let mut pool = pool(4);
+    for clause in [ProcBind::Unpinned, ProcBind::Close] {
+        for retried in [true, false] {
+            let team = pool.into_team(4).expect("an idle pool");
+            let mut members = team.reservation_ids().to_vec();
+            members.sort_unstable();
+            let awake = &team.pool().awake;
+            awake.refuse_pin.store(set[2] + 1, Ordering::Relaxed);
+            team.exec(4)
+                .external(|_| std::thread::sleep(Duration::from_millis(20)));
+            if retried {
+                // The refusal is known to the member before the release.
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    team.exec(4).fork(4, |_, _| {});
+                }));
+                assert!(r.is_err(), "the rebind is refused");
+            }
+            awake.hold_members.store(true, Ordering::SeqCst);
+            // Every member is in the hold, or parked, before the release.
+            std::thread::sleep(Duration::from_millis(5));
+            pool = team.into_pool();
+            let mut want = vec![set.clone(); 4];
+            if clause != ProcBind::Unpinned {
+                // Participant 2's pin is still refused: it stays on its own mask.
+                for k in [0, 1, 3] {
+                    want[k] = vec![set[k]];
+                }
+            }
+            let mut exec = Exec::new(&pool, 4).unwrap().proc_bind(clause);
+            let masks = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut claimed = Vec::new();
+                let masks = std::sync::Mutex::new(vec![Vec::new(); 4]);
+                exec.team(|team| {
+                    claimed = team.ids.to_vec();
+                    team.run(|i, _| masks.lock().unwrap()[i] = own_cpus());
+                })
+                .expect("the members are idle");
+                assert_eq!(claimed, members, "the same workers");
+                masks.into_inner().unwrap()
+            }));
+            pool.awake.hold_members.store(false, Ordering::SeqCst);
+            pool.awake.refuse_pin.store(0, Ordering::Relaxed);
+            let masks = masks.expect("the new scope opens");
+            assert_eq!(masks, want, "{clause:?}, retried {retried}");
+        }
+    }
+    assert_eq!(participant_masks_of_workers(&pool), vec![set; 4]);
+}
+
 /// threadteam-rs#154: the budget is split four ways in turn, `[8, 4, 2, 2]` at 16
 /// participants among them. Every participant reads its mask and its own count of
 /// affinity writes in every layout: the masks are right and the count never moves.

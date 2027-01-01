@@ -918,8 +918,10 @@ impl<'team> TeamExec<'team> {
     ///
     /// All participants are inside the section at the same time, so they
     /// are on distinct threads: this is the acknowledgement that precedes
-    /// any user section. A member that was claimed before it had undone the pin of
-    /// its previous reservation undoes it here: this scope places nobody.
+    /// any user section. A member drops the placement of its previous reservation
+    /// before the section (`awake::member_loop`); one that was placed in this
+    /// reservation, or could not get its mask back then, does so here: this scope
+    /// places nobody.
     pub(crate) fn acknowledge(&mut self) {
         self.unpin_section();
     }

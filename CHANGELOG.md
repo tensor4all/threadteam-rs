@@ -33,7 +33,8 @@ All notable changes to `threadteam` are recorded here. The format follows
 - **What foreign code does to a lent member's affinity ends with the call (#154):** the member returns to its CPU, and its
   mask from before the reservation comes back at the release. A member that the system does not let back on its CPU runs
   no team work: its share panics on the leader, until a retry at a later section succeeds.
-- **A worker claimed right after a pinned scope no longer carries that pin into an unpinned one.**
+- **A worker claimed right after a pinned scope no longer carries that pin into an unpinned one**, nor does it try to
+  return to the CPU of the earlier reservation when that return had been refused (#154).
 - **A `Pool` built by a placed leader starts its workers on the leader's whole CPU set**, not on its one CPU.
 
 ### Added

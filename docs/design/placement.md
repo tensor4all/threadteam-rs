@@ -913,7 +913,11 @@ How it works:
   given up only by the restore at the end of the reservation, so a callback that
   sets the thread's affinity while it is lent replaces nothing. A member whose
   return is refused does not run its share somewhere else: the share panics, the
-  leader re-raises that, and the member tries again before its next section.
+  leader re-raises that, and the member tries again before its next section of
+  that reservation. A placement ends with its reservation also when the member is
+  claimed again before it saw the release: the releasing leader counts the release
+  in the slot before it stores `IDLE`, and a member that finds a new count at a
+  section drops the old placement before it checks whether it is on its CPU.
 * **Best effort, for a root scope of a plain token.** (`Pool::into_team` checks
   each pin and fails as a whole instead, see "A `Team`'s leader".) A refused syscall (a kernel mask larger than `cpu_set_t`, a
   cpuset that changed under us) leaves that thread as it was; an empty mask pins

@@ -329,7 +329,7 @@ pub(crate) struct Awake {
     /// Members look at nothing in their slot until the next section is published
     /// (tests): a release and a new claim then always come before the member has
     /// seen the end of its reservation.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "parallel"))]
     pub(crate) hold_members: AtomicBool,
     /// The NUMA node each slot's member was pinned onto by the last root scope
     /// that placed it, `pin::NO_NODE` when unknown. Written only when the team
@@ -387,7 +387,7 @@ impl Awake {
             pin_skips: AtomicU64::new(0),
             #[cfg(test)]
             refuse_pin: AtomicUsize::new(0),
-            #[cfg(test)]
+            #[cfg(all(test, feature = "parallel"))]
             hold_members: AtomicBool::new(false),
             nodes: (0..width)
                 .map(|_| AtomicU16::new(crate::pin::NO_NODE))

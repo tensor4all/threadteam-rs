@@ -776,8 +776,9 @@ pub(crate) fn inline_pin(home: usize) -> Option<LeaderPin> {
 /// the one of `owner`, and puts `{S[0]}` back when `f` returns or unwinds. On any
 /// other thread, in a scope that placed nobody, and in a scope that is not the one
 /// this thread is placed for, it just calls `f`: that placement is not the
-/// caller's to change. When that leaves `f` on one CPU, a debug build panics
-/// before `f` ([`confined_by_another`]).
+/// caller's to change. When that leaves `f` on the one CPU of a
+/// [`Team`](crate::Team)'s leader, a debug build panics before `f`
+/// ([`confined_by_a_team`]).
 ///
 /// `{S[0]}` is put back only while the same placement is still in force. `f` can
 /// end it (it drops the [`Team`](crate::Team)): the thread then has the mask that
@@ -798,7 +799,7 @@ pub(crate) fn widened<R>(owner: Owner, f: impl FnOnce() -> R) -> R {
             }
         }
     }
-    debug_assert!(!confined_by_another(owner), "{NOT_THE_OWNER}");
+    debug_assert!(!confined_by_a_team(owner), "{NOT_THE_OWNER}");
     // `then`, not `then_some`: a refused widening must not even construct the
     // guard, whose `Drop` would issue the restore this path promises not to make.
     let _restore = placement_of(owner).and_then(|p| set_here(&p.wide).then(|| Restore(p)));
@@ -810,16 +811,21 @@ const NOT_THE_OWNER: &str = "threadteam: TeamExec::external on a scope that does
      calling thread's placement does not widen it, so the vendor call would run on one CPU; call \
      it on a scope of the placed Team's own token (TeamExec::widenable tells)";
 
-/// Whether the calling thread is on one CPU because of a placement that is not
-/// `owner`'s, so that [`widened`] would run its call there. `false` on a thread
-/// nobody placed, and on a placed one that is wide at the moment (inside the
-/// [`widened`] of the placement's own scope): a call from there is not confined.
+/// Whether the calling thread is on one CPU because of the placement of a
+/// [`Team`](crate::Team) that is not `owner`, so that [`widened`] would run its
+/// call there. `false` on a thread nobody placed, and on a placed one that is wide
+/// at the moment (inside the [`widened`] of the placement's own scope): a call from
+/// there is not confined.
 ///
-/// Reads the mask only when the placement is another's. Debug builds only.
-fn confined_by_another(owner: Owner) -> bool {
+/// `false` too under the pin of one scope or region ([`LeaderPin`]). An inline
+/// region of one participant ([`inline_pin`]) has no scope that owns its pin, so its
+/// caller could not do what the assertion asks for.
+///
+/// Reads the mask only when the placement is another team's. Debug builds only.
+fn confined_by_a_team(owner: Owner) -> bool {
     PLACED
         .with(|p| p.get())
-        .is_some_and(|placed| placed.owner != owner)
+        .is_some_and(|placed| placed.of_team && placed.owner != owner)
         && read_here().is_some_and(|here| count(&here) == 1)
 }
 
@@ -1446,9 +1452,9 @@ mod tests {
     }
 
     /// The debug assertion of [`widened`] trips exactly when the call would run on
-    /// the one CPU of another's placement; a release build makes the plain call.
+    /// the one CPU of another team's leader; a release build makes the plain call.
     #[test]
-    fn widened_asserts_only_where_another_placement_confines_the_call() {
+    fn widened_asserts_only_where_another_team_confines_the_call() {
         let Some(wide) = read_here() else {
             return; // not Linux, or no affinity support: nothing to place
         };
@@ -1457,18 +1463,29 @@ mod tests {
         }
         // Nobody placed this thread: a plain call, whatever the scope.
         for owner in [NO_OWNER, next_owner()] {
-            assert!(!confined_by_another(owner) && !widens(owner));
+            assert!(!confined_by_a_team(owner) && !widens(owner));
             assert_eq!(widened(owner, || 7), 7);
         }
         let mut first_cpu = [0u16; 1];
         assert_eq!(cpus(&wide, &mut first_cpu), 1, "a CPU in a non-empty mask");
         let home = usize::from(first_cpu[0]);
+        // The pin of one scope or region, which no team holds: a plain call.
         let Some(pin) = LeaderPin::enter(&wide, home) else {
             eprintln!("skipped: the kernel refused to pin this thread");
             return;
         };
         for other in [NO_OWNER, next_owner()] {
-            assert!(confined_by_another(other) && !widens(other));
+            assert!(!confined_by_a_team(other) && !widens(other));
+            assert!(widened(other, || is_here(home)), "called, on the one CPU");
+        }
+        assert!(widens(pin.owner()));
+        drop(pin);
+
+        let leads = Leads::claim().expect("a free thread");
+        assert!(leads.bind(&wide, home), "the same pin was accepted above");
+        let owner = leads.owner();
+        for other in [NO_OWNER, next_owner()] {
+            assert!(confined_by_a_team(other) && !widens(other));
             let mut ran = false;
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 widened(other, || ran = true)
@@ -1482,18 +1499,17 @@ mod tests {
             assert!(is_here(home), "the placement is untouched");
         }
         // The owning scope, and another one inside its call, where the thread is wide.
-        assert!(!confined_by_another(pin.owner()) && widens(pin.owner()));
-        widened(pin.owner(), || {
-            assert!(!confined_by_another(NO_OWNER) && !widens(NO_OWNER));
+        assert!(!confined_by_a_team(owner) && widens(owner));
+        widened(owner, || {
+            assert!(!confined_by_a_team(NO_OWNER) && !widens(NO_OWNER));
             assert_eq!(
                 widened(NO_OWNER, || read_here().map(|m| count(&m))),
                 Some(count(&wide))
             );
         });
-        let owner = pin.owner();
-        drop(pin);
+        drop(leads);
         assert!(
-            !confined_by_another(NO_OWNER) && !widens(owner),
+            !confined_by_a_team(NO_OWNER) && !widens(owner),
             "placement over"
         );
     }

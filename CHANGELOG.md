@@ -44,7 +44,7 @@ All notable changes to `threadteam` are recorded here. The format follows
 - **`TeamExec::external` widens only the placement its own scope stands on (#154).** On the thread of a placed `Team`, a
   serial scope (`Exec::serial().team(..)`), or a scope of another pool that was not placed, widened the `Team`'s leader
   before. It is now a plain call, which runs on the leader's one CPU. Call `external` on a scope of the `Team`'s own token.
-  With `debug_assertions` on, a call that another placement confines to one CPU panics before the callback.
+  With `debug_assertions` on, a call that the placement of such a `Team` confines to one CPU panics before the callback.
 - **New public method `TeamExec::widenable(&self) -> bool` (#154):** whether `TeamExec::external` would widen the calling
   thread now, that is, whether the scope stands on the thread's placement. One thread-local read; it never panics.
 - **`Exec::external` on a `Team`'s token costs more per call, and `TeamExec::external` less (#154).** Each member lent by

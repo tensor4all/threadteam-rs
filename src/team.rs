@@ -483,11 +483,12 @@ impl<'team> TeamExec<'team> {
     ///
     /// # Panics
     ///
-    /// With `debug_assertions` on, before `f` runs, when the calling thread is on
-    /// one CPU because of a placement that is not this scope's (the case above). It
-    /// does not panic on a thread that nobody placed, nor inside the `external` of
-    /// the scope that owns the placement, where the thread is wide already. Without
-    /// `debug_assertions` the call is made on the one CPU.
+    /// With `debug_assertions` on, before `f` runs, when the calling thread is on the
+    /// one CPU of a placed `Team`'s leader and this is not a scope of that `Team`'s
+    /// token (the case above). It does not panic on a thread that nobody placed, nor
+    /// inside the `external` of the scope that owns the placement, where the thread is
+    /// wide already, nor where a plain pool's scope or one-slot region, and no `Team`,
+    /// pinned the thread. Without `debug_assertions` the call is made on the one CPU.
     ///
     /// # Examples
     ///
@@ -514,11 +515,12 @@ impl<'team> TeamExec<'team> {
     /// Whether [`external`](Self::external) would widen the calling thread now: this
     /// scope stands on the placement the thread has.
     ///
-    /// `false` means that `external` is a plain call. That is harmless on a thread
+    /// `false` means that `external` widens nothing. That is harmless on a thread
     /// that nobody placed. On the leader of a placed [`Team`](crate::Team) it means
-    /// that this is not a scope of the `Team`'s own token (a serial scope, say), and
-    /// a vendor call runs on the leader's one CPU, unless it is made inside the
-    /// `external` of a scope that is. It is `false` too on a member
+    /// that this is not a scope of the `Team`'s own token (a serial scope, say):
+    /// `external` then [panics](Self::external#panics) in a debug build and runs a
+    /// vendor call on the leader's one CPU in a release build, unless it is called
+    /// inside the `external` of a scope that is. It is `false` too on a member
     /// that leads a child of [`split`](Self::split) or [`fork`](Self::fork), and off
     /// Linux.
     ///

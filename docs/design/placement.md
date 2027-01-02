@@ -894,10 +894,12 @@ own mask; the **leader** path (`TeamExec::external`) sets the leader's mask to
   the thread of a placed `Team`, `external` on a serial scope, or on a scope of
   another pool that was not placed, is a plain call: the `Team`'s pin is not
   that scope's to change. The vendor call then runs on one CPU, silently in a
-  release build; `pin::widened` has a `debug_assert!` for exactly that (a placement
-  of another owner, and a one-CPU mask, so not inside the `external` of the owning
-  scope), and `TeamExec::widenable` is the query for every build. And `f` may
-  release a `Team`, which gives the thread its set back; the guard of `external` then finds its placement gone and leaves the mask
+  release build; `pin::widened` has a `debug_assert!` for exactly that (the placement
+  of a `Team` that is not the scope's, and a one-CPU mask, so not inside the
+  `external` of the owning scope), and `TeamExec::widenable` is the query for every
+  build. The pin of a plain pool's scope or one-slot region does not trip it: a
+  one-slot region has no scope whose `external` could widen it. And `f` may release a `Team`, which gives
+  the thread its set back; the guard of `external` then finds its placement gone and leaves the mask
   alone, as narrowing it again would leave a pin with no owner. For the same reason
   the end of a scope's pin does not bring back the placement of a `Team` that was
   released under it; it gives the thread that team's `S`.

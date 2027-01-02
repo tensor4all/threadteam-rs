@@ -17,7 +17,8 @@ static HOOK: RwLock<Option<Hook>> = RwLock::new(None);
 static MUTATION: AtomicU8 = AtomicU8::new(0);
 
 /// Installs (or clears) the hook called at every [`Point`], on the thread that
-/// reaches it.
+/// reaches it. The hook must not park its thread (a channel's `recv` does): at
+/// [`Point::ParkChecked`] that would consume the token of a wake.
 pub fn set_hook(hook: Option<Hook>) {
     *HOOK.write().unwrap_or_else(PoisonError::into_inner) = hook;
 }
@@ -28,7 +29,7 @@ pub fn set_mutation(m: Mutation) {
         match m {
             Mutation::None => 0,
             Mutation::SkipRecheck => 1,
-            Mutation::NoLockHandoff => 2,
+            Mutation::DropToken => 2,
         },
         Ordering::SeqCst,
     );
@@ -37,7 +38,7 @@ pub fn set_mutation(m: Mutation) {
 pub(crate) fn mutation() -> Mutation {
     match MUTATION.load(Ordering::SeqCst) {
         1 => Mutation::SkipRecheck,
-        2 => Mutation::NoLockHandoff,
+        2 => Mutation::DropToken,
         _ => Mutation::None,
     }
 }

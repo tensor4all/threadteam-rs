@@ -36,30 +36,31 @@ fn watchdog() -> impl Drop {
 }
 
 /// Pauses the first thread that hits it once armed, until released.
+///
+/// The pause sleeps and polls. It must not wait in a channel: that parks the
+/// thread, and would consume the token of a wake that comes during the pause,
+/// which is the very thing the scenarios look at.
 struct Pauser {
     armed: AtomicBool,
     reached: Mutex<Sender<()>>,
-    go: Mutex<Receiver<()>>,
+    go: AtomicBool,
 }
 
 struct Handle {
     pauser: Arc<Pauser>,
     reached: Receiver<()>,
-    go: Sender<()>,
 }
 
 impl Handle {
     fn new() -> Handle {
         let (reached_tx, reached) = channel();
-        let (go, go_rx) = channel();
         Handle {
             pauser: Arc::new(Pauser {
                 armed: AtomicBool::new(false),
                 reached: Mutex::new(reached_tx),
-                go: Mutex::new(go_rx),
+                go: AtomicBool::new(false),
             }),
             reached,
-            go,
         }
     }
 
@@ -74,15 +75,21 @@ impl Handle {
     }
 
     fn release(&self) {
-        self.go.send(()).unwrap();
+        self.pauser.release();
     }
 }
 
 impl Pauser {
+    fn release(&self) {
+        self.go.store(true, Ordering::SeqCst);
+    }
+
     fn hit(&self) {
         if self.armed.swap(false, Ordering::SeqCst) {
             let _ = self.reached.lock().unwrap().send(());
-            let _ = self.go.lock().unwrap().recv();
+            while !self.go.swap(false, Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 }
@@ -137,19 +144,18 @@ fn run_on(exec: threadteam::Exec<'_>, hits: &AtomicUsize) {
     });
 }
 
-fn install(raised: &Handle, checked: &Handle, wake: &Handle) {
-    let (a, b, c) = (
-        raised.pauser.clone(),
-        checked.pauser.clone(),
-        wake.pauser.clone(),
-    );
-    test_hooks::set_hook(Some(Arc::new(move |point| match point {
-        Point::ParkRaised => a.hit(),
-        Point::ParkChecked => {
+/// Pauses the next thread that reaches `point`, once the handle is armed.
+fn install(points: [(Point, &Handle); 2]) {
+    let points = points.map(|(point, handle)| (point, handle.pauser.clone()));
+    test_hooks::set_hook(Some(Arc::new(move |point| {
+        if point == Point::ParkChecked {
             PARKS.fetch_add(1, Ordering::SeqCst);
-            b.hit()
         }
-        Point::WakeBegin => c.hit(),
+        for (at, pauser) in &points {
+            if *at == point {
+                pauser.hit();
+            }
+        }
     })));
 }
 
@@ -161,15 +167,10 @@ fn member_paused_then_dispatch(point: Point, mutation: Mutation) -> bool {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let _reset = Reset;
     PARKS.store(0, Ordering::SeqCst);
-    let (raised, checked, wake) = (Handle::new(), Handle::new(), Handle::new());
-    install(&raised, &checked, &wake);
+    let (paused, unused) = (Handle::new(), Handle::new());
+    install([(point, &paused), (Point::WakeBegin, &unused)]);
     let team = team();
     wait_first_park();
-    let paused = if point == Point::ParkRaised {
-        &raised
-    } else {
-        &checked
-    };
     paused.arm();
     let hits = AtomicUsize::new(0);
     // Section A wakes the member; afterwards it parks again and meets the pause.
@@ -185,7 +186,7 @@ fn member_paused_then_dispatch(point: Point, mutation: Mutation) -> bool {
             run_on(exec, hits_ref); // section B
             let _ = done_tx.send(());
         });
-        // B has published (or is blocked on the lock) while the member is paused.
+        // B has published while the member is paused.
         std::thread::sleep(Duration::from_millis(50));
         paused.release();
         let finished = done_rx.recv_timeout(Duration::from_millis(600)).is_ok();
@@ -210,6 +211,17 @@ fn a_section_published_while_the_member_is_about_to_park_is_not_missed() {
     ));
 }
 
+/// The leader finds nobody parked, and wakes nobody: the member's re-check is what
+/// sees the section.
+#[test]
+fn a_section_published_before_the_member_announces_its_park_is_not_missed() {
+    let _w = watchdog();
+    assert!(member_paused_then_dispatch(
+        Point::ParkBegin,
+        Mutation::None
+    ));
+}
+
 #[test]
 fn a_section_published_between_the_members_check_and_its_wait_is_not_missed() {
     let _w = watchdog();
@@ -223,16 +235,16 @@ fn a_section_published_between_the_members_check_and_its_wait_is_not_missed() {
 fn the_first_interleaving_stalls_when_the_member_skips_its_recheck() {
     let _w = watchdog();
     assert!(
-        !member_paused_then_dispatch(Point::ParkRaised, Mutation::SkipRecheck),
+        !member_paused_then_dispatch(Point::ParkBegin, Mutation::SkipRecheck),
         "the scenario must be able to see the lost wake-up"
     );
 }
 
 #[test]
-fn the_second_interleaving_stalls_when_the_leader_skips_the_lock_handoff() {
+fn the_second_interleaving_stalls_when_the_members_sleep_drops_the_token() {
     let _w = watchdog();
     assert!(
-        !member_paused_then_dispatch(Point::ParkChecked, Mutation::NoLockHandoff),
+        !member_paused_then_dispatch(Point::ParkChecked, Mutation::DropToken),
         "the scenario must be able to see the lost wake-up"
     );
 }
@@ -243,8 +255,8 @@ fn a_leader_paused_between_bumping_and_reading_parked_does_not_lose_the_member()
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let _reset = Reset;
     PARKS.store(0, Ordering::SeqCst);
-    let (raised, checked, wake) = (Handle::new(), Handle::new(), Handle::new());
-    install(&raised, &checked, &wake);
+    let (raised, wake) = (Handle::new(), Handle::new());
+    install([(Point::ParkRaised, &raised), (Point::WakeBegin, &wake)]);
     let team = team();
     wait_first_park();
     raised.arm();
@@ -269,4 +281,58 @@ fn a_leader_paused_between_bumping_and_reading_parked_does_not_lose_the_member()
         assert!(done_rx.recv_timeout(Duration::from_secs(2)).is_ok());
     });
     assert_eq!(hits.load(Ordering::SeqCst), 4);
+}
+
+/// The opening of a team scope pre-wakes a member that is stopped between its last
+/// check and its sleep, and does not wait for it: the scope runs and ends while the
+/// member is still stopped there. The pre-wake is not lost either: once it goes on,
+/// the member leaves its park with no section published, and parks again.
+#[test]
+fn a_scope_opens_while_a_member_is_stopped_on_its_way_to_sleep() {
+    let _w = watchdog();
+    if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+        eprintln!("skipped: an oversubscribed scope pre-wakes nobody");
+        return;
+    }
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _reset = Reset;
+    PARKS.store(0, Ordering::SeqCst);
+    let (paused, unused) = (Handle::new(), Handle::new());
+    install([(Point::ParkChecked, &paused), (Point::WakeBegin, &unused)]);
+    let team = team();
+    wait_first_park();
+    paused.arm();
+    let hits = AtomicUsize::new(0);
+    run_section(&team, &hits); // the member wakes, re-parks, meets the pause
+    paused.wait_reached();
+    let parks = PARKS.load(Ordering::SeqCst);
+
+    let (done_tx, done_rx) = channel();
+    let opened = std::thread::scope(|s| {
+        let pauser = paused.pauser.clone();
+        let waited = s.spawn(move || {
+            let opened = done_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            // Also when the scope does wait for the member: then it can end.
+            pauser.release();
+            opened
+        });
+        // On the leader's thread: elsewhere the scope has one CPU, and an
+        // oversubscribed scope pre-wakes nobody.
+        team.exec(2)
+            .team(|_| {})
+            .expect("a team token opens its scope");
+        done_tx.send(()).unwrap();
+        waited.join().unwrap()
+    });
+    assert!(opened, "the scope waited for the member");
+    let start = std::time::Instant::now();
+    while PARKS.load(Ordering::SeqCst) == parks {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the pre-wake was lost"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    run_section(&team, &hits);
+    assert_eq!(hits.load(Ordering::SeqCst), 4, "both sections ran fully");
 }

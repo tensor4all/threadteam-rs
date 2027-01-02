@@ -28,7 +28,7 @@
 //! A leader publishes a [`Section`] (a stack object) by writing its address
 //! and an argument into the member's slot and bumping `gen`; the member runs
 //! it and decrements the section's completion counter. Nothing is allocated
-//! per dispatch. A member that parked sleeps on the [`Parker`] of its own slot,
+//! per dispatch. A member that parked sleeps on the [`SlotParker`] of its own slot,
 //! and a leader wakes only the slots it changed: a section narrower than the
 //! team never disturbs the members it does not use (a pool-wide parker woke
 //! every sleeper on every publish, and the unused ones went back to sleep: a
@@ -38,7 +38,7 @@
 
 use crate::cost::{DispatchCosts, DispatchKind, WidthCosts};
 use crate::error::{CalibrationError, Refused};
-use crate::park::{Parker, WakeGen};
+use crate::park::{Parker, SlotParker, WakeGen};
 use crate::policy::WaitPolicy;
 use core::num::NonZeroUsize;
 use core::sync::atomic::{
@@ -236,7 +236,7 @@ struct Slot {
     /// Where this member sleeps once its spin and yields are spent; woken by
     /// the leader after it changed `gen`, `state`, `lent` or `wake_gen` of this
     /// slot.
-    park: Parker,
+    park: SlotParker,
     /// Advanced by a leader that opens a team scope while members sleep
     /// ([`Awake::pre_wake`]): the member wakes and spins, with nothing to run yet.
     wake_gen: WakeGen,
@@ -256,7 +256,7 @@ impl Slot {
             released: AtomicUsize::new(0),
             working: AtomicUsize::new(0),
             saved: crate::pin::SavedMask::new(),
-            park: Parker::new(),
+            park: SlotParker::new(),
             wake_gen: WakeGen::new(),
         }
     }
@@ -469,7 +469,7 @@ impl Awake {
     /// index). Parked members change the comparison: each level then adds an OS
     /// wake latency, which the flat section pays once for all targets. So a
     /// section the row prices two-level stays flat when any of its group heads
-    /// is parked, read from the head's own parker ([`Parker::parked_hint`],
+    /// is parked, read from the head's own parker ([`SlotParker::parked_hint`],
     /// the read-modify-write the publish's wake makes on the same line anyway).
     /// A section below the row's first two-level width compares one word and
     /// reads nothing else.
@@ -930,7 +930,7 @@ impl Awake {
         )
     }
 
-    /// Wakes every parked member (see [`Parker`]); a test hook, the entries wake
+    /// Wakes every parked member (see [`SlotParker`]); a test hook, the entries wake
     /// only the slots they changed.
     #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
     pub(crate) fn wake_parked(&self) {
@@ -945,8 +945,9 @@ impl Awake {
     /// sections instead of adding up, one section after another, in the sections
     /// that first use each member (threadteam-rs#154).
     ///
-    /// No section is published and nobody is joined. With no member of the pool
-    /// asleep it is one relaxed load. When others sleep but none of `ids`, it reads
+    /// No section is published, nobody is joined, and no lock is taken
+    /// ([`SlotParker::wake`]): a member that is descheduled on its way to sleep does
+    /// not hold up the leader. With no member of the pool asleep it is one relaxed load. When others sleep but none of `ids`, it reads
     /// their parkers and writes nothing, so a narrow scope beside sleeping members
     /// does not disturb its own spinning ones. A member that goes to sleep right
     /// after these reads is woken by its next section, as without a pre-wake.
@@ -1500,7 +1501,7 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
 
 /// Sleeps (still reserved) until a section is published, the reservation ends,
 /// the thread is lent, or a leader pre-woke the slot since the wait episode began
-/// (`wake_seen`). The handshake lives in [`Parker`].
+/// (`wake_seen`). The handshake lives in [`SlotParker`].
 #[cfg(feature = "parallel")]
 fn park_member(slot: &Slot, seen: usize, wake_seen: usize) {
     slot.park.park_while(|| {

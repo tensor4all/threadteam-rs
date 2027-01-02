@@ -1,37 +1,52 @@
-//! The park/wake handshake of reserved members, and the latch a worker of
-//! another pool waits on after submitting work ([`Latch`]), isolated so that
-//! they can be model-checked with `loom`; the handshake is also driven by test
-//! hooks.
+//! The park/wake handshakes of a team, and the latch a worker of another pool
+//! waits on after submitting work ([`Latch`]), isolated so that they can be
+//! model-checked with `loom`; the members' handshake is also driven by test hooks.
 //!
-//! Members that found no work park here; a leader that changed the state they
-//! wait on (a generation, a reservation state, the lent flag) wakes them. The
-//! rules:
+//! A thread that found nothing to do sleeps here; whoever changes the state it
+//! waits on wakes it. Two kinds, one protocol:
 //!
-//! 1. A member raises `parked` (an acquire-release increment), takes `lock`,
-//!    re-checks the state it waits on, and waits on the condition variable only
-//!    while the state is unchanged; it lowers `parked` when it leaves.
-//! 2. A leader changes the state (SeqCst), then reads `parked` with an
-//!    acquire-release `fetch_add(0)`. If it is nonzero, the leader takes and
-//!    drops `lock` and notifies everybody.
+//! * [`SlotParker`]: the one member that owns a slot waits for its leader (a
+//!   generation, a reservation state, the lent flag). It sleeps in
+//!   `std::thread::park`, and a wake takes no lock.
+//! * [`Parker`]: any number of threads wait for a section (its join, its
+//!   barrier). They sleep on a condition variable.
 //!
-//! Either the member's re-check sees the new state, or the leader sees
-//! `parked`; and the leader's lock handoff orders its notification after a
-//! member that passed its re-check has entered the wait. The argument uses the
-//! modification order of `parked` (both sides are read-modify-writes) and release
-//! sequences, not a total order of SeqCst accesses, because `loom` does not model
-//! the latter and the exact code is model-checked. With nobody parked a wake is
-//! one uncontended atomic read-modify-write.
+//! The rules:
+//!
+//! 1. A sleeper raises `parked` (an acquire-release increment), re-checks the
+//!    state it waits on, and sleeps only while the state is unchanged; it lowers
+//!    `parked` when it leaves.
+//! 2. A waker changes the state (SeqCst), then reads `parked` with an
+//!    acquire-release `fetch_add(0)`. If it is nonzero, it notifies.
+//!
+//! Either the sleeper's re-check sees the new state, or the waker sees `parked`.
+//! What is left is a notification that falls between the re-check and the sleep.
+//! An `unpark` there leaves its token on the thread, so the `park` that follows
+//! returns at once: the waker never waits for the member. A condition variable
+//! keeps no token, so a `Parker`'s sleeper re-checks under `lock`, and the waker
+//! takes and drops `lock` before it notifies: it waits for a sleeper that is
+//! between its re-check and its wait.
+//!
+//! The argument uses the modification order of `parked` (both sides are
+//! read-modify-writes) and release sequences, not a total order of SeqCst
+//! accesses, because `loom` does not model the latter and the exact code is
+//! model-checked. With nobody parked a wake is one uncontended atomic
+//! read-modify-write.
 
 use crate::sync::{thread, AtomicBool, AtomicUsize, Condvar, Mutex, Ordering};
+use std::sync::OnceLock;
 
-/// Places where a test can pause a thread (feature `test-hooks`).
+/// Places in the handshake of a [`SlotParker`] where a test can pause a thread
+/// (feature `test-hooks`).
 #[doc(hidden)]
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Point {
-    /// Member: `parked` raised, lock not yet taken.
+    /// Member: decided to sleep, `parked` not yet raised.
+    ParkBegin,
+    /// Member: `parked` raised, state not yet re-checked.
     ParkRaised,
-    /// Member: lock held, state re-checked and still unchanged, wait not yet entered.
+    /// Member: state re-checked and still unchanged, sleep not yet entered.
     ParkChecked,
     /// Leader: state changed, `parked` not yet read.
     WakeBegin,
@@ -44,10 +59,11 @@ pub enum Point {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mutation {
     None,
-    /// The member does not re-check the state before its first wait.
+    /// The member does not re-check the state before its first sleep.
     SkipRecheck,
-    /// The leader notifies without taking the lock first.
-    NoLockHandoff,
+    /// The member drops a wake that came between its re-check and its sleep, as
+    /// a notification that leaves no token would be lost.
+    DropToken,
 }
 
 #[inline]
@@ -70,23 +86,21 @@ fn skip_recheck() -> bool {
 }
 
 #[inline]
-fn no_lock_handoff() -> bool {
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+fn drop_token() {
     #[cfg(feature = "test-hooks")]
-    {
-        crate::test_hooks::mutation() == Mutation::NoLockHandoff
-    }
-    #[cfg(not(feature = "test-hooks"))]
-    {
-        false
+    if crate::test_hooks::mutation() == Mutation::DropToken {
+        std::thread::park_timeout(std::time::Duration::ZERO);
     }
 }
 
-/// Parked members of one pool.
+/// Where the threads that wait for a section sleep: leaders in its join,
+/// participants in its barrier.
 #[doc(hidden)]
 pub struct Parker {
     lock: Mutex<()>,
     cv: Condvar,
-    /// Members inside (or entering) `park_while`.
+    /// Threads inside (or entering) `park_while`.
     parked: AtomicUsize,
 }
 
@@ -112,43 +126,114 @@ impl Parker {
     }
 
     /// Sleeps while `still_waiting()` holds. The state it reads must be
-    /// changed by the leader with SeqCst before `wake`.
-    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    /// changed with SeqCst before `wake`.
     pub fn park_while(&self, still_waiting: impl Fn() -> bool) {
         self.parked.fetch_add(1, Ordering::AcqRel);
-        hook(Point::ParkRaised);
         let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut first = true;
-        while (first && skip_recheck()) || still_waiting() {
-            first = false;
-            hook(Point::ParkChecked);
+        while still_waiting() {
             guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
         drop(guard);
         self.parked.fetch_sub(1, Ordering::AcqRel);
     }
 
-    /// Whether a member is parked here now: a hint, not a synchronization (the
-    /// member may park or wake right after), so a plain load. It reads the line
+    /// Wakes every parked thread; call after changing the state they wait on. It
+    /// can wait for a sleeper that is between its re-check and its wait.
+    pub fn wake(&self) {
+        if any_parked(&self.parked) {
+            drop(self.lock.lock().unwrap_or_else(|e| e.into_inner()));
+            self.cv.notify_all();
+        }
+    }
+}
+
+/// The waker's read of `parked`, after it changed the state.
+///
+/// A read-modify-write, not a load: it joins the modification order of `parked`,
+/// so either it follows a sleeper's increment (and sees it) or that increment
+/// reads from it and then sees the new state. This relies on release sequences
+/// only, not on a total order of SeqCst accesses (which `loom` does not model).
+#[inline]
+fn any_parked(parked: &AtomicUsize) -> bool {
+    parked.fetch_add(0, Ordering::AcqRel) != 0
+}
+
+/// Where the member of one slot sleeps. Only one thread ever parks here: the
+/// worker whose index is the slot's, for the life of the pool.
+///
+/// A [`wake`](Self::wake) never waits for the member, wherever that is in
+/// [`park_while`](Self::park_while): it is atomic operations and, for a member
+/// that sleeps, the system call that wakes it. (So is `std`'s `unpark` on Linux,
+/// macOS and Windows; on a Unix without futexes it is a mutex and a condition
+/// variable inside `std`.)
+///
+/// A wake that comes while the member leaves can leave a token on its thread. The
+/// next `park` there returns early, which every caller of `std::thread::park` has
+/// to expect; the loop here only re-checks.
+#[doc(hidden)]
+pub struct SlotParker {
+    /// The member is inside (or entering) `park_while`: 0 or 1.
+    parked: AtomicUsize,
+    /// The member's thread, stored before it first raises `parked`.
+    member: OnceLock<thread::Thread>,
+}
+
+impl Default for SlotParker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SlotParker {
+    /// A parker nobody has slept on yet.
+    pub fn new() -> Self {
+        SlotParker {
+            parked: AtomicUsize::new(0),
+            member: OnceLock::new(),
+        }
+    }
+
+    /// Sleeps while `still_waiting()` holds. The state it reads must be
+    /// changed by the leader with SeqCst before `wake`. Always called by the same
+    /// thread.
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    pub fn park_while(&self, still_waiting: impl Fn() -> bool) {
+        let member = self.member.get_or_init(thread::current);
+        debug_assert_eq!(
+            member.id(),
+            thread::current().id(),
+            "one thread parks on a slot"
+        );
+        hook(Point::ParkBegin);
+        self.parked.fetch_add(1, Ordering::AcqRel);
+        hook(Point::ParkRaised);
+        let mut first = true;
+        while (first && skip_recheck()) || still_waiting() {
+            first = false;
+            hook(Point::ParkChecked);
+            drop_token();
+            thread::park();
+        }
+        self.parked.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// Whether the member is parked here now: a hint, not a synchronization (it
+    /// may park or wake right after), so a plain load. It reads the line
     /// the [`wake`](Self::wake) that follows reads anyway (LLVM lowers that
     /// `fetch_add(0)` to a fence and a load on x86-64), and writes nothing.
     pub fn parked_hint(&self) -> bool {
         self.parked.load(Ordering::Relaxed) != 0
     }
 
-    /// Wakes every parked member; call after changing the state they wait on.
+    /// Wakes the member if it is parked, without waiting for it; call after
+    /// changing the state it waits on.
     pub fn wake(&self) {
         hook(Point::WakeBegin);
-        // A read-modify-write, not a load: it joins the modification order of
-        // `parked`, so either it follows a member's increment (and sees it) or
-        // that increment reads from it and then sees the new state. This relies
-        // on release sequences only, not on a total order of SeqCst accesses
-        // (which `loom` does not model).
-        if self.parked.fetch_add(0, Ordering::AcqRel) != 0 {
-            if !no_lock_handoff() {
-                drop(self.lock.lock().unwrap_or_else(|e| e.into_inner()));
+        if any_parked(&self.parked) {
+            // Stored: the read above saw the increment that followed the store.
+            if let Some(member) = self.member.get() {
+                member.unpark();
             }
-            self.cv.notify_all();
         }
     }
 }
@@ -164,7 +249,7 @@ impl Parker {
 /// return at once, which also gives it a new episode.
 ///
 /// Nothing depends on a pre-wake for correctness: a member that misses one is
-/// woken by the publication of its next section, through the same [`Parker`].
+/// woken by the publication of its next section, through the same [`SlotParker`].
 #[doc(hidden)]
 pub struct WakeGen(AtomicUsize);
 
@@ -181,15 +266,15 @@ impl WakeGen {
     }
 
     /// Leader: ends the park of the member that sleeps on `parker`, without
-    /// waiting for it.
-    pub fn advance(&self, parker: &Parker) {
-        // SeqCst: the state change of the `Parker` protocol (rule 2).
+    /// waiting for it ([`SlotParker::wake`]).
+    pub fn advance(&self, parker: &SlotParker) {
+        // SeqCst: the state change of the park/wake protocol (rule 2).
         self.0.fetch_add(1, Ordering::SeqCst);
         parker.wake();
     }
 
     /// Member: the generation now. Read when a wait episode begins, and again
-    /// under the parker's lock as part of the condition it sleeps on.
+    /// as part of the condition it sleeps on.
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
     pub fn current(&self) -> usize {
         self.0.load(Ordering::SeqCst)

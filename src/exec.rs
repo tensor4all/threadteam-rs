@@ -1681,6 +1681,7 @@ impl<'p> Exec<'p> {
                 } else {
                     crate::pin::NO_NODE
                 },
+                owner: t.owner,
                 map: TeamMap::Owned(OnceLock::new()),
                 origin: None,
                 ws: t.ws,
@@ -1715,11 +1716,15 @@ impl<'p> Exec<'p> {
             // the `Team` put them when it was made, and the scope reports that
             // placement (threadteam-rs#154).
             let _ = team.map.lock().set(Arc::clone(self.resolved()));
-            let _home = if team.size().get() > 1 {
+            let home = if team.size().get() > 1 {
                 self.leader_home(t)
             } else {
                 None
             };
+            // On a thread the `Team` did not bind, the scope stands on its own pin.
+            if let Some(pin) = &home {
+                team.owner = pin.owner();
+            }
             return Ok(f(team));
         }
         let pool = match self.pool {
@@ -1728,8 +1733,11 @@ impl<'p> Exec<'p> {
                 let policy = self.pool.map_or(WaitPolicy::DEFAULT, Pool::wait_policy);
                 // The map is read before the pin, from the caller's own mask.
                 let map = Arc::clone(self.resolved());
-                let _pin = self.inline_pin();
+                let pin = self.inline_pin();
                 return Ok(f(TeamExec {
+                    owner: pin
+                        .as_ref()
+                        .map_or(crate::pin::NO_OWNER, crate::pin::LeaderPin::owner),
                     awake: None,
                     ids: &[],
                     policy: policy.with(over),
@@ -1761,6 +1769,7 @@ impl<'p> Exec<'p> {
             over: oversubscribed,
             // Set by `pin_scope` when it places the team.
             lead_node: crate::pin::NO_NODE,
+            owner: crate::pin::NO_OWNER,
             map: TeamMap::Owned(OnceLock::new()),
             origin: None,
             ws: None,
@@ -1773,8 +1782,10 @@ impl<'p> Exec<'p> {
         } else {
             None
         };
-        if pin.is_none() {
-            team.acknowledge();
+        match &pin {
+            Some(ScopePin(Some(leader))) => team.owner = leader.owner(),
+            Some(ScopePin(None)) => {}
+            None => team.acknowledge(),
         }
         // A scope that ran no pin section (pinning off, no mask) places nobody.
         let _ = team
@@ -1833,7 +1844,7 @@ impl<S> SlotBase<S> {
 
 /// What a root team scope holds while it is open: the leader's pin to `S[0]`,
 /// if it was placed. Dropping it (scope end or unwind) gives `S` back.
-struct ScopePin(#[allow(dead_code)] Option<crate::pin::LeaderPin>);
+struct ScopePin(Option<crate::pin::LeaderPin>);
 
 /// What [`place`] did.
 pub(crate) enum Placing<L> {

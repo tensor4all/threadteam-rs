@@ -209,6 +209,11 @@ pub struct TeamExec<'team> {
     /// for a split child. Fixed for the authority's life, during which no
     /// whole-team scope of the same team can run.
     pub(crate) lead_node: u16,
+    /// The leader pin this scope stands on (`pin::Owner`): its root scope's own, or
+    /// the [`Team`](crate::Team)'s; `pin::NO_OWNER` when it placed no leader.
+    /// Inherited by reborrows and children. [`external`](Self::external) widens
+    /// that placement and no other.
+    pub(crate) owner: crate::pin::Owner,
     /// The resolved placement of this scope ([`TeamExec::places`]): set when
     /// the scope opens (what its root scope pinned, or the token's), looked
     /// up on the first read for a child of `split` or `fork`.
@@ -409,6 +414,7 @@ impl<'team> TeamExec<'team> {
             track: self.track.alias(),
             over: self.over,
             lead_node: self.lead_node,
+            owner: self.owner,
             map: TeamMap::Borrowed(self.map.lock()),
             origin: self.origin,
             ws: self.ws,
@@ -464,10 +470,15 @@ impl<'team> TeamExec<'team> {
     ///   [`WaitPolicy`]); they are **not** lent. Their CPUs are in `S` minus `S[0]`, which
     ///   the vendor team may also use: to give them to Rayon, use
     ///   [`Exec::external`](crate::Exec::external) instead.
-    /// * Where nothing was placed (pinning off, a mask smaller than the team,
+    /// * Where this scope placed nobody (pinning off, a mask smaller than the team,
     ///   a team of one, a thread that is not the leader of a root scope or the
     ///   creator of a placed `Team`, a non-Linux target) this is a plain call
     ///   to `f`.
+    /// * Only the placement this scope stands on is widened. A serial scope, or a
+    ///   scope of another pool that was not placed, on the thread of a placed
+    ///   `Team` is a plain call to `f` too: **`f` then runs on the leader's one
+    ///   CPU**. Call `external` on a scope of the `Team`'s own token instead.
+    /// * When `f` ends that placement, the thread keeps the mask it got back.
     ///
     /// # Examples
     ///
@@ -487,7 +498,7 @@ impl<'team> TeamExec<'team> {
     /// }).unwrap();
     /// ```
     pub fn external<R>(&mut self, f: impl FnOnce() -> R) -> R {
-        crate::pin::widened(f)
+        crate::pin::widened(self.owner, f)
     }
 
     /// Runs `f(index, size)` on every participant at once and returns when
@@ -869,7 +880,7 @@ impl<'team> TeamExec<'team> {
         let track = &self.track;
         let _released = track.release();
         let (awake, ids, policy, over) = (self.awake, self.ids, self.policy, self.over);
-        let (lead_node, ws) = (self.lead_node, self.ws);
+        let (lead_node, owner, ws) = (self.lead_node, self.owner, self.ws);
         // The parent's placement, looked up here, on the scope's leader.
         let parent = self.awake.map(|_| self.resolved().as_ref());
         split_raw(awake, ids, plan, over, |c, child_ids| {
@@ -893,6 +904,7 @@ impl<'team> TeamExec<'team> {
                 track: track.child(),
                 over,
                 lead_node,
+                owner,
                 map: TeamMap::Owned(OnceLock::new()),
                 origin: parent.map(|parent| {
                     let (start, share) = plan.child(c);

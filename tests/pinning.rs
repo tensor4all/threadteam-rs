@@ -407,6 +407,88 @@ fn team_external_is_a_plain_call_where_nothing_was_placed() {
     assert_eq!(own_cpus(), before);
 }
 
+/// A `Team` released inside the `external` of a scope that is not its own gives
+/// the caller its set back for good: a serial scope neither widens the team's
+/// placement nor puts it back when its call ends, on return or on unwind.
+#[test]
+fn a_team_released_in_a_foreign_external_gives_the_caller_its_set_back() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let _w = watchdog();
+    let set = own_cpus();
+    if set.len() < 2 {
+        eprintln!("skipped: need at least 2 allowed CPUs");
+        return;
+    }
+    let placed_team = || {
+        let team = builder(2, true).build().unwrap().into_team(2);
+        let team = team.expect("an idle pool on a thread that leads no team");
+        assert_eq!(own_cpus(), set[..1], "into_team pins the leader");
+        team
+    };
+    for unwinds in [false, true] {
+        let team = placed_team();
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            Exec::serial()
+                .team(|mut scope| {
+                    scope.external(|| {
+                        assert_eq!(own_cpus(), set[..1], "not this scope's to widen");
+                        drop(team);
+                        assert_eq!(own_cpus(), set, "the release restores the set");
+                        assert!(!unwinds, "a vendor call panics");
+                    });
+                    assert_eq!(own_cpus(), set, "after external");
+                })
+                .unwrap();
+        }));
+        assert_eq!(r.is_err(), unwinds);
+        assert_eq!(own_cpus(), set, "after the scope (unwinds: {unwinds})");
+    }
+    // The unwinding itself releases the team.
+    let team = placed_team();
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        Exec::serial()
+            .team(|mut scope| {
+                scope.external(move || {
+                    let _team = team;
+                    panic!("a vendor call panics");
+                })
+            })
+            .unwrap()
+    }));
+    assert!(r.is_err());
+    assert_eq!(own_cpus(), set, "after an unwind that released the team");
+}
+
+/// A `Team` released while the scope of another pool has its thread pinned: the
+/// end of that scope gives the caller the set it had before the team, and does not
+/// bring the team's placement back.
+#[test]
+fn a_team_released_under_another_pools_scope_leaves_no_placement() {
+    let _w = watchdog();
+    let set = own_cpus();
+    if set.len() < 3 {
+        eprintln!("skipped: need at least 3 allowed CPUs");
+        return;
+    }
+    let other = builder(2, true).build().unwrap();
+    let team = builder(2, true).build().unwrap().into_team(2);
+    let team = team.expect("an idle pool");
+    // Other code widens the leader a little, so that the scope can place it.
+    assert!(set_own_cpus(&set[..2]));
+    Exec::new(&other, 2)
+        .unwrap()
+        .team(|mut scope| {
+            assert_eq!(own_cpus(), set[..1], "the other pool's scope is placed");
+            scope.external(|| drop(team));
+            assert_eq!(own_cpus(), set[..1], "and keeps its own pin");
+        })
+        .expect("an idle pool");
+    assert_eq!(own_cpus(), set, "the caller's set from before the team");
+    let again = builder(2, true).build().unwrap().into_team(2);
+    drop(again.expect("the thread leads no team any more"));
+    assert_eq!(own_cpus(), set);
+}
+
 /// Where the caller runs a `fork` on `exec`, and the mask it has there: its
 /// own share when the token runs one on the caller (a team token), otherwise
 /// right after the call (a plain token runs every task on the pool).

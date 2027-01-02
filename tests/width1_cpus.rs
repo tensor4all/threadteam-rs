@@ -123,6 +123,14 @@ fn a_serial_external_inside_an_inline_region_is_a_plain_call() {
     exec().external(|_| vendor());
     exec().team(|_| vendor()).unwrap();
     assert_eq!(calls.into_inner(), 5, "every callback ran");
+    // The scope of `Exec::team` owns the region's pin, so its `external` widens.
+    exec()
+        .team(|mut team| {
+            assert!(team.widenable());
+            assert_eq!(team.external(own_cpus), wide);
+            assert_eq!(own_cpus(), set[..1], "pinned again after the call");
+        })
+        .unwrap();
     assert_eq!(own_cpus(), wide);
 }
 

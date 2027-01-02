@@ -818,8 +818,8 @@ const NOT_THE_OWNER: &str = "threadteam: TeamExec::external on a scope that does
 /// there is not confined.
 ///
 /// `false` too under the pin of one scope or region ([`LeaderPin`]). An inline
-/// region of one participant ([`inline_pin`]) has no scope that owns its pin, so its
-/// caller could not do what the assertion asks for.
+/// region of one participant ([`inline_pin`]), unless `Exec::team` opened it, has no
+/// scope that owns its pin, so its caller could not do what the assertion asks for.
 ///
 /// Reads the mask only when the placement is another team's. Debug builds only.
 fn confined_by_a_team(owner: Owner) -> bool {

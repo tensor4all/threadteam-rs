@@ -479,16 +479,29 @@ impl<'team> TeamExec<'team> {
     ///   `Team` is a plain call to `f` too: **`f` then runs on the leader's one
     ///   CPU**. Call `external` on a scope of the `Team`'s own token instead.
     ///   [`widenable`](Self::widenable) tells the two apart.
+    /// * The same holds under the temporary pin of a plain pool, with no `Team`
+    ///   there: a serial scope inside a one-slot region of a pool with
+    ///   [`PoolBuilder::cpus`](crate::PoolBuilder::cpus) (`fork`, `for_ranges`,
+    ///   `broadcast`, `Exec::external`, `team`), or inside a placed root scope, is a
+    ///   plain call, and **`f` runs on the one CPU of that region or scope, in debug
+    ///   and release builds alike**. If the vendor call needs a wider mask, move it
+    ///   outside the region. Where the region is a scope of
+    ///   [`Exec::team`](crate::Exec::team), calling `external` on that scope
+    ///   instead of the serial one widens too.
     /// * When `f` ends that placement, the thread keeps the mask it got back.
     ///
     /// # Panics
     ///
     /// With `debug_assertions` on, before `f` runs, when the calling thread is on the
     /// one CPU of a placed `Team`'s leader and this is not a scope of that `Team`'s
-    /// token (the case above). It does not panic on a thread that nobody placed, nor
-    /// inside the `external` of the scope that owns the placement, where the thread is
-    /// wide already, nor where a plain pool's scope or one-slot region, and no `Team`,
-    /// pinned the thread. Without `debug_assertions` the call is made on the one CPU.
+    /// token. Without `debug_assertions` that call is made on the one CPU.
+    ///
+    /// It does not panic on a thread that nobody placed, nor inside the `external` of
+    /// the scope that owns the placement if widening succeeded, as the thread is wide
+    /// then (a refused widening can leave it on the one CPU, and the nested call
+    /// panics). Nor does it where a plain pool's scope or one-slot region, and no
+    /// `Team`, pinned the thread: `f` runs on that one CPU in every build (see the
+    /// contract above for what to do).
     ///
     /// # Examples
     ///
@@ -512,20 +525,31 @@ impl<'team> TeamExec<'team> {
         crate::pin::widened(self.owner, f)
     }
 
-    /// Whether [`external`](Self::external) would widen the calling thread now: this
-    /// scope stands on the placement the thread has.
+    /// Whether this scope owns the placement the calling thread has now, which is the
+    /// one that [`external`](Self::external) widens.
     ///
-    /// `false` means that `external` widens nothing. That is harmless on a thread
-    /// that nobody placed. On the leader of a placed [`Team`](crate::Team) it means
-    /// that this is not a scope of the `Team`'s own token (a serial scope, say):
-    /// `external` then [panics](Self::external) in a debug build and runs a
-    /// vendor call on the leader's one CPU in a release build, unless it is called
-    /// inside the `external` of a scope that is. It is `false` too on a member
-    /// that leads a child of [`split`](Self::split) or [`fork`](Self::fork), and off
-    /// Linux.
+    /// This is a query of ownership, not of the mask. `true` does not guarantee that
+    /// the system grants the wider mask, and `false` does not say that a foreign call
+    /// would be confined to one CPU: only that `external` widens nothing.
     ///
-    /// One thread-local read: no system call, no panic. It cannot foresee that the
-    /// system refuses the wider mask.
+    /// `false` is harmless on a thread that nobody placed. On the leader of a placed
+    /// [`Team`](crate::Team) it means that this is not a scope of the `Team`'s own
+    /// token (a serial scope, say): `external` then [panics](Self::external) in a
+    /// debug build and runs a vendor call on the leader's one CPU in a release build,
+    /// unless it is called inside the `external` of a scope of that token, and that
+    /// one did widen the thread.
+    ///
+    /// It is `false` too for a serial scope under the temporary pin of a plain pool,
+    /// such as inside a one-slot region of a pool with
+    /// [`PoolBuilder::cpus`](crate::PoolBuilder::cpus). No `Team` is involved there, so
+    /// `external` does not panic: it runs the callback on the region's one CPU, in
+    /// debug and release builds alike. If the vendor call needs a wider mask, move it
+    /// outside the region.
+    ///
+    /// It is `false` as well on a member that leads a child of [`split`](Self::split)
+    /// or [`fork`](Self::fork), and off Linux.
+    ///
+    /// One thread-local read: no system call, no panic.
     ///
     /// # Examples
     ///

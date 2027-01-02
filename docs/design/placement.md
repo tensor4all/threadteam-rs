@@ -898,7 +898,9 @@ own mask; the **leader** path (`TeamExec::external`) sets the leader's mask to
   of a `Team` that is not the scope's, and a one-CPU mask, so not inside the
   `external` of the owning scope), and `TeamExec::widenable` is the query for every
   build. The pin of a plain pool's scope or one-slot region does not trip it: a
-  one-slot region has no scope whose `external` could widen it. And `f` may release a `Team`, which gives
+  one-slot region, unless `Exec::team` opened it, has no scope whose `external` could
+  widen it. A serial scope's `external` runs there on the region's one CPU in every
+  build; a vendor call that needs a wider mask belongs outside the region. And `f` may release a `Team`, which gives
   the thread its set back; the guard of `external` then finds its placement gone and leaves the mask
   alone, as narrowing it again would leave a pin with no owner. For the same reason
   the end of a scope's pin does not bring back the placement of a `Team` that was

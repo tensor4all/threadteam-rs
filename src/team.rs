@@ -518,7 +518,7 @@ impl<'team> TeamExec<'team> {
     /// `false` means that `external` widens nothing. That is harmless on a thread
     /// that nobody placed. On the leader of a placed [`Team`](crate::Team) it means
     /// that this is not a scope of the `Team`'s own token (a serial scope, say):
-    /// `external` then [panics](Self::external#panics) in a debug build and runs a
+    /// `external` then [panics](Self::external) in a debug build and runs a
     /// vendor call on the leader's one CPU in a release build, unless it is called
     /// inside the `external` of a scope that is. It is `false` too on a member
     /// that leads a child of [`split`](Self::split) or [`fork`](Self::fork), and off

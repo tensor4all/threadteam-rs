@@ -27,6 +27,9 @@ fn an_installed_row_rebuilds_the_shape_and_calibration_measures_flat() {
     aw.install_team_row(row).unwrap();
     let avx512_from = if wide { 11 } else { usize::MAX };
     assert_eq!(aw.shape_state(12), (avx512_from, if wide { 3 } else { 0 }));
+    // With no group head parked, the row's fan-out is taken (the parked-head
+    // rule itself is exercised end-to-end by tests/section_shape.rs).
+    assert_eq!(aw.fanout(11, |pos| pos), if wide { 3 } else { 0 });
     // The guard restores the installed row's width, not the built one's.
     drop(aw.flat_while_calibrating());
     assert_eq!(aw.shape_state(12).0, avx512_from);

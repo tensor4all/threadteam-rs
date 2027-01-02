@@ -1582,23 +1582,24 @@ impl<'p> Exec<'p> {
     /// [`fork`](Exec::fork). It is conserved as usual: while `f` runs the token
     /// is borrowed.
     ///
-    /// This call opens a **root team scope**: it reads the calling thread's
-    /// affinity mask, which decides two things. With
+    /// On a plain token this call opens a **root team scope**: it reads the calling
+    /// thread's affinity mask. With
     /// [`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind) pinning
-    /// (anything but [`ProcBind::Unpinned`](crate::ProcBind::Unpinned); the default) it places every member on its own CPU of that mask and pins
-    /// the leader to the first CPU of the mask, for the scope of a plain token
-    /// and for the whole life of a [`Team`](crate::Team) token, whose first
-    /// entry takes that pin and whose drop gives the set back (a vendor call
-    /// from the leader goes through [`TeamExec::external`], which widens it for
-    /// that call). A scoped acquisition is placed for the scope; a root
-    /// token of a [`Team`](crate::Team) with the whole team's budget places the
-    /// team's members until a later such scope re-places or unpins them or the
-    /// `Team` ends. A root token of a
-    /// `Team` with a smaller budget changes no member placement and runs under
-    /// the team's current one; its leader is still pinned to the CPU that
-    /// placement left free, when the caller's own mask holds it. A mask with
-    /// fewer CPUs than
-    /// participants places nobody ([`Pool::pin_skips`](crate::Pool::pin_skips) counts it).
+    /// (anything but [`ProcBind::Unpinned`](crate::ProcBind::Unpinned); the
+    /// default) it places every member on its own CPU of that mask and pins the
+    /// leader to the first one, for the scope. A mask with fewer CPUs than
+    /// participants places nobody
+    /// ([`Pool::pin_skips`](crate::Pool::pin_skips) counts it).
+    ///
+    /// On a token of a [`Team`](crate::Team) the call places nobody: the
+    /// participants stay where the `Team` put them when it was made, whatever the
+    /// token's budget. A vendor call from the leader goes through
+    /// [`TeamExec::external`], which widens its mask for that call. If one of the
+    /// token's members sleeps, the call wakes them all and does not wait for them,
+    /// so that they are awake when the first sections come. A member that the
+    /// scope never uses then spins for one wait and sleeps again. An
+    /// oversubscribed scope wakes nobody.
+    ///
     /// Whether or not pinning is on, it records whether the scope is
     /// *oversubscribed* (more participants than CPUs in the mask), which decides
     /// how the members park and how a joining leader waits. See the design

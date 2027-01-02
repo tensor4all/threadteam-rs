@@ -61,11 +61,11 @@ Every wait is an episode of three phases.
 
 1. **Spin.** Poll the condition with one PAUSE (YIELD on aarch64) per poll, for at most `spin_polls` polls. The budget is a count, so it is consumed only while the waiter runs.
 2. **Yield.** Then `yield_now` between polls, for at most `YIELD_POLLS = 16` polls. A peer queued on the same CPU then gets the CPU without paying a futex round trip.
-3. **Sleep.** Then sleep on a `Parker`, until the condition changes or the episode is ended for that waiter.
+3. **Sleep.** Then sleep on a parker, until the condition changes or the episode is ended for that waiter.
 
 | wait | condition | sleeps on |
 | --- | --- | --- |
-| reserved member | `gen` changed, the reservation ended, or the member was lent | its slot's `Parker` (unchanged: the leader wakes only the slots it changed) |
+| reserved member | `gen` changed, the reservation ended, the member was lent, or a team scope opened while members slept (`wake_gen`; [`placement.md`](placement.md), "Pre-wake": the member begins a new episode) | its slot's `SlotParker` (`thread::park`; the leader wakes only the slots it changed, and never waits for the member) |
 | leader in `join` | `remaining == 0` | the pool's `sync` `Parker`, woken by the member that brings `remaining` to 0 (in a two-level section, the member that brings its group's counter and then `remaining` to 0; [`placement.md`](placement.md), "Dispatch") |
 | participant in `barrier` | `epoch` changed, or the section was cancelled | the pool's `sync` `Parker`, woken by the last arrival and by `fail` |
 | unreserved `IDLE` member (after a scoped `Exec::team` ended) | claimed, released, `idle_spin` elapsed, **or the episode's spin and yields spent** | returns to Rayon (whose idle worker sleeps after 33 rounds); a team released between calls no longer keeps its members polling for the whole `idle_spin`, and no longer yields on every poll after 2^14 PAUSEs |
@@ -119,7 +119,7 @@ The last member of a section therefore pays one extra uncontended read-modify-wr
 
 A section starts when its members observe their `gen`. There is no barrier in which every participant first announces itself. libgomp's region start is a whole-team dock barrier, because a region always uses the whole team. threadteam sections can be narrower than the team (faer narrows regions to the width that pays), and waking or waiting for members a section does not use would make narrow sections pay for the whole team.
 
-A member that slept is woken by the leader's publish on its slot. That wake only makes it runnable; no arrival acknowledgement is needed for a section's correctness, because the reservation's acknowledgement at acquisition already put every member on its own thread, and the section's publication and completion protect its storage. The join at the end of the section is the only barrier. `Section::barrier` inside a share is unchanged in meaning and gains the sleep phase.
+A member that slept is woken by the leader's publish on its slot. That wake only makes it runnable; no arrival acknowledgement is needed for a section's correctness, because the reservation's acknowledgement at acquisition already put every member on its own thread, and the section's publication and completion protect its storage. The join at the end of the section is the only barrier. `Exec::team` wakes sleeping members ahead of the first section, and does not wait for them either ([`placement.md`](placement.md), "Pre-wake"). `Section::barrier` inside a share is unchanged in meaning and gains the sleep phase.
 
 ### The spare worker (threadteam-rs#12): not in this change
 

@@ -49,7 +49,8 @@ fn placed<R>(
 }
 
 fn grown(team: &Team) -> Vec<(ThreadId, usize)> {
-    team.workspace
+    team.core
+        .workspace
         .grown
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -452,6 +453,7 @@ fn the_default_cap_follows_the_topology_with_a_floor() {
 fn a_team_reports_the_floor_without_cache_sizes_and_the_override_otherwise() {
     let team = team_with(2, None);
     assert_eq!(team.workspace_stats().limit, CAP_FLOOR);
+    drop(team); // a thread leads one team at a time
     let team = team_with(2, Some(123));
     assert_eq!(team.workspace_stats().limit, 123);
 }
@@ -670,6 +672,7 @@ fn ensure_reports_the_same_alloc_and_cap_failures_as_run_with() {
     });
     assert_eq!(ran.load(Ordering::SeqCst), 4);
 
+    drop(team); // a thread leads one team at a time
     let capped = team_with(2, Some(2 * MIB));
     placed(&capped, 2, &CPUS16, ProcBind::Spread, |mut t| {
         let err = t.reserve(&req(2 * MIB, None)).unwrap_err();
@@ -1015,7 +1018,7 @@ fn audit_simultaneous_growth_with_idle_pages() {
 /// `retained_bytes` is the actual mapped bytes and never exceeds the
 /// committed cap accounting.
 fn audit_committed(team: &Team) {
-    let store = &team.workspace;
+    let store = &team.core.workspace;
     let retained = store.retained.load(Ordering::Acquire);
     let (mut bytes, mut busy) = (0usize, false);
     for level in store.levels.iter().filter_map(OnceLock::get) {
@@ -1041,10 +1044,13 @@ fn reservations_release_unused_commitment_on_abandonment_failure_and_retry() {
         // An abandoned reservation commits the cap without growing anything.
         let held = t.reserve(&r).unwrap();
         assert_eq!(team.workspace_stats().retained_bytes, 0);
-        assert_eq!(team.workspace.committed.load(Ordering::Acquire), 4 * MIB);
+        assert_eq!(
+            team.core.workspace.committed.load(Ordering::Acquire),
+            4 * MIB
+        );
         audit_committed(&team);
         drop(held);
-        assert_eq!(team.workspace.committed.load(Ordering::Acquire), 0);
+        assert_eq!(team.core.workspace.committed.load(Ordering::Acquire), 0);
         audit_committed(&team);
 
         // A live reservation's un-grown promise refuses a nested request even
@@ -1062,7 +1068,7 @@ fn reservations_release_unused_commitment_on_abandonment_failure_and_retry() {
                 );
             })
             .unwrap();
-        assert_eq!(team.workspace.committed.load(Ordering::Acquire), 0);
+        assert_eq!(team.core.workspace.committed.load(Ordering::Acquire), 0);
         audit_committed(&team);
 
         // A partial allocation failure keeps the promise exact: one entry is
@@ -1072,22 +1078,32 @@ fn reservations_release_unused_commitment_on_abandonment_failure_and_retry() {
         let err = res.run_with(|_, _| panic!("consumer must not run"));
         assert_eq!(err, Err(WorkspaceError::Alloc { bytes: MIB }));
         assert_eq!(team.workspace_stats().retained_bytes, MIB);
-        assert_eq!(team.workspace.committed.load(Ordering::Acquire), 4 * MIB);
+        assert_eq!(
+            team.core.workspace.committed.load(Ordering::Acquire),
+            4 * MIB
+        );
         audit_committed(&team);
         team.fail_workspace_alloc_after(None);
         // Retrying the same reservation grows only the missing entries.
         res.run_with(|_, ws| assert_eq!(ws.member_scratch().len(), MIB))
             .unwrap();
         assert_eq!(team.workspace_stats().retained_bytes, 4 * MIB);
-        assert_eq!(team.workspace.committed.load(Ordering::Acquire), 4 * MIB);
+        assert_eq!(
+            team.core.workspace.committed.load(Ordering::Acquire),
+            4 * MIB
+        );
         audit_committed(&team);
         drop(res);
-        assert_eq!(team.workspace.committed.load(Ordering::Acquire), 4 * MIB);
+        assert_eq!(
+            team.core.workspace.committed.load(Ordering::Acquire),
+            4 * MIB
+        );
         audit_committed(&team);
     });
 
     // Dropping a partially grown reservation releases its unused promise; a
     // later full reservation fits without double counting.
+    drop(team);
     let team = team_with(4, Some(4 * MIB));
     placed(&team, 4, &CPUS16[..8], ProcBind::Close, |mut t| {
         team.fail_workspace_alloc_after(Some(1));
@@ -1097,10 +1113,13 @@ fn reservations_release_unused_commitment_on_abandonment_failure_and_retry() {
             Err(WorkspaceError::Alloc { bytes: MIB })
         );
         assert_eq!(team.workspace_stats().retained_bytes, MIB);
-        assert_eq!(team.workspace.committed.load(Ordering::Acquire), 4 * MIB);
+        assert_eq!(
+            team.core.workspace.committed.load(Ordering::Acquire),
+            4 * MIB
+        );
         drop(res);
         assert_eq!(team.workspace_stats().retained_bytes, MIB);
-        assert_eq!(team.workspace.committed.load(Ordering::Acquire), MIB);
+        assert_eq!(team.core.workspace.committed.load(Ordering::Acquire), MIB);
         audit_committed(&team);
         team.fail_workspace_alloc_after(None);
         t.reserve(&r)

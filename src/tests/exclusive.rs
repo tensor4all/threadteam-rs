@@ -1,5 +1,5 @@
 //! threadteam-rs#123: `Team::exec_mut` takes no leader gate and defers the
-//! root setup (pin owner, oversubscription probe, spin budget) to its first
+//! root setup (oversubscription probe, spin budget) to its first
 //! multi-participant entry. The leadership work is counted per thread by the
 //! test probes (`crate::probe`); every check runs on the calling thread, where
 //! that work is done.
@@ -10,17 +10,15 @@ use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const KINDS: [Probe; 7] = [
+const KINDS: [Probe; 5] = [
     Probe::GateLock,
     Probe::ThreadId,
     Probe::Notify,
-    Probe::OwnerAlloc,
-    Probe::OwnerRelease,
     Probe::Oversubscribed,
     Probe::SpinBudget,
 ];
 
-fn count(done: &[usize; 7], kind: Probe) -> usize {
+fn count(done: &[usize; 5], kind: Probe) -> usize {
     done[kind as usize]
 }
 
@@ -137,12 +135,10 @@ fn inline_life(team: &mut Team, budget: usize) -> Option<usize> {
 
 /// The positive control, reproduced on the shared path: a reused team, one
 /// section priced at 1 ns and one inline task still lock, read the thread id,
-/// notify, allocate and release a pin owner, probe the mask and set the spin
-/// budget (the premise of #123).
+/// notify, probe the CPU set and set the spin budget (the premise of #123).
 #[test]
 fn a_shared_token_does_leadership_work_for_inline_use() {
     let team = team(4);
-    let wide = team.size().get() > 1;
     for _ in 0..3 {
         let (_, done) = leadership_during(|| {
             let exec = team.exec(4);
@@ -152,8 +148,6 @@ fn a_shared_token_does_leadership_work_for_inline_use() {
         assert_eq!(count(&done, Probe::GateLock), 2, "mint and drop");
         assert_eq!(count(&done, Probe::ThreadId), 1);
         assert_eq!(count(&done, Probe::Notify), 1);
-        assert_eq!(count(&done, Probe::OwnerAlloc), usize::from(wide));
-        assert_eq!(count(&done, Probe::OwnerRelease), 1);
         assert_eq!(count(&done, Probe::Oversubscribed), 1);
         assert_eq!(count(&done, Probe::SpinBudget), 1);
         let (_, done) = leadership_during(|| drop(team.try_exec(4).unwrap()));
@@ -269,8 +263,7 @@ fn first_parallel_use(team: &mut Team, how: usize) -> (usize, Option<usize>) {
 }
 
 /// The first parallel use, whichever token derived from the root makes it,
-/// sets the root up once; later phases and nested work reuse it, and the drop
-/// releases the one owner.
+/// sets the root up once; later phases and nested work reuse it.
 #[test]
 fn an_exclusive_root_is_set_up_once_by_its_first_parallel_use() {
     for width in [1, 2, 8] {
@@ -281,8 +274,6 @@ fn an_exclusive_root_is_set_up_once_by_its_first_parallel_use() {
             assert_eq!(count(&done, Probe::GateLock), 0, "how {how}");
             assert_eq!(count(&done, Probe::ThreadId), 0);
             assert_eq!(count(&done, Probe::Notify), 0);
-            assert_eq!(count(&done, Probe::OwnerAlloc), wide, "how {how}");
-            assert_eq!(count(&done, Probe::OwnerRelease), wide, "how {how}");
             if let Some(act) = act {
                 assert_eq!(act, wide, "one activation, how {how}, width {width}");
             }
@@ -361,8 +352,6 @@ fn an_exclusive_token_moves_to_another_thread() {
         });
     });
     assert_eq!(hits.into_inner(), 4);
-    fn sync<T: Sync>() {}
-    sync::<Team>();
 }
 
 /// Rows to check `may_pay` and the early rejection of `width_for*` against.
@@ -490,7 +479,7 @@ fn may_pay_and_width_for_agree_with_exhaustive_pricing() {
             for budget in [1, 2, width] {
                 check_pricing(&team.exec(budget));
                 let (_, done) = leadership_during(|| check_pricing(&team.exec_mut(budget)));
-                assert_eq!(done, [0; 7], "pricing never activates");
+                assert_eq!(done, [0; 5], "pricing never activates");
             }
         }
     }

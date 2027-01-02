@@ -3,16 +3,16 @@
 //! submitting work.
 //!
 //! Run with `RUSTFLAGS="--cfg loom" cargo test --release --test loom_park`.
-//! The model is the real `Parker` (compiled against `loom` primitives): one
-//! leader and two members that decided to park, one change of the state they
-//! wait on, and the wake-up. Loom explores the interleavings; a lost wake-up
+//! The model is the real `SlotParker` of a member and the real `Parker` of a
+//! section (compiled against `loom` primitives): one leader and two members that
+//! decided to park, one change of the state they wait on, and the wake-up. Loom explores the interleavings; a lost wake-up
 //! shows up as a deadlock of the leader's join.
 #![cfg(loom)]
 
 use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use loom::sync::Arc;
 use loom::thread;
-use threadteam::{GrowModel, Parker};
+use threadteam::{GrowModel, Parker, SlotParker};
 
 const IDLE: usize = 1;
 const RESERVED: usize = 3;
@@ -23,18 +23,20 @@ fn model(f: impl Fn() + Sync + Send + 'static) {
     b.check(f);
 }
 
-/// A member that found no work: waits while the generation is unchanged and
-/// the reservation holds.
-fn member(
+/// Two members that found no work, each on the parker of its own slot: they wait
+/// while the generation is unchanged and the reservation holds.
+fn members(
     gen: &Arc<AtomicUsize>,
     state: &Arc<AtomicUsize>,
-    parker: &Arc<Parker>,
-) -> thread::JoinHandle<()> {
-    let (gen, state, parker) = (gen.clone(), state.clone(), parker.clone());
-    thread::spawn(move || {
-        parker.park_while(|| {
-            gen.load(Ordering::SeqCst) == 0 && state.load(Ordering::SeqCst) == RESERVED
-        });
+    parkers: &[Arc<SlotParker>; 2],
+) -> [thread::JoinHandle<()>; 2] {
+    parkers.clone().map(|parker| {
+        let (gen, state) = (gen.clone(), state.clone());
+        thread::spawn(move || {
+            parker.park_while(|| {
+                gen.load(Ordering::SeqCst) == 0 && state.load(Ordering::SeqCst) == RESERVED
+            });
+        })
     })
 }
 
@@ -43,11 +45,11 @@ fn a_published_section_wakes_every_parking_member() {
     model(|| {
         let gen = Arc::new(AtomicUsize::new(0));
         let state = Arc::new(AtomicUsize::new(RESERVED));
-        let parker = Arc::new(Parker::new());
-        let ms = [member(&gen, &state, &parker), member(&gen, &state, &parker)];
+        let parkers = [Arc::new(SlotParker::new()), Arc::new(SlotParker::new())];
+        let ms = members(&gen, &state, &parkers);
         // Leader: publish, then wake.
         gen.fetch_add(1, Ordering::SeqCst);
-        parker.wake();
+        parkers.iter().for_each(|p| p.wake());
         for m in ms {
             m.join().unwrap();
         }
@@ -59,9 +61,27 @@ fn releasing_the_reservation_wakes_every_parking_member() {
     model(|| {
         let gen = Arc::new(AtomicUsize::new(0));
         let state = Arc::new(AtomicUsize::new(RESERVED));
-        let parker = Arc::new(Parker::new());
-        let ms = [member(&gen, &state, &parker), member(&gen, &state, &parker)];
+        let parkers = [Arc::new(SlotParker::new()), Arc::new(SlotParker::new())];
+        let ms = members(&gen, &state, &parkers);
         state.store(IDLE, Ordering::SeqCst);
+        parkers.iter().for_each(|p| p.wake());
+        for m in ms {
+            m.join().unwrap();
+        }
+    });
+}
+
+/// The parker of a section: one wake reaches both threads that sleep on it.
+#[test]
+fn a_wake_reaches_every_thread_parked_on_a_shared_parker() {
+    model(|| {
+        let gen = Arc::new(AtomicUsize::new(0));
+        let parker = Arc::new(Parker::new());
+        let ms = [0, 1].map(|_| {
+            let (gen, parker) = (gen.clone(), parker.clone());
+            thread::spawn(move || parker.park_while(|| gen.load(Ordering::SeqCst) == 0))
+        });
+        gen.fetch_add(1, Ordering::SeqCst);
         parker.wake();
         for m in ms {
             m.join().unwrap();
@@ -69,21 +89,19 @@ fn releasing_the_reservation_wakes_every_parking_member() {
     });
 }
 
+/// Two rounds on one slot: also when the first wake leaves its token on the
+/// member's thread, the second park ends with the second change and not before.
 #[test]
 fn a_member_that_parks_after_the_first_wake_is_woken_by_the_second() {
     model(|| {
         let gen = Arc::new(AtomicUsize::new(0));
-        let state = Arc::new(AtomicUsize::new(RESERVED));
-        let parker = Arc::new(Parker::new());
+        let parker = Arc::new(SlotParker::new());
         let m = {
-            let (gen, state, parker) = (gen.clone(), state.clone(), parker.clone());
+            let (gen, parker) = (gen.clone(), parker.clone());
             thread::spawn(move || {
-                // Two rounds: wait for generation 1, then for generation 2.
                 for round in 1..=2 {
-                    parker.park_while(|| {
-                        gen.load(Ordering::SeqCst) < round
-                            && state.load(Ordering::SeqCst) == RESERVED
-                    });
+                    parker.park_while(|| gen.load(Ordering::SeqCst) < round);
+                    assert!(gen.load(Ordering::SeqCst) >= round);
                 }
             })
         };
@@ -103,7 +121,7 @@ fn a_wake_of_one_slot_leaves_the_other_asleep_until_its_own_change() {
     model(|| {
         let gens = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
         let state = Arc::new(AtomicUsize::new(RESERVED));
-        let parkers = [Arc::new(Parker::new()), Arc::new(Parker::new())];
+        let parkers = [Arc::new(SlotParker::new()), Arc::new(SlotParker::new())];
         let ms: Vec<_> = (0..2)
             .map(|i| {
                 let (gen, state, parker) = (gens[i].clone(), state.clone(), parkers[i].clone());
@@ -130,6 +148,132 @@ fn a_wake_of_one_slot_leaves_the_other_asleep_until_its_own_change() {
         for m in ms {
             m.join().unwrap();
         }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The pre-wake of a team scope's opening (`Awake::pre_wake`, threadteam-rs#154),
+// on the real `WakeGen`.
+
+use threadteam::WakeGen;
+
+/// One pre-wake, no section: each of two members that decided to park on its own
+/// slot leaves its park, wherever the pre-wake falls in the handshake. Without
+/// the wake in `WakeGen::advance`, or with the wake before the generation
+/// changes, this deadlocks.
+#[test]
+fn a_pre_wake_ends_the_park_of_every_member() {
+    model(|| {
+        let slots: [Arc<(WakeGen, SlotParker)>; 2] =
+            std::array::from_fn(|_| Arc::new((WakeGen::new(), SlotParker::new())));
+        let ms = slots.clone().map(|slot| {
+            // The episode began before the scope opened.
+            let wake_seen = slot.0.current();
+            thread::spawn(move || {
+                slot.1.park_while(|| slot.0.current() == wake_seen);
+                assert_eq!(slot.0.current(), 1);
+            })
+        });
+        for slot in &slots {
+            slot.0.advance(&slot.1);
+        }
+        for m in ms {
+            m.join().unwrap();
+        }
+    });
+}
+
+/// A pre-wake, then the section it announces: the member runs the section exactly
+/// once, whether the pre-wake finds it asleep, entering its park or before its
+/// episode, and whether it is back asleep when the section comes. The member is
+/// the loop of `member_loop` with an empty spin: an episode reads the pre-wake
+/// generation, looks for a section, and parks.
+#[test]
+fn a_section_after_a_pre_wake_is_not_lost() {
+    model(|| {
+        let gen = Arc::new(AtomicUsize::new(0));
+        let wake = Arc::new(WakeGen::new());
+        let parker = Arc::new(SlotParker::new());
+        let data = Arc::new(AtomicUsize::new(0));
+        let m = {
+            let (gen, wake, parker, data) =
+                (gen.clone(), wake.clone(), parker.clone(), data.clone());
+            thread::spawn(move || {
+                let mut parks = 0;
+                loop {
+                    let wake_seen = wake.current();
+                    if gen.load(Ordering::Acquire) != 0 {
+                        break;
+                    }
+                    parks += 1;
+                    parker.park_while(|| {
+                        gen.load(Ordering::SeqCst) == 0 && wake.current() == wake_seen
+                    });
+                }
+                // One pre-wake ends at most one park; the section ends the last.
+                assert!(parks <= 2);
+                assert_eq!(data.load(Ordering::Relaxed), 7);
+            })
+        };
+        // `Awake::pre_wake`, then `Awake::publish_to`.
+        wake.advance(&parker);
+        data.store(7, Ordering::Relaxed);
+        gen.fetch_add(1, Ordering::SeqCst);
+        parker.wake();
+        m.join().unwrap();
+    });
+}
+
+/// A pre-wake races with the end of the reservation (the scope's token is dropped
+/// right after the scope opened): the member leaves, whichever it sees first.
+#[test]
+fn a_release_after_a_pre_wake_is_not_lost() {
+    model(|| {
+        let state = Arc::new(AtomicUsize::new(RESERVED));
+        let wake = Arc::new(WakeGen::new());
+        let parker = Arc::new(SlotParker::new());
+        let m = {
+            let (state, wake, parker) = (state.clone(), wake.clone(), parker.clone());
+            thread::spawn(move || {
+                while state.load(Ordering::Acquire) == RESERVED {
+                    let wake_seen = wake.current();
+                    parker.park_while(|| {
+                        state.load(Ordering::SeqCst) == RESERVED && wake.current() == wake_seen
+                    });
+                }
+            })
+        };
+        wake.advance(&parker);
+        state.store(IDLE, Ordering::SeqCst);
+        parker.wake();
+        m.join().unwrap();
+    });
+}
+
+/// Repeated and concurrent pre-wakes of one slot: two from one thread and one from
+/// another. None is lost, however they fall together.
+#[test]
+fn repeated_and_concurrent_pre_wakes_all_arrive() {
+    model(|| {
+        let slot = Arc::new((WakeGen::new(), SlotParker::new()));
+        let m = {
+            let slot = slot.clone();
+            thread::spawn(move || loop {
+                let wake_seen = slot.0.current();
+                if wake_seen == 3 {
+                    break;
+                }
+                slot.1.park_while(|| slot.0.current() == wake_seen);
+            })
+        };
+        let other = {
+            let slot = slot.clone();
+            thread::spawn(move || slot.0.advance(&slot.1))
+        };
+        slot.0.advance(&slot.1);
+        slot.0.advance(&slot.1);
+        other.join().unwrap();
+        m.join().unwrap();
     });
 }
 
@@ -364,6 +508,32 @@ fn a_set_latch_wakes_its_waiter() {
             assert_eq!((*submission).out.with(|out| *out), 42);
             drop(Box::from_raw(submission));
         }
+        setter.join().unwrap();
+    });
+}
+
+/// A member whose wake left a token on its thread, and that then waits on a latch
+/// (it submits work to another pool): the token does not pass for the latch.
+#[test]
+fn a_token_left_by_a_slots_wake_does_not_open_a_latch() {
+    model(|| {
+        let slot = Arc::new((WakeGen::new(), SlotParker::new()));
+        let waker = {
+            let slot = slot.clone();
+            thread::spawn(move || slot.0.advance(&slot.1))
+        };
+        slot.1.park_while(|| slot.0.current() == 0);
+        let (latch, out) = (Arc::new(Latch::new()), Arc::new(AtomicUsize::new(0)));
+        let setter = {
+            let (latch, out, waiter) = (latch.clone(), out.clone(), thread::current());
+            thread::spawn(move || {
+                out.store(42, Ordering::Relaxed);
+                unsafe { Latch::set(Arc::as_ptr(&latch), waiter) };
+            })
+        };
+        latch.wait();
+        assert_eq!(out.load(Ordering::Relaxed), 42);
+        waker.join().unwrap();
         setter.join().unwrap();
     });
 }

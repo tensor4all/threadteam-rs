@@ -190,15 +190,10 @@ pub(crate) struct TeamAuth<'p> {
     /// Fixed when the root token is minted and carried into `reborrow`,
     /// `limit`, `fork` children and every section.
     pub(crate) over: bool,
-    /// Number of members the `Team` reserved, all of which the placement covers.
-    /// A root token whose `ids` are fewer (`Team::exec` with a smaller budget,
-    /// or `limit`) does not change the placement (see `team_with`).
-    pub(crate) reserved: usize,
-    /// The `Team`'s placement (`pin::Home`): the CPU no member takes, written by
-    /// every root scope over the whole budget and read before each section and
-    /// each reborrowed scope, so the leader goes home (`pin::home_pin`). `None`
-    /// on a child that a member leads, whose leader must keep the CPU its own
-    /// share was given.
+    /// The `Team`'s placement (`pin::TeamHome`), fixed when the team was made and
+    /// read before each section and scope to check that the leader is home
+    /// (`pin::home_pin`). `None` on a child that a member leads, whose leader must
+    /// keep the CPU its own share was given.
     pub(crate) placement: Option<&'p crate::pin::TeamHome>,
     /// The NUMA node of the leader of a token whose `placement` is `None` (a
     /// child that a member leads): that member's recorded node, captured when
@@ -206,23 +201,19 @@ pub(crate) struct TeamAuth<'p> {
     /// `placement` reads its leader's node from the home instead, which a later
     /// whole-team scope may move.
     pub(crate) lead_node: u16,
-    /// The owner the leader's pin is recorded under (`pin::Owner`): the id of the
-    /// root token this one descends from, whose drop gives the calling thread its
-    /// own set back (`pin::release`), or `pin::NO_OWNER` on a team of one
-    /// participant. Carried by `reborrow`, `limit` and `fork` children, so the
-    /// sections of all of them hold and keep the one pin of the token
-    /// (threadteam-rs#77).
+    /// The owner the leader's pin is recorded under (`pin::Owner`): the `Team`'s, or
+    /// `pin::NO_OWNER` for a token over a plain reservation.
     pub(crate) owner: crate::pin::Owner,
     /// The team's workspace and this region's leader in it (`None` off a
     /// [`Team`](crate::Team)).
     pub(crate) ws: Option<crate::workspace::WsCtx<'p>>,
     /// The team of an exclusive root ([`Team::exec_mut`](crate::Team::exec_mut))
-    /// whose setup is deferred: `owner` and `over` above are placeholders until
+    /// whose setup is deferred: `over` above is a placeholder until
     /// the first multi-participant entry of the root or of a token derived from
-    /// it sets the root up ([`Exec::activate`]), which fills them in. `None` on
+    /// it sets the root up ([`Exec::activate`]), which fills it in. `None` on
     /// a shared root (set up at mint), on a plain token's scope, and on every
     /// token made by a multi-participant entry, which carries the filled values.
-    pub(crate) lazy: Option<&'p crate::Team>,
+    pub(crate) lazy: Option<&'p crate::reserve::TeamCore>,
 }
 
 impl TeamAuth<'_> {
@@ -339,7 +330,7 @@ impl<'p> Exec<'p> {
     /// The team authority `t` of this token for an entry with two or more
     /// participants: an exclusive root ([`Team::exec_mut`](crate::Team::exec_mut))
     /// that was not set up yet is set up now, once for the root and every token
-    /// derived from it, and the returned authority carries its pin owner and
+    /// derived from it, and the returned authority carries its
     /// pressure. Any other authority is returned as it is.
     #[inline]
     fn activate(&self, t: TeamAuth<'p>) -> TeamAuth<'p> {
@@ -348,13 +339,22 @@ impl<'p> Exec<'p> {
             Some(team) => {
                 let active = team.activation(|| self.track.note_activation());
                 TeamAuth {
-                    owner: active.owner,
                     over: active.over.load(Ordering::Relaxed),
                     lazy: None,
                     ..t
                 }
             }
         }
+    }
+
+    /// The check, before a section or scope of team authority `t`, that the calling
+    /// thread is on its CPU: the leader of the team by `pin::home_pin`, a member that
+    /// leads a child by `sched::settle_worker`.
+    fn leader_home(&self, t: TeamAuth<'_>) -> Option<crate::pin::LeaderPin> {
+        if let (None, Some(pool)) = (t.placement, self.pool) {
+            sched::settle_worker(pool);
+        }
+        crate::pin::home_pin(placement_home(t), t.owner)
     }
 
     /// The number of slots this token stands for.
@@ -703,6 +703,10 @@ impl<'p> Exec<'p> {
     /// (`Unpinned` unpins the members, any other value pins them even on a
     /// pool whose first entry is `Unpinned`).
     ///
+    /// On a token of a [`Team`](crate::Team) the clause moves nobody: the team
+    /// placed its participants when it was made, and [`places`](Exec::places) keeps
+    /// reporting that placement. Build the pool with the clause the team shall have.
+    ///
     /// # Examples
     ///
     /// ```
@@ -743,12 +747,12 @@ impl<'p> Exec<'p> {
     /// inputs have been seen; later reads are a field access.
     ///
     /// * A token of a [`Team`](crate::Team) reports where the team's members
-    ///   are pinned (the last root scope over the whole team), its first
-    ///   `budget()` participants; its clause takes effect at that team's next
-    ///   whole-team scope.
+    ///   were pinned when the team was made, its first `budget()` participants;
+    ///   its `proc_bind` clause changes nothing.
     /// * A token of a plain pool reports what a root team scope it opens here
     ///   pins (its `fork` and `for_ranges` tasks run on pool workers it does
-    ///   not pin).
+    ///   not pin, and wait when none is left: see "When no worker is left"
+    ///   in [`fork`](Exec::fork)).
     /// * The children of [`fork`](Exec::fork) and
     ///   [`fork_sized`](Exec::fork_sized) report the places their members
     ///   inherited from the parent (their slice of the parent's participants,
@@ -806,24 +810,17 @@ impl<'p> Exec<'p> {
     /// the CPU the region's map names until the guard drops, which gives its own
     /// mask back. `None` without a set, for a child (it selects what its parent
     /// placed), for a wider region, or when the leader's mask holds none of the
-    /// set.
+    /// set. `None` too for a token of a [`Team`](crate::Team): nothing but making
+    /// the team pins anybody, and a team of one pins nobody (threadteam-rs#154).
     fn inline_pin(&self) -> Option<crate::pin::LeaderPin> {
         let pool = self.pool?;
-        if self.budget.get() != 1 || self.child || self.origin.is_some() {
+        if self.budget.get() != 1 || self.child || self.origin.is_some() || self.team.is_some() {
             return None;
         }
         if !pool.awake.placer.has_cpus() {
             return None;
         }
-        // A prefix of a placed team's map reports places but carries no pin,
-        // so a `Team` token reads the CPU from the team's recorded placement,
-        // whose first participant it is.
-        let placed = self.team.and_then(|t| t.placement).and_then(|h| h.map());
-        let resolved = match placed {
-            Some(placed) => placed,
-            None => Arc::clone(self.resolved()),
-        };
-        match resolved.pin() {
+        match self.resolved().pin() {
             Pin::Cpus(cpus) => crate::pin::inline_pin(usize::from(*cpus.first()?)),
             _ => None,
         }
@@ -845,15 +842,13 @@ impl<'p> Exec<'p> {
             };
         }
         if let Some(home) = self.team.and_then(|t| t.placement) {
-            // A `Team` token: the members are where the team's last whole-team
-            // scope pinned them. A single participant of a team that placed
-            // nobody (a team of one, or no whole-team scope yet) under an
-            // explicit CPU set is placed like a plain token's, below.
-            match home.map() {
-                Some(placed) => return placer.prefix(&placed, width),
-                None if width >= 2 || !placer.has_cpus() => return placer.unknown(width),
-                None => {}
-            }
+            // A `Team` token: the participants are where the team put them when it
+            // was made. A team that placed nobody (a team of one is one) does not
+            // know where they are.
+            return match home.map() {
+                Some(placed) => placer.prefix(&placed, width),
+                None => placer.unknown(width),
+            };
         }
         let bind = self.proc_bind.unwrap_or_else(|| placer.bind(0));
         if bind == ProcBind::Unpinned || (width < 2 && !placer.has_cpus()) {
@@ -924,6 +919,19 @@ impl<'p> Exec<'p> {
     ///
     /// One task, a serial token, or `jobs <= 1` runs inline on the calling
     /// thread without any scheduler call. Returns when every job has finished.
+    ///
+    /// # When no worker is left
+    ///
+    /// On a plain token the tasks need a worker that no team holds. Two reservations
+    /// can hold all workers of a pool between them, and a worker that the system refuses
+    /// its own affinity mask when its reservation ends stays out of Rayon until it gets
+    /// it ([`Refused::Unavailable`]). If that leaves no worker, this call waits until the
+    /// worker has its mask or the other reservation ends. **The leader of that other
+    /// reservation must not make the call then: it waits for itself,** for as long as the
+    /// mask is refused. The same holds for [`for_ranges`](Exec::for_ranges) and
+    /// [`external`](Exec::external) on a plain token. Avoid it with teams that leave a
+    /// worker of the pool free between them, or split the token of the team
+    /// ([`TeamExec`]) instead of a plain one.
     ///
     /// # Examples
     ///
@@ -1203,11 +1211,10 @@ impl<'p> Exec<'p> {
         };
         match (team, self.pool) {
             (Some(t), _) if tasks > 1 => {
-                // The token's leader is pinned on the CPU no member takes for
-                // the section, and stays there between sections; this call finds
-                // it there (see `pin::home_pin`). Share 0 runs on the calling
-                // thread, the leader; the others are led by members.
-                let _home = crate::pin::home_pin(placement_home(t), t.owner);
+                // The leader is on the CPU no member takes, where the team pinned
+                // it; this call checks that (see `pin::home_pin`). Share 0 runs on
+                // the calling thread, the leader; the others are led by members.
+                let _home = self.leader_home(t);
                 split_raw(Some(t.awake), t.ids, plan, t.over, |k, ids| {
                     body(k, Some(ids));
                 });
@@ -1234,7 +1241,8 @@ impl<'p> Exec<'p> {
     /// possibly the last, and together the ranges cover `0..len` exactly once.
     /// When one task suffices (`len <= grain`, a serial token) `f(0..len)` runs
     /// inline on the calling thread without any scheduler call. `len == 0` does
-    /// nothing.
+    /// nothing. On a plain token it needs a worker that no team holds, as
+    /// [`fork`](Exec::fork) does (see "When no worker is left" there).
     ///
     /// # Examples
     ///
@@ -1267,7 +1275,7 @@ impl<'p> Exec<'p> {
         match (self.team, self.pool) {
             (Some(t), _) if tasks > 1 => {
                 let t = self.activate(t);
-                let _home = crate::pin::home_pin(placement_home(t), t.owner);
+                let _home = self.leader_home(t);
                 spread_raw(Some(t.awake), t.ids, tasks, t.over, body);
             }
             (None, Some(pool)) if tasks > 1 => sched::run_tasks(pool, tasks, track, body),
@@ -1298,9 +1306,15 @@ impl<'p> Exec<'p> {
     ///   share workers with siblings. Roots from [`Exec::new`], and their
     ///   `reborrow`s and `limit`s, stay eligible.
     ///
-    /// Callers must handle `Refused` by falling back to a barrier-free path.
     /// * [`Refused::CallerInPool`]: the calling thread is a worker of the
     ///   token's pool and would occupy a slot.
+    /// * [`Refused::Unavailable`]: a worker of the pool is kept out because the system
+    ///   refuses to give it back its own affinity mask; a plain token needs them all.
+    ///   The call checks this once, before it queues the participants. A worker that is
+    ///   refused its mask after that check, for example when a team that holds it ends,
+    ///   runs its share on the one CPU it has, and the call returns `Ok`.
+    ///
+    /// Callers must handle `Refused` by falling back to a barrier-free path.
     ///
     /// # Guarantee and limits
     ///
@@ -1308,7 +1322,10 @@ impl<'p> Exec<'p> {
     /// order, so two of them cannot each hold half the workers. The participants
     /// are the pool's workers `0..budget`; if unrelated tasks that never finish
     /// occupy those workers, the broadcast waits for them. Keep barrier kernels on a pool whose workers are not held
-    /// by blocking work of another token.
+    /// by blocking work of another token. On a plain token it waits for every worker of the
+    /// pool, also those a team holds, until that team ends: the leader of such a team must
+    /// not make the call, with or without a refused mask
+    /// (see [`fork`](Exec::fork) for the entries that need one worker).
     ///
     /// On a plain token with budget above one, `broadcast` keeps Rayon's
     /// stealing wait (unlike [`fork`](Exec::fork),
@@ -1342,7 +1359,7 @@ impl<'p> Exec<'p> {
     where
         F: Fn(usize) + Sync,
     {
-        if let Some(refused) = self.refusal() {
+        if let Some(refused) = self.ineligible() {
             return Err(refused);
         }
         if let Some(t) = self.team {
@@ -1356,7 +1373,7 @@ impl<'p> Exec<'p> {
             let _released = self.track.release();
             let track = &self.track;
             let _home = if self.budget.get() > 1 {
-                crate::pin::home_pin(placement_home(t), t.owner)
+                self.leader_home(t)
             } else {
                 None
             };
@@ -1377,23 +1394,26 @@ impl<'p> Exec<'p> {
         };
         let _released = self.track.release();
         #[cfg(feature = "parallel")]
-        sched::broadcast(pool, &self.track, self.budget.get(), f);
+        return sched::broadcast(pool, &self.track, self.budget.get(), f);
         #[cfg(not(feature = "parallel"))]
         {
             let _ = pool;
             f(0);
+            Ok(())
         }
-        Ok(())
     }
 
     /// Whether [`broadcast`](Exec::broadcast) would run right now, without
     /// consuming the token.
     ///
     /// True exactly when `broadcast` would not return [`Refused`]: the token is
-    /// not derived from [`fork`](Exec::fork) and the calling thread is not a
-    /// worker of its pool. A serial or budget-one token returns true, because
+    /// not derived from [`fork`](Exec::fork), the calling thread is not a
+    /// worker of its pool, and no worker is kept out
+    /// ([`Refused::Unavailable`]). A serial or budget-one token returns true, because
     /// `broadcast` then runs `f(0)` inline. The answer depends on the calling
-    /// thread, so ask it on the thread that will broadcast.
+    /// thread, so ask it on the thread that will broadcast. It is about this moment: a
+    /// worker can be kept out, or come back, before the `broadcast` that follows, which
+    /// may then be refused after a `true`. Handle its `Refused` all the same.
     ///
     /// Use it before building an expensive setup that only a broadcast needs,
     /// instead of paying for the setup and then being refused.
@@ -1414,11 +1434,23 @@ impl<'p> Exec<'p> {
     /// # Ok::<(), threadteam::Error>(())
     /// ```
     pub fn can_broadcast(&self) -> bool {
-        self.refusal().is_none()
+        self.ineligible().is_none() && self.all_workers_serve()
     }
 
-    /// The single refusal rule shared by `broadcast` and `can_broadcast`.
-    fn refusal(&self) -> Option<Refused> {
+    /// Whether a broadcast of this token finds every worker it needs: `broadcast` asks the
+    /// same once it is announced (`sched::broadcast`).
+    fn all_workers_serve(&self) -> bool {
+        match self.pool {
+            Some(pool) if self.team.is_none() && self.budget.get() > 1 => {
+                pool.awake.all_have_their_masks()
+            }
+            _ => true,
+        }
+    }
+
+    /// The refusal rule of the token and the calling thread, shared by `broadcast` and
+    /// `can_broadcast`.
+    fn ineligible(&self) -> Option<Refused> {
         if self.team.is_some() {
             return None;
         }
@@ -1470,8 +1502,25 @@ impl<'p> Exec<'p> {
     /// own affinity mask and serves the pool's jobs until the call returns. The
     /// calling thread does the same when it is itself a pinned participant of
     /// this pool (for example a member that leads a [`fork`](Exec::fork) child),
-    /// so the foreign work never keeps a team's single-CPU placement. Both
-    /// re-pin at the next pin section, that is at the next root team scope.
+    /// so the foreign work does not keep a team's single-CPU placement, with one
+    /// exception: when the system refuses a thread its own mask, the thread serves the
+    /// foreign work on the one CPU it has. It is not withheld, because a
+    /// `rayon::broadcast` inside `f` needs every worker and would never return without
+    /// it. For the same reason a worker outside the team that is refused its own mask
+    /// runs its share of such a broadcast there, and whatever else is in its own Rayon
+    /// queue. The lent members and the calling thread are back on their CPUs before they do
+    /// team work again, also when `f` unwinds (two `sched_setaffinity` per lent member and
+    /// call, on that member), and whatever `f` did to their affinity. A member that the system does not let back runs no
+    /// team work: this call panics when that member is the calling thread, else the
+    /// next section does, until a retry succeeds.
+    ///
+    /// While `f` runs, its thread joins no team when it waits in a `rayon::join`. Another
+    /// worker that runs a part of `f`'s Rayon work can, in a join of its own: that part
+    /// then ends only after the reservation, and after the worker has its own mask back.
+    ///
+    /// With a budget of one, `f` runs on the calling thread as it is. The leader of a
+    /// [`Team`](crate::Team) is on one CPU: a library that starts threads of its own
+    /// there needs [`TeamExec::external`](crate::TeamExec::external).
     ///
     /// # Examples
     ///
@@ -1487,6 +1536,9 @@ impl<'p> Exec<'p> {
             if self.budget.get() > 1 {
                 let width = self.budget;
                 let _released = self.track.release();
+                // `f` may call `rayon::broadcast`, which needs every worker, also one
+                // that is owed its mask.
+                let _under_way = pool.awake.broadcasting();
                 // A team token lends its reserved members to the pool for the
                 // call: the library's Rayon work runs on them as well.
                 // Lending members is this root's parallel use.
@@ -1498,8 +1550,10 @@ impl<'p> Exec<'p> {
                 // pool (the member that leads a `fork` child, or a token used
                 // from inside a share): it restores its own mask before it
                 // serves foreign work, as a lent member does.
-                sched::unpin_worker(pool);
-                return sched::enter(pool, &self.track, move || f(width));
+                let unpinned = sched::unpin_worker(pool);
+                let out = sched::enter(pool, &self.track, move || f(width));
+                unpinned.repin();
+                return out;
             }
         }
         let _pin = self.inline_pin();
@@ -1528,27 +1582,32 @@ impl<'p> Exec<'p> {
     /// [`fork`](Exec::fork). It is conserved as usual: while `f` runs the token
     /// is borrowed.
     ///
-    /// This call opens a **root team scope**: it reads the calling thread's
-    /// affinity mask, which decides two things. With
+    /// On a plain token this call opens a **root team scope**: it reads the calling
+    /// thread's affinity mask. With
     /// [`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind) pinning
-    /// (anything but [`ProcBind::Unpinned`](crate::ProcBind::Unpinned); the default) it places every member on its own CPU of that mask and pins
-    /// the leader to the first CPU of the mask, for the scope of a plain token
-    /// and for the whole life of a [`Team`](crate::Team) token, whose first
-    /// entry takes that pin and whose drop gives the set back (a vendor call
-    /// from the leader goes through [`TeamExec::external`], which widens it for
-    /// that call). A scoped acquisition is placed for the scope; a root
-    /// token of a [`Team`](crate::Team) with the whole team's budget places the
-    /// team's members until a later such scope re-places or unpins them or the
-    /// `Team` ends. A root token of a
-    /// `Team` with a smaller budget changes no member placement and runs under
-    /// the team's current one; its leader is still pinned to the CPU that
-    /// placement left free, when the caller's own mask holds it. A mask with
-    /// fewer CPUs than
-    /// participants places nobody ([`Pool::pin_skips`](crate::Pool::pin_skips) counts it).
-    /// Whether or not pinning is on, it records whether the scope is
+    /// (anything but [`ProcBind::Unpinned`](crate::ProcBind::Unpinned); the
+    /// default) it places every member on its own CPU of that mask and pins the
+    /// leader to the first one, for the scope. A mask with fewer CPUs than
+    /// participants places nobody
+    /// ([`Pool::pin_skips`](crate::Pool::pin_skips) counts it).
+    ///
+    /// On a token of a [`Team`](crate::Team) the call places nobody: the
+    /// participants stay where the `Team` put them when it was made, whatever the
+    /// token's budget. A vendor call from the leader goes through
+    /// [`TeamExec::external`], which widens its mask for that call. If one of the
+    /// token's members sleeps, the call wakes them all and does not wait for them
+    /// (no section, no join, no lock that a member can hold; on a Unix without
+    /// futexes `std`'s own wake uses a mutex),
+    /// so that they are awake when the first sections come. A member that the
+    /// scope never uses then spins for one wait and sleeps again. An
+    /// oversubscribed scope wakes nobody. On a thread other than the one that made
+    /// the `Team`, the call can pin the calling thread for the scope, inside the mask
+    /// it has.
+    ///
+    /// Whether or not pinning is on, a root scope records whether it is
     /// *oversubscribed* (more participants than CPUs in the mask), which decides
-    /// how the members park and how a joining leader waits. See the design
-    /// record.
+    /// how the members park and how a joining leader waits. Scopes of reborrowed,
+    /// narrower and child tokens inherit that answer. See the design record.
     ///
     /// # Errors
     ///
@@ -1594,9 +1653,8 @@ impl<'p> Exec<'p> {
     }
 
     /// [`team_with`](Exec::team_with), where the root scope of a plain token
-    /// records the home of its placement in `placement` as a
-    /// [`Team`](crate::Team)'s whole-team root scope records its own (`0` when it
-    /// placed nobody), so that a team token over the reservation dispatches as
+    /// records its placement in `placement`, as [`Pool::into_team`] records a
+    /// [`Team`](crate::Team)'s (`0` when it placed nobody), so that a team token over the reservation dispatches as
     /// a placed one. A token that carries a team keeps its own placement and
     /// ignores `placement`.
     pub(crate) fn team_scope<R>(
@@ -1627,91 +1685,50 @@ impl<'p> Exec<'p> {
                 } else {
                     crate::pin::NO_NODE
                 },
+                owner: t.owner,
                 map: TeamMap::Owned(OnceLock::new()),
                 origin: None,
                 ws: t.ws,
             };
-            // Only the root token minted by a `Team` opens a root scope; a
-            // child, a reborrow or a sub-team re-pins nothing of its own.
-            if self._leader.is_some() {
-                // Root-scope entry, on the executing thread: the root pressure
-                // and the members' spin budget are decided by *this* thread's CPU
-                // set. A token that travels to a thread with another mask is
-                // paced by the thread that enters the scope, exactly as its pin
-                // section is placed by that thread. Descendants inherit it. An
-                // exclusive root that is still not set up (a scope of one
-                // participant) does none of this: it has no members to pace.
-                if t.lazy.is_none() {
-                    let oversubscribed = crate::pin::oversubscribed(team.size().get());
-                    team.over = oversubscribed;
-                    if let Some(awake) = team.awake {
-                        awake.set_spin_budget(team.ids, awake.spin_budget(oversubscribed));
-                    }
-                    if let Some(auth) = self.team.as_mut() {
-                        auth.over = oversubscribed;
-                        if let Some(owner) = auth.lazy {
-                            owner.set_exclusive_over(oversubscribed);
-                        }
+            // Only the root token minted by a `Team` opens a root scope: the root
+            // pressure and the members' spin budget are decided by the CPU set of
+            // the thread that enters it, and descendants inherit them. An
+            // exclusive root that is still not set up (a scope of one
+            // participant) does none of this: it has no members to pace.
+            if self._leader.is_some() && t.lazy.is_none() {
+                let oversubscribed = crate::pin::oversubscribed(team.size().get());
+                team.over = oversubscribed;
+                if let Some(awake) = team.awake {
+                    awake.set_spin_budget(team.ids, awake.spin_budget(oversubscribed));
+                }
+                if let Some(auth) = self.team.as_mut() {
+                    auth.over = oversubscribed;
+                    if let Some(owner) = auth.lazy {
+                        owner.set_exclusive_over(oversubscribed);
                     }
                 }
-                // The members' placement outlives the scope: they stay pinned
-                // until an unpin section or the end of the reservation. The
-                // leader's does not: it is pinned for this scope and gets its
-                // own mask back when it ends, as it does around a section. The
-                // placement is one value for every reserved member, so only a
-                // scope over all of them may change it: a token narrower than
-                // the team would pin or unpin a prefix and leave the suffix as
-                // it was. A narrower root scope therefore runs no pin or unpin
-                // section and dispatches under the team's current placement. A
-                // scope that ran no section (pinning off, no CPU set) leaves the
-                // placement as it was.
-                let _pin = if t.ids.len() == t.reserved && team.size().get() > 1 {
-                    pin_scope(&mut team, t.placement, t.owner, self.proc_bind)
-                } else {
-                    None
-                };
-                if _pin.is_some() {
-                    // The team was placed again: the token reports the new
-                    // placement.
-                    self.map = OnceLock::new();
-                }
-                // A scope that placed nobody itself runs on the team's
-                // placement, which the token reports.
-                let _ = team.map.lock().set(Arc::clone(self.resolved()));
-                // The leader is placed whatever the scope's width: a narrower
-                // one takes its home from the team's record, as a reborrowed
-                // scope does. Left wide it ran on the CPUs its members are
-                // pinned to (threadteam-rs#53). A no-op after `pin_scope` placed
-                // the leader, which left this thread's `PLACED` record set.
-                let _home = if team.size().get() > 1 {
-                    crate::pin::home_pin(placement_home(t), t.owner)
-                } else {
-                    None
-                };
-                // One participant under an explicit set runs inline on the
-                // CPU its map names (the map is read above, before the pin).
-                let _inline = if team.size().get() == 1 {
-                    self.inline_pin()
-                } else {
-                    None
-                };
-                return Ok(f(team));
             }
-            // A reborrow or a child of the root token: this scope places no
-            // members (the whole-team scope that set the placement did), but the
-            // leader still runs its shares here and goes home first. Its map is
-            // the token's.
+            // Members that went to sleep since the last call wake while this thread
+            // opens the scope and works towards its first sections. Not in an
+            // oversubscribed scope: its members sleep again after a few polls, and
+            // until then they take CPU from the participants. After the spin budget
+            // above, which the woken members read.
+            if let Some(awake) = team.awake.filter(|_| !team.over) {
+                awake.pre_wake(team.ids);
+            }
+            // No scope of a team token places anybody: the participants are where
+            // the `Team` put them when it was made, and the scope reports that
+            // placement (threadteam-rs#154).
             let _ = team.map.lock().set(Arc::clone(self.resolved()));
-            let _home = if team.size().get() > 1 {
-                crate::pin::home_pin(placement_home(t), t.owner)
+            let home = if team.size().get() > 1 {
+                self.leader_home(t)
             } else {
                 None
             };
-            let _inline = if team.size().get() == 1 {
-                self.inline_pin()
-            } else {
-                None
-            };
+            // On a thread the `Team` did not bind, the scope stands on its own pin.
+            if let Some(pin) = &home {
+                team.owner = pin.owner();
+            }
             return Ok(f(team));
         }
         let pool = match self.pool {
@@ -1720,8 +1737,11 @@ impl<'p> Exec<'p> {
                 let policy = self.pool.map_or(WaitPolicy::DEFAULT, Pool::wait_policy);
                 // The map is read before the pin, from the caller's own mask.
                 let map = Arc::clone(self.resolved());
-                let _pin = self.inline_pin();
+                let pin = self.inline_pin();
                 return Ok(f(TeamExec {
+                    owner: pin
+                        .as_ref()
+                        .map_or(crate::pin::NO_OWNER, crate::pin::LeaderPin::owner),
                     awake: None,
                     ids: &[],
                     policy: policy.with(over),
@@ -1753,6 +1773,7 @@ impl<'p> Exec<'p> {
             over: oversubscribed,
             // Set by `pin_scope` when it places the team.
             lead_node: crate::pin::NO_NODE,
+            owner: crate::pin::NO_OWNER,
             map: TeamMap::Owned(OnceLock::new()),
             origin: None,
             ws: None,
@@ -1761,12 +1782,14 @@ impl<'p> Exec<'p> {
         // pinning the participants acknowledge as before. The guard gives the
         // leader its mask back when the scope ends or unwinds.
         let pin = if team.size().get() > 1 {
-            pin_scope(&mut team, placement, crate::pin::NO_OWNER, self.proc_bind)
+            pin_scope(&mut team, placement, self.proc_bind)
         } else {
             None
         };
-        if pin.is_none() {
-            team.acknowledge();
+        match &pin {
+            Some(ScopePin(Some(leader))) => team.owner = leader.owner(),
+            Some(ScopePin(None)) => {}
+            None => team.acknowledge(),
         }
         // A scope that ran no pin section (pinning off, no mask) places nobody.
         let _ = team
@@ -1774,6 +1797,12 @@ impl<'p> Exec<'p> {
             .lock()
             .set(pool.awake.placer.unknown(team.size().get()));
         let _pin = pin;
+        // A member still has the mask of its previous reservation, and the system
+        // refused to take it back: nothing runs. The release keeps the member out of
+        // reach until it has its own mask.
+        if pool.awake.any_refused(&reservation.ids) {
+            return Err(Refused::Unavailable);
+        }
         Ok(f(team))
     }
 
@@ -1819,78 +1848,93 @@ impl<S> SlotBase<S> {
 
 /// What a root team scope holds while it is open: the leader's pin to `S[0]`,
 /// if it was placed. Dropping it (scope end or unwind) gives `S` back.
-struct ScopePin(#[allow(dead_code)] Option<crate::pin::LeaderPin>);
+struct ScopePin(Option<crate::pin::LeaderPin>);
 
-/// Places a root team scope on the calling thread's CPU set `S`: the leader is
-/// pinned to `S[0]` for the life of the scope (`pin::LeaderPin`, one
-/// `sched_setaffinity` now and one when the returned guard drops), member `k`
-/// pins itself onto `P[k]`: the `j`-th participant `places::assign` puts on a
-/// place over `S` takes the place's `j`-th CPU (`domain_map::Placer`, which
-/// the scope's map is read from too), under the region's
-/// `proc_bind` clause, else the pool's first entry, and the pool's first
-/// `places` entry. A region clause of `Unpinned` unpins the members instead.
+/// What [`place`] did.
+pub(crate) enum Placing<L> {
+    /// Nothing ran: participant pinning is off for this pool, the platform has no
+    /// CPU set (off Linux), or the calling thread's mask could not be read. The
+    /// caller acknowledges the members itself.
+    Off,
+    /// The participants cannot each have a CPU, or the clause is `Unpinned`: the
+    /// members run on the masks they own. The unpin section ran.
+    Unplaced,
+    /// The pin section ran: what the leader's pin returned, and whether every
+    /// member is on its CPU.
+    Placed { leader: L, members: bool },
+}
+
+/// Places a root scope of a plain token ([`place`]). The leader is pinned to
+/// `S[0]` for the life of the scope (`pin::LeaderPin`, one `sched_setaffinity`
+/// now and one when the returned guard drops). Best effort: a refused pin leaves
+/// a participant where it was.
 ///
-/// When `S`, or a place, has fewer CPUs than its participants nothing is pinned:
-/// the skip is counted (`Pool::pin_skips`) and the members restore their own
-/// masks, in case an earlier scope of a persistent team pinned them. Wrapping
-/// members around `S` puts two of them on one CPU, which measured worse than
-/// the scheduler's placement and worse than one thread (evo2, LU f64 512 with
-/// 8 participants wrapped onto one CPU: 3.1 ms against 0.89 ms unpinned and
-/// 1.7 ms on one thread), so a team that cannot be placed is not placed.
-///
-/// The placement is the team's (`placement`, the [`Team`](crate::Team)'s
-/// `pin::Home`): this scope writes it, so a later section or reborrowed scope of
-/// any token of the team puts its leader on the CPU no member takes. The leader's
-/// pin is the token's (`owner`), not this scope's, except for a plain pool token,
-/// which has none and pins its leader for the scope.
-///
-/// `None` when participant pinning is off for this pool, when the platform has
-/// no CPU set (off Linux), or when the calling thread's mask could not be read:
-/// then nothing ran and the caller acknowledges as usual. `Some` when a section
-/// ran (pin or unpin), which also served as the acknowledgement; keep the guard
-/// alive for the scope.
+/// `None` when nothing ran; `Some` when a section ran (pin or unpin), which also
+/// served as the acknowledgement; keep the guard alive for the scope.
 fn pin_scope(
     team: &mut TeamExec<'_>,
     placement: Option<&crate::pin::TeamHome>,
-    owner: crate::pin::Owner,
     clause: Option<ProcBind>,
 ) -> Option<ScopePin> {
+    match place(team, placement, clause, crate::pin::LeaderPin::enter) {
+        Placing::Off => None,
+        Placing::Unplaced => Some(ScopePin(None)),
+        Placing::Placed { leader, .. } => Some(ScopePin(leader)),
+    }
+}
+
+/// Places the participants of `team` on the calling thread's CPU set `S`:
+/// `pin_leader(S, S[0])` pins the leader, member `k` pins itself onto `P[k]`: the
+/// `j`-th participant `places::assign` puts on a place over `S` takes the place's
+/// `j`-th CPU (`domain_map::Placer`, which the scope's map is read from too),
+/// under the region's `proc_bind` clause, else the pool's first entry, and the
+/// pool's first `places` entry.
+///
+/// Called once for a [`Team`](crate::Team), when it is made, and once per root
+/// scope of a plain token.
+///
+/// When `S`, or a place, has fewer CPUs than its participants nothing is pinned
+/// and the skip is counted (`Pool::pin_skips`). Wrapping members around `S` puts
+/// two of them on one CPU, which measured worse than the scheduler's placement
+/// and worse than one thread (evo2, LU f64 512 with 8 participants wrapped onto
+/// one CPU: 3.1 ms against 0.89 ms unpinned and 1.7 ms on one thread), so a team
+/// that cannot be placed is not placed.
+///
+/// The placement is recorded in `placement` (the `Team`'s `pin::TeamHome`), which
+/// its tokens report and check their leader against.
+pub(crate) fn place<L>(
+    team: &mut TeamExec<'_>,
+    placement: Option<&crate::pin::TeamHome>,
+    clause: Option<ProcBind>,
+    pin_leader: impl FnOnce(&crate::pin::CpuMask, usize) -> L,
+) -> Placing<L> {
     // The region's own `proc_bind` clause, else the pool's first entry. A
     // clause that pins pins even on a pool whose first entry is `Unpinned`.
-    let awake = team
+    let Some(awake) = team
         .awake
-        .filter(|awake| awake.pin || clause.is_some_and(|c| c != ProcBind::Unpinned))?;
+        .filter(|awake| awake.pin || clause.is_some_and(|c| c != ProcBind::Unpinned))
+    else {
+        return Placing::Off;
+    };
     let bind = clause.unwrap_or_else(|| awake.placer.bind(0));
-    // The leader reads its own mask: that set is where the team is placed, and
-    // the leader's mask is that set again once the scope has closed. A leader a
-    // token has already pinned runs on `{S[0]}` and would place nobody from it;
-    // placement it holds still knows `S` (`pin::placed_set`), and the scope then
-    // only places the members (threadteam-rs#77).
-    let Some(here) = crate::pin::read_here() else {
+    // The leader reads its own mask: that set is where the team is placed.
+    let Some(set) = crate::pin::read_here() else {
         // Nothing is placed; the members are wherever an earlier reservation
         // left them, which is not this team's placement.
         if awake.multi_node() {
             awake.record_nodes(team.ids, None);
         }
-        return None;
+        return Placing::Off;
     };
-    let (set, held) = crate::pin::placed_set(&here, owner).map_or((here, false), |s| (s, true));
-    let cpus = crate::pin::count(&set);
     // This thread just read its own mask, which is the count a later mint on it
     // would need: hand the read to the memo, so a mask another library changed is
     // seen by every mint after this scope without a second kernel call
     // (threadteam-rs#62).
-    crate::pin::note_count(cpus);
+    crate::pin::note_count(crate::pin::count(&set));
     // The nodes the members are pinned onto, for the multi-node term of the
     // team row (`WidthCosts::with_multi_node`); recorded only when one is
     // installed, so the default path does nothing more.
     let nodes = awake.multi_node();
-    // Participant `k`'s CPU under the place assignment (`domain_map::Placer`,
-    // which the scope's map is read from too). The leader's home is
-    // participant 0's, which is `S[0]` under every strategy and which no
-    // member takes. It is pinned there before the pin section, so the scope
-    // opens with the leader home too, and recorded for the sections and
-    // reborrowed scopes that follow.
     let resolved = awake
         .placer
         .root(Some(&crate::pin::mask_key(&set)), bind, team.size().get());
@@ -1913,28 +1957,24 @@ fn pin_scope(
                 placement.set(None);
             }
             team.unpin_section();
-            return Some(ScopePin(None));
+            return Placing::Unplaced;
         }
     };
-    // The leader's pin belongs to the token, not to the scope: it is either
-    // already home (`held`) or placed now, under the token's owner, which gives
-    // `S` back when the token drops. A scope of a plain pool token has no owner
-    // and pins its leader for itself, as before.
-    let leader = match order.get(0) {
-        Some(home) if !held => crate::pin::place_leader(&set, home, owner),
-        _ => None,
+    // Participant 0's CPU, which no member takes. The leader goes there before
+    // the pin section, so the scope opens with the leader home too.
+    let Some(home) = order.get(0) else {
+        return Placing::Off;
     };
+    let leader = pin_leader(&set, home);
     if let Some(placement) = placement {
         placement.set(Some(&resolved));
     }
     if nodes {
         awake.record_nodes(team.ids, Some(order));
-        team.lead_node = order
-            .get(0)
-            .map_or(crate::pin::NO_NODE, crate::pin::node_of);
+        team.lead_node = crate::pin::node_of(home);
     }
-    team.pin_section(&order);
-    Some(ScopePin(leader))
+    let members = team.pin_section(&order);
+    Placing::Placed { leader, members }
 }
 
 /// The placement a team token dispatches under: the [`Team`](crate::Team)'s

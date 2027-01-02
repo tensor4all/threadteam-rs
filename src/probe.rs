@@ -15,10 +15,6 @@ pub(crate) enum Probe {
     ThreadId,
     /// A notification of a thread waiting at the gate.
     Notify,
-    /// A pin owner id allocated for a token (`pin::next_owner`).
-    OwnerAlloc,
-    /// A pin owner released at token drop (`pin::release`).
-    OwnerRelease,
     /// An oversubscription probe (`pin::oversubscribed`).
     Oversubscribed,
     /// A spin-budget update of member slots (`Awake::set_spin_budget`).
@@ -28,7 +24,7 @@ pub(crate) enum Probe {
 }
 
 #[cfg(test)]
-const KINDS: usize = 8;
+const KINDS: usize = 6;
 
 #[cfg(test)]
 std::thread_local! {

@@ -1439,7 +1439,7 @@ fn parse_cache_size(s: &str) -> Option<usize> {
         "K" | "k" => 1 << 10,
         "M" | "m" => 1 << 20,
         "G" | "g" => 1 << 30,
-        "T" | "t" => 1 << 40,
+        "T" | "t" => 1usize.checked_shl(40)?, // no such size on a 32-bit target
         _ => return None,
     };
     n.checked_mul(mult).filter(|&b| b > 0)

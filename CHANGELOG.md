@@ -7,6 +7,73 @@ All notable changes to `threadteam` are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed (breaking)
+
+- **A `Team` pins every participant once, when it is made (#154):** `Pool::into_team` pins the calling thread (the
+  leader) and the members, checks the result, and the placement stays for the life of the `Team`. A fresh token per
+  operation makes no `sched_setaffinity` on that thread (two before, and one more per member for a whole-team scope); a
+  token used on another thread can take a temporary pin there, for a section or a scope. The caller's
+  original mask comes back when the `Team` is released, also on unwind, and no longer between tokens: **threads, vendor
+  thread pools and child processes the leader starts meanwhile inherit one CPU** unless `TeamExec::external` starts
+  them.
+- **`Team` is neither `Send` nor `Sync`.** Move the `Pool` to the driving thread and make the `Team` there. `Pool` and
+  `Exec` are unchanged.
+- **A second `Team` with workers on a thread that leads one is refused** with `Refused::AlreadyLeads`, pinned or not; the
+  error gives the pool back. A `Team` of width 1 is allowed next to another one.
+- **A `Team` of width 1 pins nobody, also under `PoolBuilder::cpus`:** it has no worker, its leader stays where it is and
+  its token reports no place. Its entries pinned and restored the caller before (#108). A plain one-slot token is still
+  pinned to the set (#106).
+- **A refused pin fails `into_team`** with `Refused::PinFailed`, after undoing the others. It was ignored before.
+- **A worker whose affinity-mask restore fails after a reservation is kept out of new teams until the restore succeeds
+  (#154).** It ran Rayon work on the reservation's CPU before. The pool is one worker short meanwhile: team scopes that
+  need it, and an `Exec::broadcast` on a plain token that finds it when it starts, return `Refused::Unavailable`. A team
+  scope that would leave no other worker to serve Rayon is refused also when the restore fails while it opens. The
+  worker still runs the jobs in its own Rayon queue, on the CPU it has, while a broadcast that started before or an
+  `Exec::external` call is under way: its share of that broadcast, or of any `rayon::broadcast` in the callback. Two
+  reservations can hold every worker; when one ends this way, a plain `fork` by the leader of the other waits until the
+  mask is back.
+- **A whole-team scope no longer places the team again**, and an `Exec::proc_bind` clause on a `Team`'s token moves
+  nobody. Change the granularity by splitting the budget.
+- **`Exec::team` on a `Team`'s token wakes the token's sleeping members without waiting for them (#154).** The pin
+  section of a whole-team scope woke them before. Without either, the narrow first sections of a blocked factorization
+  after a pause woke them one section after another. The wake publishes no section, joins nobody and takes no lock that a
+  member can hold; with nobody asleep it is one atomic load. It makes no affinity call, and on the thread that made the
+  `Team` neither does the rest of the opening; a token used on another thread can pin that thread for the scope, which is
+  two calls. An oversubscribed scope wakes nobody; that is decided when the root scope opens, and reborrowed, narrower and
+  child tokens inherit it.
+- **`TeamExec::external` widens only the placement its own scope stands on (#154).** On the thread of a placed `Team`, a
+  serial scope (`Exec::serial().team(..)`), or a scope of another pool that was not placed, widened the `Team`'s leader
+  before. It is now a plain call, which runs on the leader's one CPU. Call `external` on a scope of the `Team`'s own token.
+  With `debug_assertions` on, a call that the placement of such a `Team` confines to one CPU panics before the callback.
+- **New public method `TeamExec::widenable(&self) -> bool` (#154):** whether `TeamExec::external` would widen the calling
+  thread now, that is, whether the scope stands on the thread's placement. One thread-local read; it never panics.
+- **`Exec::external` on a `Team`'s token costs more per call, and `TeamExec::external` less (#154).** Each member lent by
+  `Exec::external` takes its own mask for the call and its CPU again after it. Measured on one host, not bounds: medians
+  with an empty callback and a fresh token per call (`benches/pin_once.rs -- external`, Ryzen AI 9 HX 470):
+  `Exec::external` 2.48 -> 2.70 us at 4 threads (within the noise) and 1.97 -> 2.66 us at 8; a team scope with one
+  `TeamExec::external` 6.06 -> 2.17 us at 4 threads (3.89 us less) and 7.48 -> 2.18 us at 8 (5.30 us less). The known library caller of the first is
+  `fftw_region` in `tenferro-fft`, for threaded FFTW plans on a team token: it makes two calls per transformed axis (plan
+  and execute), so about 0.4 us more per one-dimensional FFT at 4 threads and 1.4 us at 8.
+
+### Fixed
+
+- **Members lent by `Exec::external` go back to their CPUs before they do team work again (#154)**, also on unwind. They
+  kept their whole mask until the next whole-team root scope.
+- **What foreign code does to a lent member's affinity ends with the call (#154):** the member returns to its CPU, and its
+  mask from before the reservation comes back at the release. A member that the system does not let back on its CPU runs
+  no team work: its share panics on the leader, until a retry at a later section succeeds. A share that catches the panic
+  and goes on fails at its end.
+- **A worker claimed right after a pinned scope no longer carries that pin into an unpinned one**, nor does it try to
+  return to the CPU of the earlier reservation when that return had been refused (#154).
+- **A worker that waits inside a plain `fork`, `for_ranges` or `broadcast`, or in the callback of `Exec::external`, joins
+  no team (#154).** It could be claimed there, and the call then returned only after that team ended. An acquisition that
+  counted on such a worker returns `Refused::Unavailable`.
+- **A leader no longer waits for a member that is on its way to sleep (#154).** Publishing a section, lending and
+  releasing members took a mutex that the member holds between its last check and its sleep, so a member descheduled there
+  held up the leader. A member now sleeps in `std::thread::park`.
+- **`PoolBuilder::acquire_timeout(Duration::MAX)` no longer panics in an acquisition**, which left members reserved.
+- **A `Pool` built by a placed leader starts its workers on the leader's whole CPU set**, not on its one CPU.
+
 ### Added
 
 - **`affinity_mask()` and `AffinityError` (#151):** the calling thread's CPU affinity mask as ascending

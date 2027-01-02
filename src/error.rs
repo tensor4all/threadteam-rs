@@ -106,12 +106,56 @@ pub enum Refused {
     ///
     /// Nothing ran and no member stays claimed. The caller takes a
     /// barrier-free path.
+    ///
+    /// Also when a worker is missing because the system refuses to give it back the
+    /// CPU affinity mask it had before a reservation (a cpuset that changed, for
+    /// example): the worker joins no team and serves no Rayon work of other workers until
+    /// that succeeds, which it keeps trying, and the pool is one worker short meanwhile. An
+    /// [`Exec::broadcast`](crate::Exec::broadcast) on a plain token that finds such a
+    /// worker when it starts returns this too. The worker still runs what is in its own
+    /// Rayon queue, on the CPU it has, while a broadcast that started before or an
+    /// [`Exec::external`](crate::Exec::external) call is under way: its share of that
+    /// broadcast, or of a `rayon::broadcast` in the callback, also a new one.
     #[error("the team members could not all be reserved without waiting for a running Rayon job")]
     Unavailable,
     /// [`Team::try_exec`](crate::Team::try_exec): another thread holds the
     /// team's leader token.
     #[error("another thread is the leader of this team")]
     Busy,
+    /// [`Pool::into_team`](crate::Pool::into_team): the calling thread leads a
+    /// live [`Team`](crate::Team) already, or is inside a placed
+    /// [`Exec::team`](crate::Exec::team) scope.
+    ///
+    /// A `Team` keeps its creating thread on one CPU, and the workers of a second
+    /// one would get that narrow mask. So every second `Team` with workers is
+    /// refused, whether either of them is pinned or not. A `Team` of width 1 has no
+    /// worker and pins nobody: it is never refused for this reason, and does not
+    /// count as a team the thread leads. Split the budget of the first
+    /// instead ([`Exec::fork_sized`](crate::Exec::fork_sized)), drop it first, or
+    /// move the pool to another thread and make the second team there.
+    #[error(
+        "the calling thread already leads a team; split that team's budget, drop it first, \
+         or make the second team on another thread"
+    )]
+    AlreadyLeads,
+    /// [`Pool::into_team`](crate::Pool::into_team): the system refused to pin a
+    /// participant on its CPU, or to give a worker back the mask it had before an
+    /// earlier reservation.
+    ///
+    /// Every participant that was pinned has asked for its own mask back before this
+    /// is returned. A worker that the system refuses this as well is kept out, and
+    /// in no reservation, until a later attempt, which it makes by itself, succeeds;
+    /// the pool is one worker short meanwhile ([`Refused::Unavailable`]). A calling
+    /// thread that is refused it stays on the one CPU.
+    ///
+    /// A pool built with
+    /// [`ProcBind::Unpinned`](crate::ProcBind::Unpinned) makes a team without
+    /// pinning.
+    #[error(
+        "a participant could not be pinned on its CPU; build the pool with \
+         `ProcBind::Unpinned` for a team without pinning"
+    )]
+    PinFailed,
 }
 
 /// Why [`Exec::calibrate_dispatch_costs`](crate::Exec::calibrate_dispatch_costs)

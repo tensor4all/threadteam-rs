@@ -9,8 +9,9 @@
    conserve slots (every share is positive and the shares sum to at most the
    parent's budget; `fork`'s shares also differ by at most one and sum to
    exactly the budget).
-4. No ambient thread-local state (the placement record `pin::PLACED` is the one
-   thread-local, a non-allocating `Cell`) and no implicit global pool; lazy
+4. No ambient thread-local state (the exceptions are non-allocating `Cell`s in
+   `src/pin.rs` about the thread's own placement: the record `PLACED`, the mark
+   `LEADS` of a thread that leads a `Team`, and the memo `AVAILABLE`) and no implicit global pool; lazy
    inline execution for serial, budget-one and single-task cases.
 5. A steady-state entry allocates nothing of its own: whatever it allocates is
    allocated by Rayon inside the call that hands its work to the pool. (In the

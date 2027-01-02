@@ -18,11 +18,17 @@
 //!   the pool's spin budget, whichever ends first, then leaves (`ABSENT`).
 //!   Claimable by a compare-and-swap, with no waiting.
 //! * `YIELD`: an idle member inside `rayon::yield_now`; not claimable.
+//! * `OWED`: unreserved, but the system refused to give the thread back the mask it
+//!   had before its reservation. Not claimable and no Rayon jobs: the member only
+//!   tries again, with sleeps, and is `IDLE` once it has its mask. While a plain
+//!   `Exec::broadcast` or an `Exec::external` is under way it also serves the worker's
+//!   own queue, where its job of that broadcast, or of a `rayon::broadcast` in the
+//!   callback, is: nobody else can run it (`sched::broadcast`).
 //!
 //! A leader publishes a [`Section`] (a stack object) by writing its address
 //! and an argument into the member's slot and bumping `gen`; the member runs
 //! it and decrements the section's completion counter. Nothing is allocated
-//! per dispatch. A member that parked sleeps on the [`Parker`] of its own slot,
+//! per dispatch. A member that parked sleeps on the [`SlotParker`] of its own slot,
 //! and a leader wakes only the slots it changed: a section narrower than the
 //! team never disturbs the members it does not use (a pool-wide parker woke
 //! every sleeper on every publish, and the unused ones went back to sleep: a
@@ -32,7 +38,7 @@
 
 use crate::cost::{DispatchCosts, DispatchKind, WidthCosts};
 use crate::error::{CalibrationError, Refused};
-use crate::park::Parker;
+use crate::park::{Parker, SlotParker, WakeGen};
 use crate::policy::WaitPolicy;
 use core::num::NonZeroUsize;
 use core::sync::atomic::{
@@ -56,6 +62,7 @@ const IDLE: usize = 1;
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 const YIELD: usize = 2;
 const RESERVED: usize = 3;
+const OWED: usize = 4;
 
 /// Sleep of one poll in the sleep phase of a wait that has no waker
 /// ([`Nap`]): the cold claim, `acquire`'s retry over yielding members, the
@@ -213,13 +220,26 @@ struct Slot {
     /// Set by the leader while the member's thread is lent to Rayon
     /// (`Exec::external` on a team token).
     lent: AtomicBool,
+    /// Reservations of this member that ended, counted by the releasing leader
+    /// before it stores `IDLE`. A new leader can claim the slot before the member
+    /// has seen `IDLE`; the count tells the member, at the first section of the new
+    /// reservation, that the placement it still has is the old one's.
+    released: AtomicUsize,
+    /// How many pieces of pool work this worker has unfinished on its stack
+    /// ([`Awake::working`]); only that worker touches it.
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    working: AtomicUsize,
     /// The mask this member saved before pinning itself; only the member thread
     /// of this slot touches it (see [`crate::pin::SavedMask`]).
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
     saved: crate::pin::SavedMask,
     /// Where this member sleeps once its spin and yields are spent; woken by
-    /// the leader after it changed `gen`, `state` or `lent` of this slot.
-    park: Parker,
+    /// the leader after it changed `gen`, `state`, `lent` or `wake_gen` of this
+    /// slot.
+    park: SlotParker,
+    /// Advanced by a leader that opens a team scope while members sleep
+    /// ([`Awake::pre_wake`]): the member wakes and spins, with nothing to run yet.
+    wake_gen: WakeGen,
 }
 
 impl Slot {
@@ -233,14 +253,18 @@ impl Slot {
             idle_yield: AtomicBool::new(false),
             spin_budget: AtomicU32::new(crate::park::THROTTLED_POLLS),
             lent: AtomicBool::new(false),
+            released: AtomicUsize::new(0),
+            working: AtomicUsize::new(0),
             saved: crate::pin::SavedMask::new(),
-            park: Parker::new(),
+            park: SlotParker::new(),
+            wake_gen: WakeGen::new(),
         }
     }
 }
 
 /// The member slots of a pool, and beside their address (which every publish
-/// reads) the word that keeps a narrow section from reading anything else.
+/// reads) the words that keep a narrow section, and the opening of a team scope
+/// with nobody asleep, from reading anything else.
 #[repr(C)]
 struct Slots {
     slots: Box<[Slot]>,
@@ -249,6 +273,9 @@ struct Slots {
     /// once installed, the calibrated one. A pricing hint read with Relaxed
     /// ordering: the fan-out table stays the authority above it.
     two_level_from: AtomicUsize,
+    /// Members of this pool asleep in their parkers: a hint for
+    /// [`Awake::pre_wake`] (Relaxed), written only around a sleep.
+    asleep: AtomicUsize,
 }
 
 impl core::ops::Deref for Slots {
@@ -317,6 +344,32 @@ pub(crate) struct Awake {
     /// a CPU: the caller's set, or a place, had fewer CPUs than participants
     /// (`Pool::pin_skips`).
     pub(crate) pin_skips: AtomicU64,
+    /// Workers in the state `OWED`, or about to enter it.
+    owed: AtomicUsize,
+    /// Broadcasts of plain tokens, and `Exec::external` calls, under way
+    /// ([`Self::broadcasting`]).
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    broadcasts: AtomicUsize,
+    /// The CPU plus one of a placement whose end its member reports as refused; from
+    /// then on `REFUSED_SLOT` plus the slot of that member, whose every attempt is
+    /// refused until this is 0 (tests).
+    #[cfg(test)]
+    pub(crate) refuse_restore: AtomicUsize,
+    /// The CPU plus one whose pin a member reports as refused (tests).
+    #[cfg(test)]
+    pub(crate) refuse_pin: AtomicUsize,
+    /// Members look at nothing in their slot until the next section is published
+    /// (tests): a release and a new claim then always come before the member has
+    /// seen the end of its reservation.
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) hold_members: AtomicBool,
+    /// The next acquisition ends `hold_members` after its first look at `owed`, and
+    /// goes on once a worker is `OWED` (tests): a restore that fails in between.
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) owe_in_acquire: AtomicBool,
+    /// Where the threads of a test that forces an interleaving are ([`Self::meet`]).
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) step: AtomicUsize,
     /// The NUMA node each slot's member was pinned onto by the last root scope
     /// that placed it, `pin::NO_NODE` when unknown. Written only when the team
     /// row has a multi-node term, read only to price a section (Relaxed: a
@@ -352,6 +405,7 @@ impl Awake {
             slots: Slots {
                 slots: (0..width).map(|_| Slot::new()).collect(),
                 two_level_from: AtomicUsize::new(two_level_from(&fanout)),
+                asleep: AtomicUsize::new(0),
             },
             waits: Waits {
                 sync: Parker::new(),
@@ -371,6 +425,18 @@ impl Awake {
             pin,
             placer,
             pin_skips: AtomicU64::new(0),
+            owed: AtomicUsize::new(0),
+            broadcasts: AtomicUsize::new(0),
+            #[cfg(test)]
+            refuse_restore: AtomicUsize::new(0),
+            #[cfg(test)]
+            refuse_pin: AtomicUsize::new(0),
+            #[cfg(all(test, feature = "parallel"))]
+            hold_members: AtomicBool::new(false),
+            #[cfg(all(test, feature = "parallel"))]
+            owe_in_acquire: AtomicBool::new(false),
+            #[cfg(all(test, feature = "parallel"))]
+            step: AtomicUsize::new(0),
             nodes: (0..width)
                 .map(|_| AtomicU16::new(crate::pin::NO_NODE))
                 .collect(),
@@ -403,7 +469,7 @@ impl Awake {
     /// index). Parked members change the comparison: each level then adds an OS
     /// wake latency, which the flat section pays once for all targets. So a
     /// section the row prices two-level stays flat when any of its group heads
-    /// is parked, read from the head's own parker ([`Parker::parked_hint`],
+    /// is parked, read from the head's own parker ([`SlotParker::parked_hint`],
     /// the read-modify-write the publish's wake makes on the same line anyway).
     /// A section below the row's first two-level width compares one word and
     /// reads nothing else.
@@ -531,7 +597,114 @@ impl Awake {
             .count()
     }
 
-    /// Hands members back: they become idle under `policy`.
+    /// Whether a worker is kept out because it is owed its mask.
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    pub(crate) fn any_owed(&self) -> bool {
+        self.owed.load(Ordering::SeqCst) != 0
+    }
+
+    /// The flag of a slot in `refuse_restore`: the top bit, which no CPU number and no
+    /// slot reaches, on a target of any width.
+    #[cfg(test)]
+    const REFUSED_SLOT: usize = 1 << (usize::BITS - 1);
+
+    /// Refuses every restore of the member in slot `id`, until `refuse_restore` is 0
+    /// (tests).
+    #[cfg(all(test, feature = "parallel", target_os = "linux"))]
+    pub(crate) fn refuse_restore_of(&self, id: usize) {
+        self.refuse_restore
+            .store(Self::REFUSED_SLOT + id, Ordering::SeqCst);
+    }
+
+    /// Whether worker `id` is kept out because it is owed its mask (tests).
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) fn is_owed(&self, id: usize) -> bool {
+        self.slots
+            .get(id)
+            .is_some_and(|s| s.state.load(Ordering::Acquire) == OWED)
+    }
+
+    /// Announces a broadcast of a plain token, or foreign code that may make one
+    /// (`Exec::external`), until the guard drops: a worker that is owed its mask looks at
+    /// its own queue meanwhile, or the broadcast would wait for it (`sched::broadcast`).
+    #[cfg(feature = "parallel")]
+    pub(crate) fn broadcasting(&self) -> impl Drop + '_ {
+        struct Ended<'a>(&'a AtomicUsize);
+        impl Drop for Ended<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.broadcasts.fetch_add(1, Ordering::SeqCst);
+        Ended(&self.broadcasts)
+    }
+
+    /// Marks worker `id`, the calling thread, as having pool work on its stack until the
+    /// guard drops. A worker that waits in a `rayon::join` of that work runs other jobs
+    /// meanwhile, and takes no claim job ([`claim_job`]): the member loop would sit on top
+    /// of the join, which could not return before the reservation ends, nor while the
+    /// system refuses the worker its own mask.
+    #[cfg(feature = "parallel")]
+    pub(crate) fn working(&self, id: usize) -> impl Drop + '_ {
+        struct Done<'a>(&'a AtomicUsize);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .store(self.0.load(Ordering::Relaxed) - 1, Ordering::Relaxed);
+            }
+        }
+        // One thread reads and writes it: no read-modify-write is needed.
+        let n = &self.slots[id].working;
+        n.store(n.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+        Done(n)
+    }
+
+    /// At step `at` of a test: goes to `next` and waits there for step `until`, or for 0,
+    /// which ends the test's interleaving. Nothing happens at any other step.
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) fn meet(&self, at: usize, next: usize, until: usize) {
+        let (seq, step) = (Ordering::SeqCst, &self.step);
+        if step.compare_exchange(at, next, seq, seq).is_ok() {
+            while ![until, 0].contains(&step.load(seq)) {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    /// Whether a worker outside `ids`, which the caller has just reserved, can serve
+    /// Rayon: it is not `OWED`, nor about to be. A released member that has not come to
+    /// its restore yet is waited for, for the acquisition timeout in all, and then counts
+    /// as not free.
+    ///
+    /// A worker that another reservation holds counts as free, as it does when no
+    /// restore is refused: two reservations can take all workers between them.
+    fn leaves_a_worker(&self, ids: &[usize]) -> bool {
+        let started = std::time::Instant::now();
+        // From the end: the scan that claims starts at slot 0, so this finds the free
+        // worker at once unless something is owed.
+        self.slots.iter().enumerate().rev().any(|(i, s)| {
+            if ids.contains(&i) {
+                return false;
+            }
+            let mut nap = Nap::new(self.waits.spin_polls);
+            loop {
+                match s.state.load(Ordering::Acquire) {
+                    OWED => return false,
+                    // The member stores the result of its restore before it leaves
+                    // `IDLE` for `OWED`, so this never reads "restored" before a refusal.
+                    IDLE if s.saved.owes_mask() => {}
+                    _ => return true,
+                }
+                if started.elapsed() >= self.acquire_timeout {
+                    return false;
+                }
+                nap.poll();
+            }
+        })
+    }
+
+    /// Hands members back: they become idle under `policy`, or `OWED` when the
+    /// system refused them their own mask in a section of this reservation.
     pub(crate) fn release(&self, ids: &[usize], policy: WaitPolicy) {
         let ns = u64::try_from(policy.idle_spin().as_nanos()).unwrap_or(u64::MAX);
         for &id in ids {
@@ -539,7 +712,23 @@ impl Awake {
             s.idle_spin_ns.store(ns, Ordering::Relaxed);
             s.idle_yield
                 .store(policy.idle_runs_rayon(), Ordering::Relaxed);
-            s.state.store(IDLE, Ordering::SeqCst);
+            // Before `IDLE`: the claim that reads `IDLE`, and so every section it
+            // publishes, comes after this count.
+            s.released.fetch_add(1, Ordering::Relaxed);
+            // The sections were joined, so the flag is what the member left. After an
+            // acquisition that ran none, the member may be at the restore of its previous
+            // reservation: it looks at the slot again after that (`member_loop`).
+            let next = if s.saved.is_refused() {
+                self.owed.fetch_add(1, Ordering::SeqCst);
+                OWED
+            } else {
+                IDLE
+            };
+            #[cfg(all(test, feature = "parallel"))]
+            self.meet(2, 3, 4);
+            s.state.store(next, Ordering::SeqCst);
+            #[cfg(all(test, feature = "parallel"))]
+            self.meet(4, 5, 5);
             s.park.wake();
         }
     }
@@ -588,20 +777,112 @@ impl Awake {
         }
     }
 
-    /// Restores the saved mask of member slot `id`, on the calling thread.
+    /// Pins member slot `id` onto `cpu`, on the calling thread, and checks the
+    /// result ([`crate::pin::SavedMask::pin`]).
     ///
-    /// Only the worker whose index is `id` may call this (`sched::unpin_worker`
-    /// does), and that worker owns the slot's saved mask (see
-    /// [`crate::pin::SavedMask`]). It is used when a pinned participant's own
-    /// thread is about to run work that is not its team's (`Exec::external`,
-    /// for example in the member that leads a `fork` child), so the foreign
-    /// work does not keep the team's placement. The member re-pins only at the
-    /// next pin section.
-    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
-    pub(crate) fn unpin_member(&self, id: usize) {
-        if let Some(slot) = self.slots.get(id) {
-            slot.saved.restore();
+    /// Only the worker whose index is `id` may call this and the three functions
+    /// below: it owns the slot's saved mask (see [`crate::pin::SavedMask`]).
+    pub(crate) fn pin_member(&self, id: usize, cpu: usize) -> bool {
+        #[cfg(test)]
+        if self.refuse_pin.load(Ordering::Relaxed) == cpu + 1 {
+            return false;
         }
+        // A member that still has the mask of an earlier placement has nothing to
+        // be pinned from until it gets its own back.
+        self.slots.get(id).is_some_and(|slot| {
+            (!slot.saved.is_refused() || self.unpin_member(id)) && slot.saved.pin(cpu)
+        })
+    }
+
+    /// Gives member `id` its own mask for work that is not its team's
+    /// (`Exec::external` called by a pinned participant, for example the member
+    /// that leads a `fork` child). Whether it was pinned: then
+    /// [`resume_member`](Self::resume_member) has to follow.
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    pub(crate) fn lend_member(&self, id: usize) -> bool {
+        self.slots.get(id).is_some_and(|slot| slot.saved.lend())
+    }
+
+    /// Puts member `id` back on the CPU its team gave it.
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    ///
+    /// `false` when the system refused: the member stays away
+    /// ([`crate::pin::SavedMask::is_away`]), and a section it is given before a
+    /// later attempt succeeds fails instead of running its share elsewhere.
+    pub(crate) fn resume_member(&self, id: usize) -> bool {
+        let Some(slot) = self.slots.get(id) else {
+            return true;
+        };
+        #[cfg(test)]
+        if slot.saved.is_away() && self.refuse_pin.load(Ordering::Relaxed) == slot.saved.place() {
+            return false;
+        }
+        slot.saved.resume()
+    }
+
+    /// Puts member `id`, which ran foreign work inside its share, back on its CPU.
+    /// `false` when the system refused: the share has strayed and fails, whatever it
+    /// does with the panic that reports it (`Section::execute_member`).
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    pub(crate) fn rebind_in_share(&self, id: usize) -> bool {
+        let back = self.resume_member(id);
+        if let Some(slot) = self.slots.get(id).filter(|_| !back) {
+            slot.saved.stray();
+        }
+        back
+    }
+
+    /// Whether member `id` is inside a share that strayed from its CPU.
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    pub(crate) fn has_strayed(&self, id: usize) -> bool {
+        self.slots.get(id).is_some_and(|s| s.saved.has_strayed())
+    }
+
+    /// Whether one of these reserved members has a mask that is not its own because
+    /// the system refused to restore it. Asked after a section that joined them.
+    pub(crate) fn any_refused(&self, ids: &[usize]) -> bool {
+        ids.iter().any(|&id| self.slots[id].saved.is_refused())
+    }
+
+    /// Whether no worker is kept out of Rayon because it is owed its own mask, for
+    /// an entry that needs all of them. A released member that has not come to its
+    /// restore yet is waited for: it is awake and about to do it.
+    pub(crate) fn all_have_their_masks(&self) -> bool {
+        for s in &*self.slots {
+            let mut nap = Nap::new(self.waits.spin_polls);
+            while s.state.load(Ordering::Acquire) == IDLE && s.saved.owes_mask() {
+                nap.poll();
+            }
+        }
+        !self.any_owed()
+    }
+
+    /// The members that are still owed their own mask (tests). Meaningful after a
+    /// join with them.
+    #[cfg(all(test, feature = "parallel", target_os = "linux"))]
+    pub(crate) fn owed_masks(&self) -> usize {
+        self.slots.iter().filter(|s| s.saved.owes_mask()).count()
+    }
+
+    /// Restores the saved mask of member `id` and forgets its place. `false` when
+    /// the system refused ([`crate::pin::SavedMask::restore`]).
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    pub(crate) fn unpin_member(&self, id: usize) -> bool {
+        let Some(slot) = self.slots.get(id) else {
+            return true;
+        };
+        #[cfg(test)]
+        {
+            let refuse = &self.refuse_restore;
+            let (place, this) = (slot.saved.place(), Self::REFUSED_SLOT + id);
+            if place != 0 {
+                let _ = refuse.compare_exchange(place, this, Ordering::SeqCst, Ordering::SeqCst);
+            }
+            if refuse.load(Ordering::SeqCst) == this && slot.saved.owes_mask() {
+                return slot.saved.restore_refused();
+            }
+        }
+        slot.saved.restore()
     }
 
     /// Keeps every section of this pool flat until the guard drops, then
@@ -649,13 +930,50 @@ impl Awake {
         )
     }
 
-    /// Wakes every parked member (see [`Parker`]); a test hook, the entries wake
+    /// Wakes every parked member (see [`SlotParker`]); a test hook, the entries wake
     /// only the slots they changed.
     #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
     pub(crate) fn wake_parked(&self) {
         for s in &*self.slots {
             s.park.wake();
         }
+    }
+
+    /// Wakes the reserved members `ids` if one of them sleeps, and returns without
+    /// waiting for them: the opening of a team scope. Each starts a new wait
+    /// episode, so the wake-ups overlap the leader's work before its first
+    /// sections instead of adding up, one section after another, in the sections
+    /// that first use each member (threadteam-rs#154).
+    ///
+    /// No section is published, nobody is joined, and no lock is taken
+    /// ([`SlotParker::wake`]): a member that is descheduled on its way to sleep does
+    /// not hold up the leader. With no member of the pool asleep it is one relaxed load. When others sleep but none of `ids`, it reads
+    /// their parkers and writes nothing, so a narrow scope beside sleeping members
+    /// does not disturb its own spinning ones. A member that goes to sleep right
+    /// after these reads is woken by its next section, as without a pre-wake.
+    pub(crate) fn pre_wake(&self, ids: &[usize]) {
+        if self.slots.asleep.load(Ordering::Relaxed) == 0
+            || !ids.iter().any(|&id| self.slots[id].park.parked_hint())
+        {
+            return;
+        }
+        // All of them: the others are likely at the end of their spin.
+        for &id in ids {
+            let s = &self.slots[id];
+            s.wake_gen.advance(&s.park);
+        }
+    }
+
+    /// Pre-wakes of member slot `id` so far (tests).
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) fn pre_wakes(&self, id: usize) -> usize {
+        self.slots[id].wake_gen.current()
+    }
+
+    /// Whether the member of slot `id` is in its parker now (tests).
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) fn is_parked(&self, id: usize) -> bool {
+        self.slots[id].park.parked_hint()
     }
 
     /// Publishes `section` to its targets (position `p` gets argument `p + 1`).
@@ -734,6 +1052,11 @@ impl Awake {
     /// acquisition timeout for *idle workers to wake up*, never for a worker
     /// that is busy: when the members are not all there by then the claim is
     /// closed, every tentative member is released and `Unavailable` returned.
+    ///
+    /// Workers in the state `OWED` count as taken, and one worker stays free beside
+    /// them and this reservation, as it does without them: the entries of plain
+    /// tokens need one. That is checked again once the members are reserved, because a
+    /// released member can fail its restore meanwhile ([`Self::leaves_a_worker`]).
     pub(crate) fn acquire(
         self: &std::sync::Arc<Self>,
         pool: &crate::pool::Pool,
@@ -741,6 +1064,17 @@ impl Awake {
         policy: WaitPolicy,
         spin_budget: u32,
     ) -> Result<Reservation, Refused> {
+        let owed = self.owed.load(Ordering::SeqCst);
+        if need > 0 && owed > 0 && need + owed >= self.slots.len() {
+            return Err(Refused::Unavailable);
+        }
+        #[cfg(all(test, feature = "parallel"))]
+        if self.owe_in_acquire.swap(false, Ordering::SeqCst) {
+            self.hold_members.store(false, Ordering::SeqCst);
+            while !(0..self.slots.len()).any(|id| self.is_owed(id)) {
+                std::thread::yield_now();
+            }
+        }
         let mut ids = Vec::with_capacity(need);
         // Idle members are claimed with a compare-and-swap. A member that is
         // inside `yield_now` is not claimable at that instant, but it is only
@@ -776,6 +1110,10 @@ impl Awake {
                 return Err(Refused::Unavailable);
             }
         }
+        if need > 0 && !self.leaves_a_worker(&ids) {
+            self.release(&ids, policy);
+            return Err(Refused::Unavailable);
+        }
         self.set_spin_budget(&ids, spin_budget);
         enlist(ids.len() + 1);
         Ok(Reservation {
@@ -799,9 +1137,11 @@ impl Awake {
             let (aw, a) = (Arc::clone(self), Arc::clone(&acq));
             pool.inner().spawn(move || claim_job(&aw, &a));
         }
-        let deadline = Instant::now() + self.acquire_timeout;
+        // Elapsed time, not a deadline: `Instant + Duration` overflows for a huge timeout,
+        // and a panic here would leave the members reserved.
+        let started = Instant::now();
         let mut nap = Nap::new(self.waits.spin_polls);
-        while acq.joined() < missing && Instant::now() < deadline {
+        while acq.joined() < missing && started.elapsed() < self.acquire_timeout {
             nap.poll();
         }
         let n = acq.close();
@@ -903,14 +1243,16 @@ fn claim_job(aw: &std::sync::Arc<Awake>, acq: &std::sync::Arc<Acq>) {
     let Some(slot) = aw.slots.get(w) else {
         return;
     };
-    if slot
-        .state
-        .compare_exchange(ABSENT, RESERVED, Ordering::AcqRel, Ordering::Relaxed)
-        .is_err()
+    if slot.working.load(Ordering::Relaxed) > 0
+        || slot
+            .state
+            .compare_exchange(ABSENT, RESERVED, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
     {
-        // Stolen by a resident member that is serving Rayon (idle_runs_rayon):
-        // its thread cannot host a second loop. Hand the job back to the pool
-        // unless the acquisition is already over.
+        // Taken by a worker that waits inside other work of the pool
+        // ([`Awake::working`]), or by a resident member that is serving Rayon
+        // (idle_runs_rayon): its thread cannot host a second loop. Hand the job back to
+        // the pool unless the acquisition is already over.
         if acq.joined.load(Ordering::Acquire) & Acq::CLOSED == 0 {
             let (aw, acq) = (std::sync::Arc::clone(aw), std::sync::Arc::clone(acq));
             rayon::spawn(move || claim_job(&aw, &acq));
@@ -952,12 +1294,23 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
     // the member leaves for Rayon instead of sleeping).
     let mut idle_since: Option<(Instant, Waiter)> = None;
     let mut waiter: Option<Waiter> = None;
+    // The slot's pre-wake generation when that episode began.
+    let mut wake_seen = 0;
     // A wait in a state the loop is leaving (no waker: it naps).
     let mut transient: Option<Nap> = None;
     let mut was_lent = false;
     let mut reserved = true;
+    // The sleep before the next attempt in the state `OWED`.
+    let mut retry = NAP;
+    // The reservations of this slot whose end the member acted on. No section has
+    // run in this loop yet, so there is no placement an earlier end could leave.
+    let mut released = slot.released.load(Ordering::Relaxed);
     trace!(aw, Some(id), Enter);
     loop {
+        #[cfg(test)]
+        while aw.hold_members.load(Ordering::SeqCst) && slot.gen.load(Ordering::SeqCst) == seen {
+            std::thread::yield_now();
+        }
         let state = slot.state.load(Ordering::Acquire);
         // Pinning ends with the reservation, and it ends on this thread: a
         // member restores its own mask before it leaves `RESERVED` and before
@@ -966,9 +1319,32 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
             reserved = true;
         } else if reserved {
             reserved = false;
-            slot.saved.restore();
+            #[cfg(test)]
+            if state == IDLE {
+                aw.meet(1, 2, 3);
+            }
+            if !aw.unpin_member(id) && state == IDLE {
+                // Out of reach of a new leader until the mask is back. One that was
+                // faster finds out in its first section, before it runs anything.
+                aw.owed.fetch_add(1, Ordering::SeqCst);
+                if slot
+                    .state
+                    .compare_exchange(IDLE, OWED, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_err()
+                {
+                    aw.owed.fetch_sub(1, Ordering::SeqCst);
+                    // Claimed meanwhile, and perhaps released again without a section, by
+                    // a leader that did not see the refusal: the slot would be `IDLE` with
+                    // the mask still owed. So the next look counts as the end of a
+                    // reservation whatever it finds.
+                    reserved = true;
+                    #[cfg(test)]
+                    aw.meet(3, 4, 5);
+                }
+                continue;
+            }
         }
-        if !matches!(state, RESERVED | IDLE) {
+        if !matches!(state, RESERVED | IDLE | OWED) {
             idle_since = None;
             waiter = None;
             transient
@@ -981,8 +1357,10 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
             RESERVED if slot.lent.load(Ordering::Acquire) => {
                 if !was_lent {
                     was_lent = true;
-                    // The thread serves the pool's jobs now: undo our pin first.
-                    slot.saved.restore();
+                    // The thread serves the pool's jobs now: undo our pin first. When
+                    // the system refuses that, it serves them on its one CPU: without
+                    // it a `rayon::broadcast` in the callback would never return.
+                    slot.saved.lend();
                     trace!(aw, Some(id), LentBegin);
                 }
                 idle_since = None;
@@ -997,39 +1375,81 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
             RESERVED => {
                 if was_lent {
                     was_lent = false;
+                    // Back on its own CPU before it waits for, or runs, a
+                    // section of its team (threadteam-rs#154).
+                    // A refusal is retried, and reported, at its next section.
+                    let _ = aw.resume_member(id);
                     trace!(aw, Some(id), LentEnd);
                 }
                 idle_since = None;
                 let g = slot.gen.load(Ordering::Acquire);
                 if g == seen {
                     let w = waiter.get_or_insert_with(|| {
+                        wake_seen = slot.wake_gen.current();
                         Waiter::new(throttle(slot.spin_budget.load(Ordering::Relaxed)))
                     });
                     if w.step() == Step::Sleep {
                         aw.waits.member_parks.fetch_add(1, Ordering::Relaxed);
                         trace!(aw, Some(id), ParkEnter);
-                        park_member(slot, seen);
+                        aw.slots.asleep.fetch_add(1, Ordering::Relaxed);
+                        park_member(slot, seen, wake_seen);
+                        aw.slots.asleep.fetch_sub(1, Ordering::Relaxed);
                         trace!(aw, Some(id), ParkExit);
                         waiter = None;
                     }
                 } else {
                     seen = g;
                     waiter = None;
+                    // The first section of a new reservation: a placement that is
+                    // left belongs to the previous one, whose end this member may
+                    // not have seen (claimed again at once). It goes before the
+                    // check below could retry it. `gen` was read with Acquire, so
+                    // the count is at least that of the claim behind this section.
+                    let ended = slot.released.load(Ordering::Relaxed);
+                    if ended != released {
+                        released = ended;
+                        // A refusal is kept in the slot: the opening section tries
+                        // again, and the scope is refused if that fails too.
+                        let _ = aw.unpin_member(id);
+                    }
                     let ptr = slot.ptr.load(Ordering::Relaxed);
                     let arg = slot.arg.load(Ordering::Relaxed);
                     // SAFETY: the leader keeps the section alive until its
                     // completion counter reaches zero, which happens only
                     // after the call below decremented it.
-                    if unsafe { (*ptr).pin } {
-                        // A pin section: this member saves its previous mask
-                        // here, before it pins itself in its share.
-                        slot.saved.save_if_unpinned();
-                    }
                     trace!(aw, Some(id), SectionBegin);
                     // SAFETY: as above; `aw` outlives this loop, so the wake
                     // after the last decrement does not touch the section.
-                    unsafe { Section::execute_member(aw, ptr, arg) };
+                    // A member that could not return to its CPU fails its share.
+                    let bound = !slot.saved.is_away() || aw.resume_member(id);
+                    unsafe { Section::execute_member(aw, id, ptr, arg, bound) };
                     trace!(aw, Some(id), SectionEnd);
+                }
+            }
+            OWED => {
+                // Only this thread leaves the state, so nobody claims it meanwhile.
+                idle_since = None;
+                waiter = None;
+                if aw.unpin_member(id) {
+                    retry = NAP;
+                    slot.state.store(IDLE, Ordering::SeqCst);
+                    aw.owed.fetch_sub(1, Ordering::SeqCst);
+                } else if aw.shutdown.load(Ordering::Acquire) {
+                    // The pool ends, and its threads with it: `owed` stays, which
+                    // keeps them out of the cache (`Pool`'s drop).
+                    slot.state.store(ABSENT, Ordering::Release);
+                    trace!(aw, Some(id), Leave);
+                    return;
+                } else if aw.broadcasts.load(Ordering::SeqCst) > 0
+                    && matches!(rayon::yield_local(), Some(rayon::Yield::Executed))
+                {
+                    // Ran its share of a broadcast that was queued before this state
+                    // (`sched::broadcast`) or made inside `Exec::external`, or another job
+                    // of this worker's own queue, on the mask it has. Look again at once:
+                    // there may be more.
+                } else {
+                    std::thread::sleep(retry);
+                    retry = (retry * 2).min(NAP * 64);
                 }
             }
             _ => {
@@ -1079,14 +1499,16 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
     }
 }
 
-/// Sleeps (still reserved) until a section is published, the reservation ends
-/// or the thread is lent. The handshake lives in [`Parker`].
+/// Sleeps (still reserved) until a section is published, the reservation ends,
+/// the thread is lent, or a leader pre-woke the slot since the wait episode began
+/// (`wake_seen`). The handshake lives in [`SlotParker`].
 #[cfg(feature = "parallel")]
-fn park_member(slot: &Slot, seen: usize) {
+fn park_member(slot: &Slot, seen: usize, wake_seen: usize) {
     slot.park.park_while(|| {
         slot.gen.load(Ordering::SeqCst) == seen
             && slot.state.load(Ordering::SeqCst) == RESERVED
             && !slot.lent.load(Ordering::SeqCst)
+            && slot.wake_gen.current() == wake_seen
     });
 }
 
@@ -1103,12 +1525,6 @@ pub(crate) struct Section {
     /// caller's CPU set has CPUs. Nested sections of the same root inherit it;
     /// it is never recomputed from a child's size.
     pub(crate) over: bool,
-    /// This is the *pin* section of a root scope (the extra section a root
-    /// scope runs when participant pinning is on): a member that sees it saves
-    /// its own mask before its share pins it. The CPU set itself lives in the
-    /// section's closure, which captures it.
-    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
-    pin: bool,
     /// Number of groups of a two-level publish and join, 0 for flat
     /// ([`Awake::fanout`]).
     fanout: usize,
@@ -1142,8 +1558,6 @@ pub(crate) struct Geometry {
     pub(crate) size: usize,
     /// The root scope is oversubscribed.
     pub(crate) over: bool,
-    /// This is the pin section of a root scope (see `Section::pin`).
-    pub(crate) pin: bool,
 }
 
 impl Section {
@@ -1160,7 +1574,6 @@ impl Section {
             dispatched,
             size,
             over,
-            pin,
         } = geometry;
         Section {
             call,
@@ -1170,7 +1583,6 @@ impl Section {
             slot_of,
             slot_data,
             over,
-            pin,
             fanout,
             done: crate::park::Completion::new(if fanout == 0 { dispatched } else { fanout }),
             barrier: crate::park::Barrier::new(size),
@@ -1200,13 +1612,19 @@ impl Section {
     /// member's group, after publishing the section to the rest of the group
     /// when the member is its head.
     ///
+    /// With `bound` false the member is not on the CPU of its placement and the
+    /// system refused to put it back: its share is not run, it fails with a panic,
+    /// which the leader re-raises like any participant's. A share that strayed fails
+    /// the same way at its end: inside it the member (slot `id`) ran foreign work and
+    /// could not return to its CPU, and the share may have caught the panic.
+    ///
     /// # Safety
     ///
     /// `ptr` is the section published for this member; it stays alive until
     /// its completion counter reaches zero, which needs this share's finish
     /// (and, for a head, its whole group's). It is not used after that finish.
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
-    unsafe fn execute_member(aw: &Awake, ptr: *const Section, arg: usize) {
+    unsafe fn execute_member(aw: &Awake, id: usize, ptr: *const Section, arg: usize, bound: bool) {
         // The pool's waiting state outlives the section: read it now, use it
         // after the decrement that may let the leader free the section.
         let waits = (*ptr).waits;
@@ -1221,9 +1639,15 @@ impl Section {
                 }
                 head
             });
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sec.call_here(arg)));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert!(bound, "{}", crate::pin::REBIND_REFUSED);
+                sec.call_here(arg);
+            }));
             if let Err(p) = r {
                 sec.fail(p);
+            }
+            if aw.slots[id].saved.take_strayed() {
+                sec.fail_strayed();
             }
             head
         };
@@ -1253,6 +1677,13 @@ impl Section {
             }),
             None => crate::park::Waiter::new(u32::MAX),
         }
+    }
+
+    /// Fails a share that strayed, like the panic it may have caught; a panic the
+    /// share itself ended with stays the one that is re-raised.
+    #[cold]
+    fn fail_strayed(&self) {
+        self.fail(Box::new(crate::pin::REBIND_REFUSED.to_string()));
     }
 
     /// Records a participant's panic and cancels barriers.

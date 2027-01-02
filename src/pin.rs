@@ -1,37 +1,25 @@
 //! Participant placement on the calling thread's CPU set (on by default).
 //!
 //! With a pinning level-0 [`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind)
-//! entry (the default), the leader of a root team scope reads its own affinity mask
-//! `S` and places the team inside it, never outside it:
+//! entry (the default), the leader reads its own affinity mask `S` and places the
+//! team inside it, never outside it. That happens **once for a
+//! [`Team`](crate::Team), when it is made** (threadteam-rs#154), and once per root
+//! scope of a plain pool token:
 //!
-//! * **The leader is pinned to `S[0]` for the life of a team token.** The first
-//!   outermost entry of the token, a section (`fork`, `for_ranges`,
-//!   `broadcast`) or a scope (`team`), narrows the leader to the home `S[0]` of
-//!   the set the team recorded at `into_team` ([`home_pin`], [`hold`]) and
-//!   records the placement under the token's [`Owner`]; dropping the token gives
-//!   the calling thread `S` back ([`release`]). One `sched_setaffinity` when the
-//!   pin is taken, one when it ends, and the sections in between find `{S[0]}`
-//!   already in place: they read the mask, compare it with the home and skip both
-//!   calls when it is equal (threadteam-rs#77: this used to cost two
-//!   `sched_setaffinity` per section, +2.3 µs to +2.8 µs against 0.5.1, plus a
-//!   leader that landed on a member's CPU between sections). A root scope of a
-//!   plain pool token, which mints no token of a `Team`, still pins its leader
-//!   for the scope alone ([`LeaderPin::enter`], one call at entry and one at its
-//!   drop, which also runs on unwind). Inside a section, or a scope, the leader's
-//!   half of that rule is [`widened`], behind `TeamExec::external`: it sets the
-//!   mask to `S` for the duration of one call and puts `{S[0]}` back when the
-//!   call returns or unwinds. A team scope entered inside that call places this
-//!   thread again, on the nested team's own home, and the placement before it
-//!   comes back when *its* scope ends ([`home_pin`]: a placed thread refuses a
-//!   mask that has left the placement, not every second placement), so two
-//!   independent pools nest (threadteam-rs#54).
+//! * **The leader is pinned to `S[0]`**: for the life of the `Team` ([`Leads`]), or
+//!   for the root scope of a plain token ([`LeaderPin`]); the guard gives `S` back,
+//!   also on unwind. The sections and scopes of a team token only read the mask and
+//!   find `{S[0]}` ([`home_pin`]), so a fresh token per operation makes no
+//!   `sched_setaffinity`. [`widened`], behind `TeamExec::external`, sets the mask to
+//!   `S` for the duration of one call and puts `{S[0]}` back when the call returns
+//!   or unwinds. A root scope of another pool entered inside that call places this
+//!   thread again, on its own home, and the placement before it comes back when
+//!   that scope ends (threadteam-rs#54).
 //!
-//!   Because the pin lives as long as the token, a thread started from the
-//!   leader while the token lives inherits `{S[0]}`, not `S`; a caller that
-//!   builds a vendor thread pool from the thread it leads must take it through
-//!   [`widened`] (`TeamExec::external`) or drop the token first. `into_team` pins
-//!   nothing, so the creating thread keeps `S` for the vendor code that builds a
-//!   pool right there (threadteam-rs#52, tenferro-rs `PERFORMANCE_TIPS.md`).
+//!   What the leader starts while it is pinned inherits `{S[0]}`: threads, vendor
+//!   pools and child processes. 0.6.0 to 0.7.6 avoided that by giving `S` back
+//!   between tokens (threadteam-rs#52, #77), which cost two system calls per
+//!   operation. `Pool::build` is exempt ([`on_callers_set`]).
 //! * **Member `k >= 1` pins itself onto `P[k]`**: the `j`-th participant that
 //!   `places::assign` puts on a place, over `S`, takes that place's `j`-th CPU
 //!   in ascending order, under the region's `proc_bind` clause (else the
@@ -42,12 +30,11 @@
 //!   NUMA node stays on it (`Close`), a wider one is spread (`Spread`).
 //!   `Primary` pins like `Close` from the leader's place. A member saves its
 //!   previous mask in its own slot and restores it itself before it stops being
-//!   reserved.
+//!   reserved, and while it is lent to foreign work, after which it goes back to its
+//!   CPU ([`SavedMask`]).
 //! * **No wrapping.** When `S` has fewer CPUs than the team has participants,
 //!   or a place has fewer CPUs than the participants assigned to it, nothing is
-//!   pinned (today's unpinned placement), the members of a persistent
-//!   team that an earlier scope pinned restore their own masks, and the skip is
-//!   counted ([`Pool::pin_skips`](crate::Pool::pin_skips)). Wrapping would stack
+//!   pinned and the skip is counted ([`Pool::pin_skips`](crate::Pool::pin_skips)). Wrapping would stack
 //!   two members on one CPU, which is worse than leaving them to the scheduler.
 //!
 //! Every affinity change is made by the thread that is being moved, with
@@ -73,11 +60,9 @@
 //! from the pool ([`PoolBuilder::places`](crate::PoolBuilder::places),
 //! [`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind)) or from an
 //! [`Exec::proc_bind`](crate::Exec::proc_bind) clause, classified by the pool's
-//! [`Topology`](crate::Topology). The order `P` is looked up by the leader once
-//! per placing root scope (resolved once per distinct leader mask, clause and
-//! width, and cached in the pool); the sections inside a scope, and the sections a `Team` token
-//! dispatches without a scope, never recompute it: the members keep the CPUs
-//! that scope gave them. A coarser place than one CPU (`NumaDomains`, ...)
+//! [`Topology`](crate::Topology). The order `P` is looked up by the leader when it
+//! places (resolved once per distinct leader mask, clause and width, and cached in
+//! the pool); nothing else recomputes it. A coarser place than one CPU (`NumaDomains`, ...)
 //! is filled in ascending CPU order, one participant per CPU (#88 §4), so
 //! members never stack; a place with fewer CPUs than its participants places
 //! nobody, as a too-small `S` does. The NUMA effect is **not verified on this
@@ -95,7 +80,7 @@
 
 #[cfg(target_os = "linux")]
 use crate::cpulist::parse_cpulist;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[cfg(target_os = "linux")]
 pub(crate) use sys::count;
@@ -108,16 +93,12 @@ pub(crate) use sys::{contains, cpus, read_here, subset, CpuMask};
 /// team scope entered on this thread may place its participants on.
 ///
 /// This is *not* "CPUs in the calling thread's current affinity mask" once
-/// this crate has placed the thread. A placed leader (a [`LeaderPin`], held by
-/// a team scope or by one section of a [`Team`](crate::Team) token) runs on the
+/// this crate has placed the thread. A placed leader (of a
+/// [`Team`](crate::Team), or of a root scope) runs on the
 /// one CPU `{S[0]}`, but it still leads a team spread over `S`, so the answer
 /// is `|S|`, read from the placement this thread records. Answering 1 there
 /// marked every token a `Team` mints on its own leader thread as oversubscribed
 /// and throttled its members' waits (threadteam-rs#33).
-///
-/// Between sections, and on the thread that called `Pool::into_team`, nothing
-/// is placed and the mask itself is the answer, which for that thread is the
-/// same `S`.
 ///
 /// On any other Linux thread it is the number of CPUs in its affinity mask,
 /// i.e. the same set the pin section places participants on. Elsewhere
@@ -398,10 +379,9 @@ impl Placement<'_> {
     }
 }
 
-/// What a [`Team`](crate::Team) knows of its members' placement: the
-/// [`Home`] its sections send the leader to and the resolved placement of the
-/// last root scope over the whole team, which the team's tokens and scopes
-/// report as their map. Written by those scopes only.
+/// What a [`Team`](crate::Team) knows of its placement: the leader's [`Home`] and
+/// the resolved placement its tokens and scopes report as their map. Written once,
+/// when the team is made (or by the scope of a calibration).
 pub(crate) struct TeamHome {
     home: core::sync::atomic::AtomicUsize,
     map: std::sync::Mutex<Option<std::sync::Arc<crate::domain_map::Resolved>>>,
@@ -465,29 +445,38 @@ pub(crate) fn mask_key(set: &CpuMask) -> crate::domain_map::MaskKey {
 struct Placed {
     wide: CpuMask,
     home: usize,
-    /// Whose pin this is: `0` for a pin a root scope took for itself and gives
-    /// back when it ends, otherwise the [`Owner`] of the team token that holds
-    /// it until it drops.
+    /// Whose pin this is, which also tells one placement from every other.
     owner: Owner,
+    /// A [`Team`](crate::Team) holds the pin ([`Leads::bind`]) until it is
+    /// released, not a guard on this thread's stack ([`LeaderPin`]).
+    of_team: bool,
 }
 
-/// Whose leader pin a placement is: `NO_OWNER` for a root scope's own pin, or
-/// the id a [`Team`](crate::Team) token minted for itself, which its sections
-/// pin under and which gives the pin back when the token drops.
+impl Placed {
+    /// Whether the `Team` that held this pin was released, on this thread, while
+    /// another placement stood on top of it.
+    fn has_ended(&self) -> bool {
+        self.of_team && LEADS.with(core::cell::Cell::get) != self.owner
+    }
+}
+
+/// Whose leader pin a placement is: the id of the [`Team`](crate::Team) that
+/// bound its creating thread ([`Leads`]), or the id of one [`LeaderPin`], for the
+/// scope or section that took it. Every token of a team carries the team's id and
+/// every team scope the id of the pin it stands on, so that they know their
+/// leader's pin from a foreign one.
 ///
-/// Ids come from one process-wide counter, so a token of one team never
-/// releases the placement of a token of another.
+/// Ids come from one process-wide counter, so they are never reused: a placement
+/// that ended is never taken for a later one.
 pub(crate) type Owner = u64;
 
-/// A pin no team token holds: a root scope's own.
+/// The owner of no placement: a scope or token whose leader nobody pinned.
 pub(crate) const NO_OWNER: Owner = 0;
 
-/// A fresh [`Owner`] for one team token.
+/// A fresh [`Owner`] for one team or one leader pin.
 pub(crate) fn next_owner() -> Owner {
-    crate::probe::hit(crate::probe::Probe::OwnerAlloc);
     static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-    // `Relaxed` is enough: the id only has to be unique, and a thread reads and
-    // releases its own.
+    // `Relaxed` is enough: the id only has to be unique.
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -496,6 +485,10 @@ thread_local! {
     /// placed. `const` initialised and `Copy`, so neither access allocates nor
     /// registers a destructor.
     static PLACED: core::cell::Cell<Option<Placed>> = const { core::cell::Cell::new(None) };
+    /// The owner of the live [`Team`](crate::Team) with workers that was created on
+    /// this thread, pinned or not (`Leads`); `NO_OWNER` for none. A `Cell` of an
+    /// integer: no allocation, no destructor.
+    static LEADS: core::cell::Cell<Owner> = const { core::cell::Cell::new(NO_OWNER) };
     /// How many leader pins this thread has taken (`leader_pins`, tests only).
     /// Per thread like `PLACED`: the tests run in one process, and only the
     /// leader's own pins are counted.
@@ -506,9 +499,12 @@ thread_local! {
 /// The calling thread, the leader of a placed root scope, pinned to `S[0]`.
 ///
 /// Dropping it gives the thread `S` back, on the normal path and on unwind.
-/// Nested scopes on one thread stack: the previous placement is put back.
+/// Nested scopes on one thread stack: the previous placement is put back, unless
+/// its [`Team`](crate::Team) was released meanwhile. That release could not give
+/// the thread the team's set, because this pin stood on top; so this drop does.
 pub(crate) struct LeaderPin {
     wide: CpuMask,
+    owner: Owner,
     prev: Option<Placed>,
 }
 
@@ -518,18 +514,27 @@ impl LeaderPin {
     /// places its members anyway and nothing is restored at exit.
     pub(crate) fn enter(wide: &CpuMask, home: usize) -> Option<LeaderPin> {
         let prev = PLACED.with(|p| p.get());
-        if !place(wide, home, NO_OWNER) {
+        let owner = next_owner();
+        if !place(wide, home, owner, false) {
             return None;
         }
-        Some(LeaderPin { wide: *wide, prev })
+        Some(LeaderPin {
+            wide: *wide,
+            owner,
+            prev,
+        })
+    }
+
+    /// The owner this pin is recorded under.
+    pub(crate) fn owner(&self) -> Owner {
+        self.owner
     }
 }
 
 /// Narrows the calling thread onto `home` and records the placement `wide` under
-/// `owner`, which gives it back with [`release`] when the token that holds it
-/// drops. `false` when the kernel refuses the pin: the thread keeps the mask it
-/// had and nothing is recorded.
-fn place(wide: &CpuMask, home: usize, owner: Owner) -> bool {
+/// `owner`, a [`Team`](crate::Team) or not (`of_team`). `false` when the kernel
+/// refuses the pin: the thread keeps the mask it had and nothing is recorded.
+fn place(wide: &CpuMask, home: usize, owner: Owner, of_team: bool) -> bool {
     if !set_here_to(home) {
         return false;
     }
@@ -540,52 +545,130 @@ fn place(wide: &CpuMask, home: usize, owner: Owner) -> bool {
             wide: *wide,
             home,
             owner,
+            of_team,
         }))
     });
     true
 }
 
-/// Places the calling thread on `home` of the placement `wide` for `owner`: held
-/// until the token drops when this thread has no other placement recorded, for
-/// this scope only when it has one (an enclosing scope or `external` call owns
-/// the mask and puts it back, so the token must not replace its record). `Some`
-/// is the guard of that temporary pin; `None` means the token's pin is in force,
-/// or the kernel refused.
-pub(crate) fn place_leader(wide: &CpuMask, home: usize, owner: Owner) -> Option<LeaderPin> {
-    if owner != NO_OWNER && PLACED.with(|p| p.get()).is_none() {
-        let _ = place(wide, home, owner);
-        None
-    } else {
-        LeaderPin::enter(wide, home)
+/// Whether the calling thread leads a team already: a live [`Team`](crate::Team)
+/// with workers that it created ([`Leads::claim`]), or a root scope that placed
+/// it. A `Team` outlives the scope it is made in, so neither may be replaced by a
+/// second `Team`.
+pub(crate) fn leads_here() -> bool {
+    LEADS.with(core::cell::Cell::get) != NO_OWNER || PLACED.with(|p| p.get()).is_some()
+}
+
+/// What a live [`Team`](crate::Team) holds of the thread that created it: the
+/// mark that the thread leads a team and, once [`bind`](Leads::bind) succeeded,
+/// the leader's pin on `S[0]`.
+///
+/// Dropping it (the `Team` is released, also on unwind) gives the thread the set
+/// `S` it had before the `Team` was made. The `Team` is `!Send`, so that happens
+/// on the thread that was bound.
+pub(crate) struct Leads {
+    owner: Owner,
+    /// This value set the thread's mark (`false` for a team of one).
+    marked: bool,
+    /// The record is in this thread's `PLACED`.
+    _thread_bound: core::marker::PhantomData<*const ()>,
+}
+
+impl Leads {
+    /// Marks the calling thread as the leader of a team; `None` when it leads one
+    /// already ([`leads_here`]).
+    pub(crate) fn claim() -> Option<Leads> {
+        if leads_here() {
+            return None;
+        }
+        let owner = next_owner();
+        LEADS.with(|l| l.set(owner));
+        Some(Leads {
+            owner,
+            marked: true,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
+    /// The leader of a team of one: it has no worker and is pinned nowhere, so it
+    /// neither marks the thread nor minds that the thread leads another team.
+    pub(crate) fn alone() -> Leads {
+        Leads {
+            owner: NO_OWNER,
+            marked: false,
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+
+    /// The owner this team's leader pin is recorded under.
+    pub(crate) fn owner(&self) -> Owner {
+        self.owner
+    }
+
+    /// Pins the calling thread onto `home = S[0]` until this value drops and
+    /// reads the mask back. `false` when the kernel refused, or reports another
+    /// mask: the thread then has `wide` again.
+    pub(crate) fn bind(&self, wide: &CpuMask, home: usize) -> bool {
+        if !place(wide, home, self.owner, true) {
+            return false;
+        }
+        if is_here(home) {
+            return true;
+        }
+        self.unbind();
+        false
+    }
+
+    /// Gives the calling thread its set `S` back. Nothing happens when it is not
+    /// bound, nor when a scope's pin stands on top of this one: the end of that
+    /// scope then gives `S` back ([`LeaderPin`]).
+    pub(crate) fn unbind(&self) {
+        if !self.marked {
+            return;
+        }
+        let Some(placed) = PLACED.with(|p| p.get()) else {
+            return;
+        };
+        if placed.owner != self.owner {
+            return;
+        }
+        // Best effort: a refused restore (a cpuset that shrank) leaves the thread
+        // on `S[0]`, the mask it already had.
+        let _ = set_here(&placed.wide);
+        PLACED.with(|p| p.set(None));
     }
 }
 
-/// Gives `owner`'s placement back: the calling thread is widened to `S` again.
-/// Nothing happens when the calling thread holds no placement for `owner`: a
-/// token dropped on a thread that never pinned it (the record is per thread, so
-/// a token entered on one thread and dropped on another leaves the entering
-/// thread on `{S[0]}`, as 0.5's `TeamPin` did), or a token whose sections ran
-/// under an enclosing placement (an `external` call, a nested scope) and took a
-/// temporary guard instead of this one.
-///
-/// A token's pin is only taken when this thread holds no other placement (see
-/// `place_leader`), so releasing it leaves the thread unplaced, as the token found
-/// it.
-pub(crate) fn release(owner: Owner) {
-    crate::probe::hit(crate::probe::Probe::OwnerRelease);
-    if owner == NO_OWNER {
-        return;
+impl Drop for Leads {
+    fn drop(&mut self) {
+        self.unbind();
+        if self.marked {
+            LEADS.with(|l| l.set(NO_OWNER));
+        }
     }
-    let Some(placed) = PLACED.with(|p| p.get()) else {
-        return;
-    };
-    if placed.owner != owner {
-        return;
-    }
-    // Best effort: a refused restore (a cpuset that shrank) leaves the thread on
-    // `S[0]`, the mask it already had.
-    let _ = set_here(&placed.wide);
-    PLACED.with(|p| p.set(None));
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static AFFINITY_WRITES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// How many times the calling thread has set its affinity through this crate
+/// (tests). Every thread counts its own, so tests that run at once do not mix.
+#[cfg(all(test, feature = "parallel", target_os = "linux"))]
+pub(crate) fn affinity_writes() -> usize {
+    AFFINITY_WRITES.with(core::cell::Cell::get)
+}
+
+/// The panic of a member that cannot return to its CPU ([`SavedMask::resume`]).
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+pub(crate) const REBIND_REFUSED: &str =
+    "threadteam: a team member that was lent to other work could not be pinned on its CPU again";
+
+/// Whether the calling thread's mask is exactly `{cpu}`: the check that a pin
+/// took effect.
+pub(crate) fn is_here(cpu: usize) -> bool {
+    read_here().is_some_and(|mask| count(&mask) == 1 && contains(&mask, cpu))
 }
 
 /// How many leader pins the calling thread has taken so far: one per placement
@@ -601,43 +684,21 @@ pub(crate) fn leader_pins() -> usize {
     LEADER_PINS.with(core::cell::Cell::get)
 }
 
-/// The set `owner`'s team token leads in when this thread already runs on that
-/// token's home: `S` of the placement it holds, which the mask it now runs on
-/// (`{S[0]}`) no longer shows. `None` for any other thread, owner or placement, so
-/// the caller reads its own mask as before.
-///
-/// This is what lets a root scope opened by the token's own leader
-/// (`exec::pin_scope`) place the members in `S` instead of reading a one-CPU mask
-/// and giving up: the token holds the leader home, and the placement still knows
-/// the whole set. It is deliberately not answered for a scope of another pool or
-/// another team, whose leader this thread is not: those place nobody on a one-CPU
-/// mask, as before.
-pub(crate) fn placed_set(here: &CpuMask, owner: Owner) -> Option<CpuMask> {
-    if owner == NO_OWNER {
-        return None;
-    }
-    let placed = PLACED.with(|p| p.get())?;
-    (placed.owner == owner && count(here) == 1 && contains(here, placed.home))
-        .then_some(placed.wide)
-}
-
 impl Drop for LeaderPin {
     fn drop(&mut self) {
+        let (wide, prev) = match self.prev {
+            Some(ended) if ended.has_ended() => (ended.wide, None),
+            prev => (self.wide, prev),
+        };
         // Best effort: a refused restore (a cpuset that shrank) leaves the
         // thread on `S[0]`, the mask it already had.
-        let _ = set_here(&self.wide);
-        PLACED.with(|p| p.set(self.prev));
+        let _ = set_here(&wide);
+        PLACED.with(|p| p.set(prev));
     }
 }
 
-/// The placement a [`Team`](crate::Team) holds: `0` when its members are not
-/// placed, otherwise the CPU no member takes plus one.
-///
-/// The `Team` stores one of these, and every root scope over its whole budget
-/// writes it: `S[0] + 1` of the set the scope placed the members in ([`home_of`]), or
-/// `0` when the scope placed nobody. A token reads it before each section it
-/// dispatches without a scope, and each scope it opens as a reborrow, so the
-/// leader goes home to the CPU the members of *that* placement left free.
+/// The leader's CPU in a [`Team`](crate::Team)'s placement plus one, which no
+/// member takes; `0` when the team is not placed.
 pub(crate) type Home = usize;
 
 /// The [`Home`] of a placement: participant 0's CPU (`S[0]`) plus one.
@@ -645,28 +706,26 @@ pub(crate) fn home_of(placement: &Placement) -> Home {
     placement.get(0).map_or(0, |cpu| cpu + 1)
 }
 
-/// Pins the calling thread onto `home` and keeps it there: the set `S` the thread
-/// has is recorded under `owner` ([`hold`]), which gives it back ([`release`]) when
-/// the team token drops. `Some` when this call pinned the thread for this section
-/// only, because a placement was already recorded on it: the caller holds that
-/// guard for the section, as before. The token's own pin is silent.
+/// Checks that the leader of a team token is on `home` before an outermost
+/// section the token dispatches (`fork`, `for_ranges`, `broadcast`) and before a
+/// scope it opens (`team`).
 ///
-/// A team token calls this before every outermost section it dispatches without
-/// opening a team scope (`fork`, `for_ranges`, `broadcast`) and before a
-/// reborrowed scope, and keeps no guard of its own: the token holds the pin for
-/// its whole life, so the leader stays off the CPUs its members hold between
-/// sections instead of landing on one of them, and the next section finds it
-/// already home. That cheap path costs one kernel call, the read that proves it:
-/// the caller may have moved the thread under the token, so the mask is compared
-/// with `{home}` rather than assumed, and both `sched_setaffinity` calls are
-/// skipped when they agree (threadteam-rs#77).
+/// On the thread the [`Team`](crate::Team) bound this is one read of the mask
+/// and no write: the pin belongs to the team ([`Leads`]). The mask is read, not
+/// assumed, because other code may have widened the thread meanwhile; then the
+/// pin is put back, once, and stays. (A leader left on a member's CPU costs
+/// milliseconds per section.)
+///
+/// On any other thread (a token moved to another thread, a token over a plain
+/// reservation) nothing holds a pin for the token, so the thread is pinned for
+/// this section or scope alone: `Some` is the guard, which gives the mask back.
 ///
 /// Nothing changes when the team placed nothing (`home` is `0`), when the mask is
-/// one CPU (a pinned member whose CPU it must keep, or a leader this thread has
-/// already placed), when the mask does not hold `home` (a caller that narrowed
-/// itself away from it: a leader is never moved outside the mask its caller gave
-/// it), when the mask has left the placement this thread already has (see below),
-/// or when the kernel refuses.
+/// one CPU (the bound leader, or a pinned member whose CPU it must keep), when
+/// the mask does not hold `home` (a caller that narrowed itself away from it: a
+/// leader is never moved outside the mask its caller gave it), when the mask has
+/// left the placement this thread already has (see below), or when the kernel
+/// refuses.
 ///
 /// A thread this crate placed is *not* a reason to decline by itself. A placed
 /// leader runs on `{S[0]}`; [`widened`] puts `S` back for the duration of one
@@ -680,25 +739,25 @@ pub(crate) fn home_of(placement: &Placement) -> Home {
 pub(crate) fn home_pin(home: Home, owner: Owner) -> Option<LeaderPin> {
     let home = home.checked_sub(1)?;
     let here = read_here()?;
-    if count(&here) == 1 {
-        // Already home: the pin this thread holds is in force, and no
-        // `sched_setaffinity` is needed to keep it. A one-CPU mask that is not
-        // home belongs to a pinned member, whose CPU it must keep.
-        return None;
-    }
-    if !contains(&here, home) {
+    if count(&here) == 1 || !contains(&here, home) {
         return None;
     }
     if let Some(placed) = PLACED.with(|p| p.get()) {
+        if owner != NO_OWNER && placed.owner == owner {
+            // The team's own leader, widened behind the team's back.
+            let _ = set_here_to(home);
+            return None;
+        }
         if !subset(&here, &placed.wide) {
             return None;
         }
     }
-    place_leader(&here, home, owner)
+    LeaderPin::enter(&here, home)
 }
 
 /// Pins the calling thread onto `home` for one inline region of a single
-/// participant (the width-1 case of `PoolBuilder::cpus`), and gives it the mask
+/// participant of a plain token (the width-1 case of `PoolBuilder::cpus`; a
+/// `Team`'s tokens never come here), and gives it the mask
 /// it had when the guard drops, on return and on unwind. The previous mask is a
 /// stack `CpuMask`: nothing allocates.
 ///
@@ -713,52 +772,131 @@ pub(crate) fn inline_pin(home: usize) -> Option<LeaderPin> {
     LeaderPin::enter(&here, home)
 }
 
-/// Runs `f` with the calling thread's mask widened to `S` when it leads a
-/// placed root scope, and puts `{S[0]}` back when `f` returns or unwinds. On
-/// any other thread, or in a scope that placed nobody, it just calls `f`.
+/// Runs `f` with the calling thread's mask widened to `S` when its placement is
+/// the one of `owner`, and puts `{S[0]}` back when `f` returns or unwinds. On any
+/// other thread, in a scope that placed nobody, and in a scope that is not the one
+/// this thread is placed for, it just calls `f`: that placement is not the
+/// caller's to change. When that leaves `f` on the one CPU of a
+/// [`Team`](crate::Team)'s leader, a debug build panics before `f`
+/// ([`confined_by_a_team`]).
+///
+/// `{S[0]}` is put back only while the same placement is still in force. `f` can
+/// end it (it drops the [`Team`](crate::Team)): the thread then has the mask that
+/// end gave it, and narrowing it again would leave a pin that nobody owns.
 ///
 /// Two `sched_setaffinity` calls per call, paid every time: nothing caches
-/// "already wide" and nothing skips the restore. A refused widening leaves the
-/// thread as it was (on `{S[0]}`) and `f` still runs, then no restore is
-/// needed; a refused restore leaves the thread wide until the scope exits and
-/// [`LeaderPin`] gives `S` back.
-pub(crate) fn widened<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(usize);
+/// "already wide" and nothing else skips the restore. A refused widening leaves
+/// the thread as it was (on `{S[0]}`) and `f` still runs, then no restore is
+/// needed; a refused restore leaves the thread wide until the placement ends and
+/// its owner gives `S` back.
+#[track_caller]
+pub(crate) fn widened<R>(owner: Owner, f: impl FnOnce() -> R) -> R {
+    struct Restore(Placed);
     impl Drop for Restore {
         fn drop(&mut self) {
-            let _ = set_here_to(self.0);
+            if placement_of(self.0.owner).is_some() {
+                let _ = set_here_to(self.0.home);
+            }
         }
     }
-    let placed = PLACED.with(|p| p.get());
+    debug_assert!(!confined_by_a_team(owner), "{NOT_THE_OWNER}");
     // `then`, not `then_some`: a refused widening must not even construct the
     // guard, whose `Drop` would issue the restore this path promises not to make.
-    let _restore = placed.and_then(|p| set_here(&p.wide).then(|| Restore(p.home)));
+    let _restore = placement_of(owner).and_then(|p| set_here(&p.wide).then(|| Restore(p)));
     f()
 }
 
-/// The mask a member saved before it pinned itself, and whether it is pinned.
+/// The debug assertion of [`widened`].
+const NOT_THE_OWNER: &str = "threadteam: TeamExec::external on a scope that does not own the \
+     calling thread's placement does not widen it, so the vendor call would run on one CPU; call \
+     it on a scope of the placed Team's own token (TeamExec::widenable tells)";
+
+/// Whether the calling thread is on one CPU because of the placement of a
+/// [`Team`](crate::Team) that is not `owner`, so that [`widened`] would run its
+/// call there. `false` on a thread nobody placed, and on a placed one that is wide
+/// at the moment (inside the [`widened`] of the placement's own scope): a call from
+/// there is not confined.
+///
+/// `false` too under the pin of one scope or region ([`LeaderPin`]). An inline
+/// region of one participant ([`inline_pin`]), unless `Exec::team` opened it, has no
+/// scope that owns its pin, so its caller could not do what the assertion asks for.
+///
+/// Reads the mask only when the placement is another team's. Debug builds only.
+fn confined_by_a_team(owner: Owner) -> bool {
+    PLACED
+        .with(|p| p.get())
+        .is_some_and(|placed| placed.of_team && placed.owner != owner)
+        && read_here().is_some_and(|here| count(&here) == 1)
+}
+
+/// Whether [`widened`] would widen the calling thread for `owner`: the thread's
+/// placement is `owner`'s. One thread-local read.
+pub(crate) fn widens(owner: Owner) -> bool {
+    placement_of(owner).is_some()
+}
+
+/// The calling thread's placement, if it is the one of `owner`.
+fn placement_of(owner: Owner) -> Option<Placed> {
+    PLACED.with(|p| p.get()).filter(|p| p.owner == owner)
+}
+
+/// Runs `f`, which starts threads of this crate, with the set `S` the calling
+/// thread leads in: a thread inherits the mask of the thread that starts it, and a
+/// pool built by the leader of a [`Team`](crate::Team) must not be confined to the
+/// leader's CPU (nor leave such workers in the process-wide cache). A plain call
+/// on a thread that is not placed or is wide already (inside [`widened`]).
+pub(crate) fn on_callers_set<R>(f: impl FnOnce() -> R) -> R {
+    match PLACED.with(|p| p.get()) {
+        Some(placed) if read_here().is_some_and(|here| count(&here) == 1) => {
+            widened(placed.owner, f)
+        }
+        _ => f(),
+    }
+}
+
+/// What a member keeps of its placement: the mask it had before the reservation
+/// pinned it, the CPU it is placed on, and whether it is away from that CPU.
+///
+/// The three are separate on purpose (threadteam-rs#154). The mask is saved once,
+/// by the first [`pin`](Self::pin), and only [`restore`](Self::restore) gives it
+/// up, so nothing that happens while the member is lent (foreign code may set the
+/// thread's affinity) can replace it.
 ///
 /// Written and read only by the thread that owns the slot: a slot id `i` is
 /// only ever entered by the worker with index `i` (`claim_job` uses
 /// `rayon::current_thread_index()`), and only that thread touches this value —
-/// from its `member_loop`, and from `Awake::unpin_member` when the same thread
-/// is about to run work that is not its team's (`Exec::external`). The leader
-/// never reads it, which is why one saved mask per slot and no
-/// cross-reservation cache is enough.
+/// from its `member_loop` and the sections it runs, and from
+/// `Awake::lend_member` when the same thread is about to run work that is not
+/// its team's (`Exec::external`). Other threads read at most the flags
+/// [`is_refused`](Self::is_refused) and [`owes_mask`](Self::owes_mask), which is why
+/// one saved mask per slot and no cross-reservation cache is enough.
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 pub(crate) struct SavedMask {
     mask: core::cell::UnsafeCell<core::mem::MaybeUninit<CpuMask>>,
-    pinned: AtomicBool,
+    /// `mask` holds the member's own mask, which it is still owed.
+    saved: AtomicBool,
+    /// The CPU the reservation placed this member on plus one, `0` for none.
+    cpu: AtomicUsize,
+    /// The member has a CPU and is not known to be on it: it is lent, or its
+    /// return was refused. It runs no team work until [`resume`](Self::resume)
+    /// succeeds.
+    away: AtomicBool,
+    /// The last [`restore`](Self::restore) was refused: the thread has a mask that
+    /// is not its own and no place. The one field the leader reads, after a join.
+    refused: AtomicBool,
+    /// The member could not return to its CPU in the middle of a share, which may
+    /// have gone on since (it can catch the panic that reports this).
+    strayed: AtomicBool,
 }
 
-// SAFETY: the `UnsafeCell` is only reached through `save_if_unpinned` and
-// `restore`, and both are called exclusively from threads that own the slot: a
-// pool worker with index `i` is one fixed thread, it runs the member loop of
-// slot `i` only, and `Awake::unpin_member(i)` (`sched::unpin_worker`) is called
-// on that same worker. The state those calls leave behind (a saved mask,
-// `pinned`) is restored before the loop returns the thread to Rayon, so no
-// other thread observes it. `pinned` itself is an atomic, so even a spurious
-// read from elsewhere would be sound.
+// SAFETY: the `UnsafeCell` is only reached through `pin`, `lend` and `restore`,
+// and all are called exclusively from threads that own the slot: a
+// pool worker with index `i` is one fixed thread, it runs the member loop (and
+// the sections) of slot `i` only, and `Awake::lend_member(i)`
+// (`sched::unpin_worker`) is called on that same worker. The state those calls
+// leave behind is restored before the loop
+// returns the thread to Rayon, so no other thread observes it. All other fields
+// are atomics, so a read from elsewhere is sound.
 unsafe impl Sync for SavedMask {}
 
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
@@ -766,42 +904,144 @@ impl SavedMask {
     pub(crate) const fn new() -> Self {
         SavedMask {
             mask: core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()),
-            pinned: AtomicBool::new(false),
+            saved: AtomicBool::new(false),
+            cpu: AtomicUsize::new(0),
+            away: AtomicBool::new(false),
+            refused: AtomicBool::new(false),
+            strayed: AtomicBool::new(false),
         }
     }
 
-    /// Saves the calling thread's mask unless this member is already pinned.
-    ///
-    /// A persistent team re-pins its members at every root scope and keeps the
-    /// first saved mask, so a member that was never returned to Rayon restores
-    /// what it had before the first scope.
-    pub(crate) fn save_if_unpinned(&self) {
-        if self.pinned.load(Ordering::Relaxed) {
-            return;
-        }
-        // `read_here` is `None` off Linux and when the kernel refuses a mask
-        // larger than `cpu_set_t`: then nothing was changed and nothing has to
-        // be restored.
-        if let Some(mask) = read_here() {
+    /// Places the calling thread, this slot's member, on `cpu` and reads the mask
+    /// back. The mask it had is saved first unless one is saved already, so
+    /// [`restore`](Self::restore) gives back what it had before the reservation.
+    /// `false` when the kernel refuses or reports another mask: the member then
+    /// has no place, and keeps the saved mask for `restore`.
+    pub(crate) fn pin(&self, cpu: usize) -> bool {
+        if !self.saved.load(Ordering::Relaxed) {
+            // `read_here` is `None` off Linux and when the kernel refuses a mask
+            // larger than `cpu_set_t`: then nothing is changed.
+            let Some(mask) = read_here() else {
+                return false;
+            };
             // SAFETY: this thread owns the cell (see the `Sync` note).
             unsafe { (*self.mask.get()).write(mask) };
-            self.pinned.store(true, Ordering::Relaxed);
+            self.saved.store(true, Ordering::Relaxed);
         }
+        let placed = set_here_to(cpu) && is_here(cpu);
+        self.cpu
+            .store(if placed { cpu + 1 } else { 0 }, Ordering::Relaxed);
+        self.away.store(false, Ordering::Relaxed);
+        placed
     }
 
-    /// Restores the saved mask on the calling thread, if this member is pinned.
+    /// Gives the calling thread its saved mask for work that is not its team's.
+    /// `true` when it was on its CPU: [`resume`](Self::resume) has to follow,
+    /// whatever that work does to the thread's mask and also when the kernel
+    /// refuses the saved mask (a cpuset changed under us), which leaves the
+    /// thread where it is.
+    pub(crate) fn lend(&self) -> bool {
+        // A share that strayed and calls out again is owed another try to return.
+        if self.cpu.load(Ordering::Relaxed) == 0 || (self.is_away() && !self.has_strayed()) {
+            return false;
+        }
+        // SAFETY: a member with a CPU was pinned, which wrote the mask, on this
+        // thread (see `Sync`).
+        let _ = set_here(unsafe { (*self.mask.get()).assume_init_ref() });
+        self.away.store(true, Ordering::Relaxed);
+        true
+    }
+
+    /// Whether the member has a CPU and is not known to be on it.
+    #[inline]
+    pub(crate) fn is_away(&self) -> bool {
+        self.away.load(Ordering::Relaxed)
+    }
+
+    /// Puts a member that is away back on its CPU, before it runs team work
+    /// again. `false` when that failed: the member is still away.
+    pub(crate) fn resume(&self) -> bool {
+        if !self.is_away() {
+            return true;
+        }
+        let Some(cpu) = self.cpu.load(Ordering::Relaxed).checked_sub(1) else {
+            return true;
+        };
+        let back = is_here(cpu) || (set_here_to(cpu) && is_here(cpu));
+        self.away.store(!back, Ordering::Relaxed);
+        back
+    }
+
+    /// Gives the calling thread the mask it had before the reservation, whatever
+    /// mask it has now, and forgets its place: the reservation ends, or its
+    /// placement does. Nothing happens when nothing is saved.
     ///
-    /// Best effort: when the kernel refuses the saved mask (a cpuset changed
-    /// under us) the saved value is kept for a later attempt.
-    pub(crate) fn restore(&self) {
-        if !self.pinned.load(Ordering::Relaxed) {
-            return;
+    /// `false` when the kernel refuses the saved mask: it is kept for a later
+    /// attempt, and until one succeeds ([`is_refused`](Self::is_refused)) the thread
+    /// has a mask that is not its own and must run nothing.
+    #[must_use]
+    pub(crate) fn restore(&self) -> bool {
+        self.restore_by(set_here)
+    }
+
+    /// [`restore`](Self::restore) through `set`, which a test makes refuse.
+    fn restore_by(&self, set: impl FnOnce(&CpuMask) -> bool) -> bool {
+        if !self.saved.load(Ordering::Relaxed) {
+            return true;
         }
-        // SAFETY: written by `save_if_unpinned` on this thread (see `Sync`).
-        let mask = unsafe { (*self.mask.get()).assume_init_ref() };
-        if set_here(mask) {
-            self.pinned.store(false, Ordering::Relaxed);
+        // SAFETY: written by `pin` on this thread (see `Sync`).
+        let back = set(unsafe { (*self.mask.get()).assume_init_ref() });
+        self.saved.store(!back, Ordering::Relaxed);
+        self.refused.store(!back, Ordering::Relaxed);
+        self.cpu.store(0, Ordering::Relaxed);
+        self.away.store(false, Ordering::Relaxed);
+        back
+    }
+
+    /// A restore that the kernel refuses (tests).
+    #[cfg(test)]
+    pub(crate) fn restore_refused(&self) -> bool {
+        self.restore_by(|_| false)
+    }
+
+    /// Whether the last restore was refused. The leader may ask after a join with
+    /// the member, which orders the member's store before the read.
+    #[inline]
+    pub(crate) fn is_refused(&self) -> bool {
+        self.refused.load(Ordering::Relaxed)
+    }
+
+    /// Notes that the member is off its CPU inside a share.
+    pub(crate) fn stray(&self) {
+        self.strayed.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the member was off its CPU inside the share it runs.
+    #[inline]
+    pub(crate) fn has_strayed(&self) -> bool {
+        self.strayed.load(Ordering::Relaxed)
+    }
+
+    /// [`has_strayed`](Self::has_strayed) at the end of the share, which ends it.
+    #[inline]
+    pub(crate) fn take_strayed(&self) -> bool {
+        let strayed = self.has_strayed();
+        if strayed {
+            self.strayed.store(false, Ordering::Relaxed);
         }
+        strayed
+    }
+
+    /// Whether a mask is saved, which the member is owed: it is pinned, or its
+    /// restore was refused, or it has not come to it yet.
+    pub(crate) fn owes_mask(&self) -> bool {
+        self.saved.load(Ordering::Relaxed)
+    }
+
+    /// The CPU of its placement plus one, `0` for none (tests).
+    #[cfg(test)]
+    pub(crate) fn place(&self) -> usize {
+        self.cpu.load(Ordering::Relaxed)
     }
 }
 
@@ -849,6 +1089,8 @@ mod sys {
     /// Sets the calling thread's mask. `false` when the kernel refuses it; the
     /// thread keeps the mask it had.
     pub(crate) fn set_here(mask: &CpuMask) -> bool {
+        #[cfg(test)]
+        super::AFFINITY_WRITES.with(|n| n.set(n.get() + 1));
         // SAFETY: reads a valid `cpu_set_t` of the right size for pid 0 (the
         // calling thread): the calling thread is the one being moved.
         let r = unsafe { libc::sched_setaffinity(0, mem::size_of::<libc::cpu_set_t>(), &mask.set) };
@@ -1123,12 +1365,11 @@ mod tests {
         );
     }
 
-    /// A pin a team token holds answers for that token only: a scope of another
-    /// team, or of a plain pool token, reads the one-CPU mask and places nobody
-    /// instead of mapping its members onto the CPUs this team is using
-    /// (threadteam-rs#77).
+    /// The team binding of a thread: one at a time, `S` stays the set the thread
+    /// leads in, a leader that other code widened is put back for good, and the
+    /// drop restores `S` (threadteam-rs#154).
     #[test]
-    fn a_held_pin_answers_only_for_the_token_that_holds_it() {
+    fn a_thread_is_bound_once_and_gets_its_set_back() {
         let Some(wide) = read_here() else {
             return; // not Linux, or no affinity support: nothing to place
         };
@@ -1138,34 +1379,139 @@ mod tests {
         let mut first_cpu = [0u16; 1];
         assert_eq!(cpus(&wide, &mut first_cpu), 1, "a CPU in a non-empty mask");
         let home = usize::from(first_cpu[0]);
-        let owner = next_owner();
-        if !super::place(&wide, home, owner) {
+        assert!(!leads_here());
+        let leads = Leads::claim().expect("a free thread");
+        assert!(Leads::claim().is_none(), "one team at a time, also unbound");
+        if !leads.bind(&wide, home) {
             eprintln!("skipped: the kernel refused to pin this thread");
             return;
         }
-        let here = read_here().expect("a mask to read");
-        assert_eq!(count(&here), 1, "the pin narrowed this thread");
-        assert_eq!(
-            placed_set(&here, owner).map(|set| count(&set)),
-            Some(count(&wide)),
-            "its own token gets the set it leads in"
-        );
-        for (owner, why) in [
-            (next_owner(), "a token of another team"),
-            (NO_OWNER, "a plain pool token"),
-        ] {
-            assert!(
-                placed_set(&here, owner).is_none(),
-                "{why} is told nothing and places nobody"
-            );
+        assert!(is_here(home));
+        assert_eq!(available(), count(&wide), "it leads |S| CPUs");
+        assert!(home_pin(home + 1, leads.owner()).is_none());
+        // Other code widens the thread: the next entry puts the pin back and
+        // hands out no guard that would undo it.
+        assert!(set_here(&wide));
+        assert!(home_pin(home + 1, leads.owner()).is_none());
+        assert!(is_here(home), "back home, and staying there");
+        drop(leads);
+        assert_eq!(read_here().map(|m| count(&m)), Some(count(&wide)));
+        assert!(!leads_here(), "the thread may lead another team");
+    }
+
+    /// [`widened`] changes only the placement it is asked for, and puts nothing
+    /// back once that placement has ended, also on unwind.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn widened_restores_only_the_placement_it_widened() {
+        let Some(wide) = read_here() else {
+            return; // not Linux, or no affinity support: nothing to place
+        };
+        if count(&wide) < 2 {
+            return; // one allowed CPU: the placement is skipped by design
         }
-        release(owner);
-        assert_eq!(
-            count(&read_here().expect("a mask to read")),
-            count(&wide),
-            "the token gives the set back"
+        let mut first_cpu = [0u16; 1];
+        assert_eq!(cpus(&wide, &mut first_cpu), 1, "a CPU in a non-empty mask");
+        let home = usize::from(first_cpu[0]);
+        let width = || read_here().map(|m| count(&m));
+        for unwinds in [false, true] {
+            let leads = Leads::claim().expect("a free thread");
+            if !leads.bind(&wide, home) {
+                eprintln!("skipped: the kernel refused to pin this thread");
+                return;
+            }
+            let owner = leads.owner();
+            // Two CPUs, so that the thread is not confined (no debug assertion)
+            // and a widening to `S` would show where `S` has more.
+            let mut two = [0u16; 2];
+            assert_eq!(cpus(&wide, &mut two), 2);
+            for other in [NO_OWNER, next_owner()] {
+                assert!(set_here(&sys::mask_from(&two)));
+                widened(other, || {
+                    assert_eq!(width(), Some(2), "another's placement")
+                });
+                assert_eq!(width(), Some(2), "nor narrowed after the call");
+            }
+            assert!(set_here_to(home));
+            widened(owner, || assert_eq!(width(), Some(count(&wide))));
+            assert!(is_here(home), "narrowed again while the placement lives");
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                widened(owner, move || {
+                    drop(leads);
+                    assert!(!unwinds, "boom");
+                })
+            }));
+            assert_eq!(r.is_err(), unwinds);
+            assert_eq!(
+                width(),
+                Some(count(&wide)),
+                "the released thread stays wide"
+            );
+            assert!(!leads_here());
+        }
+    }
+
+    /// The debug assertion of [`widened`] trips exactly when the call would run on
+    /// the one CPU of another team's leader; a release build makes the plain call.
+    #[test]
+    fn widened_asserts_only_where_another_team_confines_the_call() {
+        let Some(wide) = read_here() else {
+            return; // not Linux, or no affinity support: nothing to place
+        };
+        if count(&wide) < 2 {
+            return; // one allowed CPU: the placement is skipped by design
+        }
+        // Nobody placed this thread: a plain call, whatever the scope.
+        for owner in [NO_OWNER, next_owner()] {
+            assert!(!confined_by_a_team(owner) && !widens(owner));
+            assert_eq!(widened(owner, || 7), 7);
+        }
+        let mut first_cpu = [0u16; 1];
+        assert_eq!(cpus(&wide, &mut first_cpu), 1, "a CPU in a non-empty mask");
+        let home = usize::from(first_cpu[0]);
+        // The pin of one scope or region, which no team holds: a plain call.
+        let Some(pin) = LeaderPin::enter(&wide, home) else {
+            eprintln!("skipped: the kernel refused to pin this thread");
+            return;
+        };
+        for other in [NO_OWNER, next_owner()] {
+            assert!(!confined_by_a_team(other) && !widens(other));
+            assert!(widened(other, || is_here(home)), "called, on the one CPU");
+        }
+        assert!(widens(pin.owner()));
+        drop(pin);
+
+        let leads = Leads::claim().expect("a free thread");
+        assert!(leads.bind(&wide, home), "the same pin was accepted above");
+        let owner = leads.owner();
+        for other in [NO_OWNER, next_owner()] {
+            assert!(confined_by_a_team(other) && !widens(other));
+            let mut ran = false;
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                widened(other, || ran = true)
+            }));
+            assert_eq!(r.is_err(), cfg!(debug_assertions));
+            assert_eq!(ran, !cfg!(debug_assertions), "it panics before the call");
+            if let Err(payload) = r {
+                let text = payload.downcast_ref::<String>().map(String::as_str);
+                assert_eq!(text, Some(NOT_THE_OWNER));
+            }
+            assert!(is_here(home), "the placement is untouched");
+        }
+        // The owning scope, and another one inside its call, where the thread is wide.
+        assert!(!confined_by_a_team(owner) && widens(owner));
+        widened(owner, || {
+            assert!(!confined_by_a_team(NO_OWNER) && !widens(NO_OWNER));
+            assert_eq!(
+                widened(NO_OWNER, || read_here().map(|m| count(&m))),
+                Some(count(&wide))
+            );
+        });
+        drop(leads);
+        assert!(
+            !confined_by_a_team(NO_OWNER) && !widens(owner),
+            "placement over"
         );
-        assert!(placed_set(&wide, owner).is_none(), "and records nothing");
     }
 
     /// threadteam-rs#62: the CPU count is read once per thread, and a mask

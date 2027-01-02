@@ -97,9 +97,8 @@ impl Participant<'_> {
 ///   ([`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind)),
 ///   member `k` of a root scope (participant `k >= 1`) runs on the `k`-th CPU of
 ///   the calling thread's set, and restores its own mask afterwards. The leader
-///   is pinned to the first CPU of that set: for the scope of a plain token, and
-///   for the whole life of a [`Team`](crate::Team) token, whose first section or
-///   scope takes it and whose drop gives the set back (threadteam-rs#77). A
+///   is pinned to the first CPU of that set. A [`Team`](crate::Team) pins all its
+///   participants once, when it is made, and its scopes move nobody. A
 ///   vendor call goes through [`external`](Self::external), which widens the
 ///   leader to the whole set for that call.
 /// * A panic in any participant propagates to the leader after every
@@ -210,6 +209,11 @@ pub struct TeamExec<'team> {
     /// for a split child. Fixed for the authority's life, during which no
     /// whole-team scope of the same team can run.
     pub(crate) lead_node: u16,
+    /// The leader pin this scope stands on (`pin::Owner`): its root scope's own, or
+    /// the [`Team`](crate::Team)'s; `pin::NO_OWNER` when it placed no leader.
+    /// Inherited by reborrows and children. [`external`](Self::external) widens
+    /// that placement and no other.
+    pub(crate) owner: crate::pin::Owner,
     /// The resolved placement of this scope ([`TeamExec::places`]): set when
     /// the scope opens (what its root scope pinned, or the token's), looked
     /// up on the first read for a child of `split` or `fork`.
@@ -410,6 +414,7 @@ impl<'team> TeamExec<'team> {
             track: self.track.alias(),
             over: self.over,
             lead_node: self.lead_node,
+            owner: self.owner,
             map: TeamMap::Borrowed(self.map.lock()),
             origin: self.origin,
             ws: self.ws,
@@ -438,7 +443,9 @@ impl<'team> TeamExec<'team> {
     /// and a vendor library (OpenMP, OpenBLAS, a LAPACK provider) creates its
     /// team from the calling thread, so a one-CPU caller would confine the whole
     /// library team to that CPU. Here the leader's mask is set to `S` before
-    /// `f` and to `{S[0]}` after it, on return and on unwind.
+    /// `f` and to `{S[0]}` after it, on return and on unwind. The same holds for
+    /// anything else `f` starts that inherits the mask, such as a thread or a child
+    /// process.
     ///
     /// # Cost
     ///
@@ -463,10 +470,38 @@ impl<'team> TeamExec<'team> {
     ///   [`WaitPolicy`]); they are **not** lent. Their CPUs are in `S` minus `S[0]`, which
     ///   the vendor team may also use: to give them to Rayon, use
     ///   [`Exec::external`](crate::Exec::external) instead.
-    /// * Where nothing was placed (pinning off, a mask smaller than the team,
+    /// * Where this scope placed nobody (pinning off, a mask smaller than the team,
     ///   a team of one, a thread that is not the leader of a root scope or the
     ///   creator of a placed `Team`, a non-Linux target) this is a plain call
     ///   to `f`.
+    /// * Only the placement this scope stands on is widened. A serial scope, or a
+    ///   scope of another pool that was not placed, on the thread of a placed
+    ///   `Team` is a plain call to `f` too: **`f` then runs on the leader's one
+    ///   CPU**. Call `external` on a scope of the `Team`'s own token instead.
+    ///   [`widenable`](Self::widenable) tells the two apart.
+    /// * The same holds under the temporary pin of a plain pool, with no `Team`
+    ///   there: a serial scope inside a one-slot region of a pool with
+    ///   [`PoolBuilder::cpus`](crate::PoolBuilder::cpus) (`fork`, `for_ranges`,
+    ///   `broadcast`, `Exec::external`, `team`), or inside a placed root scope, is a
+    ///   plain call, and **`f` runs on the one CPU of that region or scope, in debug
+    ///   and release builds alike**. If the vendor call needs a wider mask, move it
+    ///   outside the region. Where the region is a scope of
+    ///   [`Exec::team`](crate::Exec::team), calling `external` on that scope
+    ///   instead of the serial one widens too.
+    /// * When `f` ends that placement, the thread keeps the mask it got back.
+    ///
+    /// # Panics
+    ///
+    /// With `debug_assertions` on, before `f` runs, when the calling thread is on the
+    /// one CPU of a placed `Team`'s leader and this is not a scope of that `Team`'s
+    /// token. Without `debug_assertions` that call is made on the one CPU.
+    ///
+    /// It does not panic on a thread that nobody placed, nor inside the `external` of
+    /// the scope that owns the placement if widening succeeded, as the thread is wide
+    /// then (a refused widening can leave it on the one CPU, and the nested call
+    /// panics). Nor does it where a plain pool's scope or one-slot region, and no
+    /// `Team`, pinned the thread: `f` runs on that one CPU in every build (see the
+    /// contract above for what to do).
     ///
     /// # Examples
     ///
@@ -485,8 +520,46 @@ impl<'team> TeamExec<'team> {
     ///     team.external(|| team.reborrow().run(|_, _| {}));
     /// }).unwrap();
     /// ```
+    #[track_caller]
     pub fn external<R>(&mut self, f: impl FnOnce() -> R) -> R {
-        crate::pin::widened(f)
+        crate::pin::widened(self.owner, f)
+    }
+
+    /// Whether this scope owns the placement the calling thread has now, which is the
+    /// one that [`external`](Self::external) widens.
+    ///
+    /// This is a query of ownership, not of the mask. `true` does not guarantee that
+    /// the system grants the wider mask, and `false` does not say that a foreign call
+    /// would be confined to one CPU: only that `external` widens nothing.
+    ///
+    /// `false` is harmless on a thread that nobody placed. On the leader of a placed
+    /// [`Team`](crate::Team) it means that this is not a scope of the `Team`'s own
+    /// token (a serial scope, say): `external` then [panics](Self::external) in a
+    /// debug build and runs a vendor call on the leader's one CPU in a release build,
+    /// unless it is called inside the `external` of a scope of that token, and that
+    /// one did widen the thread.
+    ///
+    /// It is `false` too for a serial scope under the temporary pin of a plain pool,
+    /// such as inside a one-slot region of a pool with
+    /// [`PoolBuilder::cpus`](crate::PoolBuilder::cpus). No `Team` is involved there, so
+    /// `external` does not panic: it runs the callback on the region's one CPU, in
+    /// debug and release builds alike. If the vendor call needs a wider mask, move it
+    /// outside the region.
+    ///
+    /// It is `false` as well on a member that leads a child of [`split`](Self::split)
+    /// or [`fork`](Self::fork), and off Linux.
+    ///
+    /// One thread-local read: no system call, no panic.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use threadteam::Exec;
+    /// // A serial scope stands on no placement.
+    /// assert!(!Exec::serial().team(|team| team.widenable()).unwrap());
+    /// ```
+    pub fn widenable(&self) -> bool {
+        crate::pin::widens(self.owner)
     }
 
     /// Runs `f(index, size)` on every participant at once and returns when
@@ -532,17 +605,6 @@ impl<'team> TeamExec<'team> {
     where
         F: Fn(&Participant<'_>) + Sync,
     {
-        self.run_with_pin(f, false);
-    }
-
-    /// [`run_with`](Self::run_with), or the pin section of a root scope when
-    /// `pin` is set: the members save their own mask before their share runs
-    /// (see `member_loop`) and every member pins itself in the share. The
-    /// leader's share never pins.
-    pub(crate) fn run_with_pin<F>(self, f: F, pin: bool)
-    where
-        F: Fn(&Participant<'_>) + Sync,
-    {
         let track = &self.track;
         let _released = track.release();
         let body = |p: &Participant<'_>| {
@@ -554,7 +616,6 @@ impl<'team> TeamExec<'team> {
             dispatched: ids.len(),
             size: ids.len() + 1,
             over: self.over,
-            pin,
         };
         section(self.awake, &|pos| ids[pos], &body, geometry);
     }
@@ -562,29 +623,33 @@ impl<'team> TeamExec<'team> {
     /// Places every member on its own CPU of `placement`: member `k`
     /// (participant `k >= 1`) pins itself onto `placement.get(k)`. The caller
     /// has checked that the placement has a CPU for every participant; nothing
-    /// wraps. The leader, participant 0, is not pinned here: `pin_scope` has
-    /// already pinned it to `placement.get(0)` (`S[0]`), the CPU no member takes,
-    /// for the scope of a plain token or, for a [`Team`](crate::Team) token, for
-    /// the token's life (see [`PoolBuilder::proc_bind`]).
+    /// wraps. The leader, participant 0, is not pinned here but by the caller, to
+    /// `placement.get(0)` (`S[0]`), the CPU no member takes.
     ///
     /// One section of the existing machinery, so all participants are on their
     /// own threads; it also serves as the rendezvous that precedes any user
-    /// section. Each member changes its own affinity, and saves its previous
-    /// mask first (once per reservation). Best effort: an empty or refused set
-    /// leaves a member where it was.
-    pub(crate) fn pin_section(&mut self, placement: &crate::pin::Placement) {
-        self.reborrow().run_with_pin(
-            |p| {
-                let _ = p.barrier();
-                if p.index() > 0 {
-                    if let Some(cpu) = placement.get(p.index()) {
-                        // Best effort: a refused pin leaves the member where it was.
-                        let _ = crate::pin::set_here_to(cpu);
-                    }
+    /// section. Each member changes its own affinity, saves its previous mask
+    /// first (once per reservation) and reads the new one back. `false` when a
+    /// member's pin was refused or did not take effect.
+    pub(crate) fn pin_section(&mut self, placement: &crate::pin::Placement) -> bool {
+        let awake = self.awake;
+        let ids = self.ids;
+        let all = core::sync::atomic::AtomicBool::new(true);
+        self.reborrow().run_with(|p| {
+            let _ = p.barrier();
+            // Participant `k >= 1` runs on the worker of slot `ids[k - 1]`
+            // (`Awake::publish`), the thread that owns the slot's saved mask.
+            if let (Some(awake), Some(k)) = (awake, p.index().checked_sub(1)) {
+                let placed = placement
+                    .get(k + 1)
+                    .is_some_and(|cpu| awake.pin_member(ids[k], cpu));
+                if !placed {
+                    all.store(false, core::sync::atomic::Ordering::Relaxed);
                 }
-            },
-            true,
-        );
+            }
+        });
+        // The section joined every member, which orders their stores before this.
+        all.into_inner()
     }
 
     /// The section a root scope runs instead of the pin section when the caller's
@@ -602,7 +667,8 @@ impl<'team> TeamExec<'team> {
             // (`Awake::publish`), which is the only thread allowed to restore
             // that slot's saved mask.
             if let (Some(awake), Some(k)) = (awake, p.index().checked_sub(1)) {
-                awake.unpin_member(ids[k]);
+                // A refusal stays in the slot (`Awake::any_refused`).
+                let _ = awake.unpin_member(ids[k]);
             }
         });
     }
@@ -875,7 +941,7 @@ impl<'team> TeamExec<'team> {
         let track = &self.track;
         let _released = track.release();
         let (awake, ids, policy, over) = (self.awake, self.ids, self.policy, self.over);
-        let (lead_node, ws) = (self.lead_node, self.ws);
+        let (lead_node, owner, ws) = (self.lead_node, self.owner, self.ws);
         // The parent's placement, looked up here, on the scope's leader.
         let parent = self.awake.map(|_| self.resolved().as_ref());
         split_raw(awake, ids, plan, over, |c, child_ids| {
@@ -899,6 +965,7 @@ impl<'team> TeamExec<'team> {
                 track: track.child(),
                 over,
                 lead_node,
+                owner,
                 map: TeamMap::Owned(OnceLock::new()),
                 origin: parent.map(|parent| {
                     let (start, share) = plan.child(c);
@@ -925,11 +992,12 @@ impl<'team> TeamExec<'team> {
     ///
     /// All participants are inside the section at the same time, so they
     /// are on distinct threads: this is the acknowledgement that precedes
-    /// any user section.
+    /// any user section. A member drops the placement of its previous reservation
+    /// before the section (`awake::member_loop`); one that was placed in this
+    /// reservation, or could not get its mask back then, does so here: this scope
+    /// places nobody.
     pub(crate) fn acknowledge(&mut self) {
-        self.reborrow().run_with(|p| {
-            let _ = p.barrier();
-        });
+        self.unpin_section();
     }
 }
 
@@ -998,7 +1066,6 @@ where
         dispatched: n - 1,
         size: ids.len() + 1,
         over,
-        pin: false,
     };
     section(
         awake,
@@ -1023,7 +1090,6 @@ pub(crate) fn spread_raw<F>(
         dispatched: participants - 1,
         size: participants,
         over,
-        pin: false,
     };
     section(awake, &|pos| ids[pos], &body, geometry);
 }

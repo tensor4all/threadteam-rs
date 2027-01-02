@@ -99,6 +99,41 @@ fn every_inline_entry_runs_on_a_cpu_of_the_set_and_gives_the_mask_back() {
     assert_eq!(own_cpus(), wide);
 }
 
+/// A vendor call on a serial scope inside a one-slot region still runs, on the
+/// region's CPU, in a debug build too: no `Team` is there whose token the caller
+/// could use, so the debug assertion of `TeamExec::external` is not for it.
+#[test]
+fn a_serial_external_inside_an_inline_region_is_a_plain_call() {
+    let Some((wide, set)) = setup() else { return };
+    let _restore = Restore(wide.clone());
+    let pool = pool_on(&set);
+    let exec = || Exec::new(&pool, 1).unwrap();
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let vendor = || {
+        let seen = Exec::serial().team(|mut team| {
+            assert!(!team.widenable(), "the pin is the region's");
+            team.external(own_cpus)
+        });
+        assert_eq!(seen.unwrap(), set[..1]);
+        calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    };
+    exec().fork(1, |_, _| vendor());
+    exec().for_ranges(1, one(), |_| vendor());
+    exec().broadcast(|_| vendor()).unwrap();
+    exec().external(|_| vendor());
+    exec().team(|_| vendor()).unwrap();
+    assert_eq!(calls.into_inner(), 5, "every callback ran");
+    // The scope of `Exec::team` owns the region's pin, so its `external` widens.
+    exec()
+        .team(|mut team| {
+            assert!(team.widenable());
+            assert_eq!(team.external(own_cpus), wide);
+            assert_eq!(own_cpus(), set[..1], "pinned again after the call");
+        })
+        .unwrap();
+    assert_eq!(own_cpus(), wide);
+}
+
 #[test]
 fn the_place_names_a_node_and_domain_of_the_set() {
     let Some((wide, set)) = setup() else { return };

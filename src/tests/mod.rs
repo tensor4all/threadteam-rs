@@ -4,6 +4,8 @@ mod latch;
 mod levels;
 #[cfg(all(feature = "parallel", target_os = "linux"))]
 mod placement;
+#[cfg(feature = "parallel")]
+mod pre_wake;
 mod shape;
 mod split;
 mod waiting;

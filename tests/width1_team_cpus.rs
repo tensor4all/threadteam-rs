@@ -1,9 +1,9 @@
-//! A single-participant token minted from a `Team` under `PoolBuilder::cpus` is
-//! pinned to the set like a plain token (threadteam-rs#108): it resolves to a
-//! CPU of the set, `place(0)` and `domain_index(0)` name that CPU's node and
-//! domain, and the caller's mask is back on return and on unwind. Without
-//! `cpus`, for a leader outside the set, and for a caller already on one CPU,
-//! nothing changes.
+//! A `Team` pins its participants when it is made and nothing afterwards, and a
+//! team of one pins nobody (threadteam-rs#154, owner decision; it replaces the
+//! per-entry pin of threadteam-rs#108). So under `PoolBuilder::cpus` a team of one
+//! leaves its leader where it is and reports no place, while a one-slot token of a
+//! team that was placed runs on, and reports, the leader's CPU of the set. A plain
+//! token of one slot is still pinned to the set (`tests/width1_cpus.rs`).
 #![cfg(all(feature = "parallel", target_os = "linux"))]
 
 use std::num::NonZeroUsize;
@@ -74,151 +74,118 @@ fn grain() -> NonZeroUsize {
     NonZeroUsize::MIN
 }
 
-/// Every inline entry of a width-1 token of `team` runs on `set[0]`, reports a
-/// node and domain of the set, and gives `wide` back.
-fn check_entries(team: &threadteam::Team, wide: &[usize], set: &[usize]) {
-    let home = vec![set[0]];
-    let exec = || team.exec(1);
-
-    let e = exec();
-    let place = e.place(0).unwrap();
-    assert!(!place.node.is_unknown() && !place.domain.is_unknown());
-    assert_eq!(e.domain_index(0), Some(0));
-    drop(e);
-
-    exec().fork(1, |_, _| assert_eq!(own_cpus(), home, "fork"));
-    assert_eq!(own_cpus(), wide);
-    exec().for_ranges(4, grain(), |_| assert_eq!(own_cpus(), home, "for_ranges"));
-    assert_eq!(own_cpus(), wide);
-    exec()
-        .team(|t| {
-            assert_eq!(own_cpus(), home, "team");
-            let place = t.place(0).unwrap();
-            assert!(!place.node.is_unknown() && !place.domain.is_unknown());
-            assert_eq!(t.domain_index(0), Some(0));
-        })
-        .unwrap();
-    assert_eq!(own_cpus(), wide);
+/// Every inline entry of a one-slot token finds the mask `here`, on shared and on
+/// exclusive tokens, and the thread has it between the entries.
+fn check_entries(team: &mut threadteam::Team, here: &[usize]) {
+    for exclusive in [false, true] {
+        let mut mint = |f: &mut dyn FnMut(threadteam::Exec<'_>)| {
+            if exclusive {
+                f(team.exec_mut(1));
+            } else {
+                f(team.exec(1));
+            }
+            assert_eq!(own_cpus(), here, "between entries");
+        };
+        mint(&mut |e| e.fork(1, |_, _| assert_eq!(own_cpus(), here, "fork")));
+        mint(&mut |e| e.for_ranges(4, grain(), |_| assert_eq!(own_cpus(), here, "for_ranges")));
+        mint(&mut |e| {
+            e.broadcast(|_| assert_eq!(own_cpus(), here, "broadcast"))
+                .unwrap();
+        });
+        mint(&mut |e| e.external(|_| assert_eq!(own_cpus(), here, "external")));
+        mint(&mut |mut e| {
+            e.team(|t| t.run(|_, _| assert_eq!(own_cpus(), here, "team")))
+                .unwrap();
+        });
+    }
 }
 
-/// [`check_entries`] on `exec_mut` tokens (#123): the inline pin of an explicit
-/// set is placement, not leadership, so an exclusive token keeps it.
-fn check_exclusive_entries(team: &mut threadteam::Team, wide: &[usize], set: &[usize]) {
-    let home = vec![set[0]];
-
-    let e = team.exec_mut(1);
+/// The place a one-slot token of `team` reports, by the token and by its scope.
+fn place_is_known(team: &threadteam::Team) -> bool {
+    let mut e = team.exec(1);
     let place = e.place(0).unwrap();
-    assert!(!place.node.is_unknown() && !place.domain.is_unknown());
-    drop(e);
-
-    team.exec_mut(1)
-        .fork(1, |_, _| assert_eq!(own_cpus(), home, "fork"));
-    assert_eq!(own_cpus(), wide);
-    team.exec_mut(1)
-        .for_ranges(4, grain(), |_| assert_eq!(own_cpus(), home, "for_ranges"));
-    assert_eq!(own_cpus(), wide);
-    team.exec_mut(1)
-        .team(|_| assert_eq!(own_cpus(), home, "team"))
+    assert_eq!(e.domain_index(0), Some(0));
+    e.team(|t| assert_eq!(t.place(0), Some(place), "the scope reports the same"))
         .unwrap();
-    assert_eq!(own_cpus(), wide);
-    // A wide exclusive token narrowed to one participant.
-    team.exec_mut(2)
-        .limit(NonZeroUsize::MIN)
-        .fork(2, |_, _| assert_eq!(own_cpus(), home, "limit"));
-    assert_eq!(own_cpus(), wide);
+    assert_eq!(place.node.is_unknown(), place.domain.is_unknown());
+    !place.node.is_unknown()
 }
 
 #[test]
-fn an_exclusive_width_one_token_is_pinned_to_the_set() {
+fn a_team_of_one_leaves_its_leader_where_it_is() {
+    let Some((wide, set)) = setup() else { return };
+    let _restore = Restore(wide.clone());
+    for pool in [pool_on(&set), plain_pool()] {
+        let mut team = pool.into_team(1).unwrap();
+        assert_eq!(own_cpus(), wide, "making it moved nobody");
+        check_entries(&mut team, &wide);
+        assert!(!place_is_known(&team), "nobody was placed");
+        drop(team);
+        assert_eq!(own_cpus(), wide);
+    }
+}
+
+/// Also when the leader moves afterwards, or is on one CPU already.
+#[test]
+fn a_team_of_one_follows_the_callers_own_mask() {
     let Some((wide, set)) = setup() else { return };
     let _restore = Restore(wide.clone());
     let mut team = pool_on(&set).into_team(1).unwrap();
-    check_exclusive_entries(&mut team, &wide, &set);
-    let mut team = pool_on(&set).into_team(2).unwrap();
-    team.exec_mut(2)
-        .team(|t| assert_eq!(t.size().get(), 2))
-        .unwrap();
-    assert_eq!(own_cpus(), wide);
-    check_exclusive_entries(&mut team, &wide, &set);
+    for own in [vec![wide[0]], vec![set[1]], wide.clone()] {
+        assert!(set_own_cpus(&own));
+        check_entries(&mut team, &own);
+    }
 }
 
+/// Next to a team that holds the thread on `S[0]`, a team of one on another set
+/// does not move it, and releasing it does not release the other's pin.
 #[test]
-fn a_team_of_one_token_is_pinned_to_the_set() {
-    let Some((wide, set)) = setup() else { return };
-    let _restore = Restore(wide.clone());
-    let team = pool_on(&set).into_team(1).unwrap();
-    check_entries(&team, &wide, &set);
-}
-
-#[test]
-fn a_width_one_token_of_a_placed_team_is_pinned_to_the_set() {
+fn a_team_of_one_does_not_move_the_leader_of_another_team() {
     let Some((wide, set)) = setup() else { return };
     let _restore = Restore(wide.clone());
     let team = pool_on(&set).into_team(2).unwrap();
-    // A whole-team scope places the members and records the team's placement.
-    team.exec(2)
-        .team(|t| assert_eq!(t.size().get(), 2))
-        .unwrap();
+    assert_eq!(own_cpus(), set[..1]);
+    let mut one = pool_on(&set[..1]).into_team(1).unwrap();
+    check_entries(&mut one, &set[..1]);
+    drop(one);
+    assert_eq!(
+        own_cpus(),
+        set[..1],
+        "the other team still holds its leader"
+    );
+    drop(team);
     assert_eq!(own_cpus(), wide);
-    check_entries(&team, &wide, &set);
 }
 
 #[test]
-fn the_mask_is_restored_on_unwind() {
+fn a_one_slot_token_of_a_placed_team_is_on_the_leaders_cpu() {
+    let Some((wide, set)) = setup() else { return };
+    let _restore = Restore(wide.clone());
+    let mut team = pool_on(&set).into_team(2).unwrap();
+    assert_eq!(own_cpus(), set[..1], "making the team placed it");
+    check_entries(&mut team, &set[..1]);
+    assert!(place_is_known(&team));
+    // A wide exclusive token narrowed to one participant.
+    team.exec_mut(2)
+        .limit(NonZeroUsize::MIN)
+        .fork(2, |_, _| assert_eq!(own_cpus(), set[..1], "limit"));
+    drop(team);
+    assert_eq!(own_cpus(), wide);
+}
+
+#[test]
+fn a_panic_in_a_team_of_one_leaves_the_mask_alone() {
     let Some((wide, set)) = setup() else { return };
     let _restore = Restore(wide.clone());
     let team = pool_on(&set).into_team(1).unwrap();
-    let pinned = std::sync::atomic::AtomicBool::new(false);
     let r = catch_unwind(AssertUnwindSafe(|| {
-        team.exec(1).fork(1, |_, _| {
-            pinned.store(
-                own_cpus() == vec![set[0]],
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            panic!("boom");
-        })
+        team.exec(1).fork(1, |_, _| panic!("boom"))
     }));
     assert!(r.is_err());
-    assert!(pinned.load(std::sync::atomic::Ordering::Relaxed));
     assert_eq!(own_cpus(), wide);
 }
 
-#[test]
-fn a_leader_outside_the_set_keeps_today() {
-    let Some((wide, set)) = setup() else { return };
-    let _restore = Restore(wide.clone());
-    let team = pool_on(&set).into_team(1).unwrap();
-    let outside = vec![wide[0]];
-    assert!(set_own_cpus(&outside));
-    let e = team.exec(1);
-    assert!(e.place(0).unwrap().node.is_unknown());
-    e.fork(1, |_, _| assert_eq!(own_cpus(), outside));
-    assert_eq!(own_cpus(), outside);
-}
-
-#[test]
-fn a_caller_already_on_one_cpu_keeps_today() {
-    let Some((wide, set)) = setup() else { return };
-    let _restore = Restore(wide.clone());
-    let team = pool_on(&set).into_team(1).unwrap();
-    let one = vec![set[1]];
-    assert!(set_own_cpus(&one));
-    team.exec(1).fork(1, |_, _| assert_eq!(own_cpus(), one));
-    assert_eq!(own_cpus(), one);
-}
-
-#[test]
-fn without_cpus_a_team_token_of_one_is_not_pinned() {
-    let Some((wide, _)) = setup() else { return };
-    let _restore = Restore(wide.clone());
-    let team = plain_pool().into_team(1).unwrap();
-    let e = team.exec(1);
-    assert!(e.place(0).unwrap().node.is_unknown());
-    e.fork(1, |_, _| assert_eq!(own_cpus(), wide));
-    assert_eq!(own_cpus(), wide);
-}
-
-/// The guard keeps the old mask on the stack: the warm path allocates nothing.
+/// The warm path of a team of one allocates nothing.
 #[cfg(not(feature = "ledger"))]
 mod alloc_free {
     use super::*;
@@ -253,14 +220,14 @@ mod alloc_free {
     static A: Counting = Counting;
 
     #[test]
-    fn a_warm_pinned_team_token_of_one_allocates_nothing() {
+    fn a_warm_token_of_a_team_of_one_allocates_nothing() {
         let Some((wide, set)) = setup() else { return };
-        let _restore = Restore(wide);
+        let _restore = Restore(wide.clone());
         let team = pool_on(&set).into_team(1).unwrap();
         let run = || {
             let exec = team.exec(1);
             let sink = exec.place(0).unwrap().domain_width + exec.domains().len();
-            exec.fork(1, |_, _| assert_eq!(own_cpus_len(), 1));
+            exec.fork(1, |_, _| assert_eq!(own_cpus_len(), wide.len()));
             sink
         };
         run();

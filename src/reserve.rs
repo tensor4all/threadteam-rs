@@ -22,47 +22,31 @@ pub(crate) struct Gate {
 /// Held by the root token of a [`Team`].
 ///
 /// A token from [`Team::exec`] / [`Team::try_exec`] holds the leader gate:
-/// dropping it hands the leadership to the next waiting thread, and gives the
-/// calling thread the CPU set its leader pin took from it (`pin::release`) if
-/// the token's sections took one. A token from [`Team::exec_mut`] holds no
-/// gate (the `&mut Team` borrow is its exclusion): dropping it releases the
-/// leader pin only when the root was activated, and does nothing else.
+/// dropping it frees the leadership. A token from [`Team::exec_mut`] holds no gate
+/// (the `&mut Team` borrow is its exclusion), and dropping it does nothing.
+/// Neither touches an affinity mask: the pins are the `Team`'s.
 pub(crate) enum LeaderGuard<'t> {
-    Shared {
-        gate: &'t Gate,
-        owner: crate::pin::Owner,
-    },
-    Exclusive(&'t Team),
+    Shared(&'t Gate),
+    Exclusive,
 }
 
 impl Drop for LeaderGuard<'_> {
     fn drop(&mut self) {
         match *self {
-            LeaderGuard::Shared { gate, owner } => {
-                // On this thread: the pin is recorded in a thread-local placed by
-                // the token's own leader. A token dropped on another thread
-                // releases nothing, as no section of it pinned that thread.
-                crate::pin::release(owner);
+            LeaderGuard::Shared(gate) => {
                 crate::probe::hit(crate::probe::Probe::GateLock);
                 *gate.owner.lock().unwrap_or_else(PoisonError::into_inner) = None;
                 crate::probe::hit(crate::probe::Probe::Notify);
                 gate.free.notify_one();
             }
-            LeaderGuard::Exclusive(team) => {
-                // A root that never ran parallel work allocated no owner and
-                // pinned nothing: one atomic load, nothing else.
-                if let Some(active) = team.active.get() {
-                    crate::pin::release(active.owner);
-                }
-            }
+            LeaderGuard::Exclusive => {}
         }
     }
 }
 
 /// The setup of an exclusive root ([`Team::exec_mut`]), done once, by its first
-/// multi-participant entry: the leader pin owner and the root pressure.
+/// multi-participant entry: the root pressure.
 pub(crate) struct Activation {
-    pub(crate) owner: crate::pin::Owner,
     /// Whether the root scope is oversubscribed; a whole-team scope of the root
     /// token refreshes it, as it refreshes a shared token's.
     pub(crate) over: AtomicBool,
@@ -79,20 +63,13 @@ pub(crate) struct Activation {
 /// * `fork` and `for_ranges` dispatch as team sections: no Rayon entry, no
 ///   wake-up, no allocation. Children of `fork` carry the sub-team of their
 ///   share, so nested forks stay on reserved members.
-/// * The thread that creates the team leads it: with
-///   [`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind)
-///   on (Linux), and when its CPU set `S` has a CPU for every participant,
-///   the leader of a token is pinned onto `S[0]`, the CPU no member takes, from
-///   the first outermost section it dispatches without opening a scope (`fork`,
-///   `for_ranges`, `broadcast`) or the first scope it opens, **until the token
-///   drops**; then the thread has its own mask `S` back (threadteam-rs#77). The
-///   entries in between find the leader already home and pin nothing.
-///   The members sit on CPUs of `S` other than `S[0]` from the acknowledgement scope of
-///   `into_team` until the team is dropped, so each participant is on its own
-///   CPU. `into_team` pins nothing: it returns with the calling thread's mask
-///   unchanged, and a vendor library or a plain thread started there inherits
-///   all of `S` while no token of the team is alive. A token used on another
-///   thread places that thread the same way, inside its own mask.
+/// * The thread that creates the team leads it, and **every participant, the
+///   leader included, is pinned once, when the team is made**: with
+///   [`PoolBuilder::proc_bind`](crate::PoolBuilder::proc_bind) on (Linux), and when
+///   the creating thread's CPU set `S` has a CPU for every participant, the leader
+///   is on `S[0]` and each member on a CPU of its own, until the team is released.
+///   No token, section or scope moves anybody, so an operation that mints a fresh
+///   token makes no affinity call. See *Placement* below for what that costs.
 /// * `broadcast` runs on the reserved members (a `fork` child may broadcast
 ///   too: its members are its own); `can_broadcast` is always true.
 /// * `team` returns the carried (sub)team at once, without acquisition.
@@ -100,7 +77,72 @@ pub(crate) struct Activation {
 ///   members to the pool for the call**: they run the pool's Rayon jobs (the
 ///   library's work) instead of idling, and resume team service when the call
 ///   returns. A lent job that is still running delays the next section until it
-///   finishes.
+///   finishes. A lent member has its own mask meanwhile and is back on its CPU
+///   before it does team work again, whatever the job did to its affinity; if the
+///   system refuses that, the member's share panics instead of running elsewhere.
+///
+/// # Placement
+///
+/// The team owns the placement; a token carries only the budget. To change the
+/// granularity, split the budget for an operation
+/// ([`Exec::fork_sized`](crate::Exec::fork_sized),
+/// [`fork_sized_slots`](crate::Exec::fork_sized_slots)): a group is a run of
+/// consecutive participants on the CPUs they already have, group 0 is led by the
+/// calling thread and the others by their first member, and the next operation may
+/// split differently, at no affinity call.
+///
+/// **While the team lives, the creating thread's affinity mask is one CPU.** What
+/// that thread starts inherits it: a `std::thread`, a thread pool a vendor library
+/// creates on first use, and **a child process** (`std::process::Command`; it sees
+/// one CPU). Start such things before the team, or inside
+/// [`TeamExec::external`](crate::TeamExec::external), which gives the thread its
+/// whole set for one call. A [`Pool`] built there is not affected. Releasing the
+/// team (drop, [`into_pool`](Team::into_pool), or unwinding) gives the thread the
+/// set it had before the team was made.
+///
+/// Therefore
+///
+/// * a `Team` is neither `Send` nor `Sync`: it is made, used and released on one
+///   thread. To lead a team on another thread, move the [`Pool`] there and call
+///   [`Pool::into_team`] on it. A token may cross threads; on a foreign thread it
+///   pins that thread for each section and gives its mask back;
+/// * a thread leads one team with workers at a time: a second `into_team` on it
+///   returns [`Refused::AlreadyLeads`], whether either team is pinned or not, because
+///   the new workers would get the one CPU of this thread;
+/// * teams of several threads are not coordinated: give each thread a CPU set of
+///   its own before it makes its team, or they share CPUs.
+///
+/// A team that is not placed (`ProcBind::Unpinned`, a set with fewer CPUs than
+/// participants, a platform without affinity) leaves every mask as it is; the points
+/// above hold for it too.
+///
+/// **A team of width 1 is allowed next to another one.** It has no worker and pins
+/// nobody, also under [`PoolBuilder::cpus`](crate::PoolBuilder::cpus): its leader
+/// stays where it is, and making or releasing it changes nothing for the other team.
+///
+/// ```
+/// use threadteam::Pool;
+///
+/// let pool = || Pool::builder().threads(2).acquire_timeout(std::time::Duration::from_secs(10)).build();
+/// let team = pool()?.into_team(2).expect("the first team of this thread");
+/// let serial = pool()?.into_team(1).expect("a team of one is allowed");
+/// assert_eq!(serial.size().get(), 1);
+/// if team.size().get() > 1 {
+///     // A second team with workers is not.
+///     assert!(pool()?.into_team(2).is_err());
+/// }
+/// # Ok::<(), threadteam::Error>(())
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn needs_send<T: Send>() {}
+/// needs_send::<threadteam::Team>(); // move the `Pool` instead
+/// ```
+///
+/// ```
+/// fn needs_send<T: Send>() {}
+/// needs_send::<threadteam::Pool>();
+/// ```
 ///
 /// Reserved members wait for work in staged episodes: they spin for the pool's
 /// spin budget ([`PoolBuilder::spin_polls`](crate::PoolBuilder::spin_polls)),
@@ -117,7 +159,7 @@ pub(crate) struct Activation {
 /// (and everything derived from it by `reborrow`) was dropped;
 /// [`try_exec`](Team::try_exec) returns [`Refused::Busy`] instead. Minting a
 /// second token on the thread that still holds one would wait for itself, so
-/// `exec` panics in that case. No thread-local state is used.
+/// `exec` panics in that case.
 ///
 /// A `Team` **owns** its [`Pool`] and has no lifetime: an engine stores a `Team`
 /// (or a plain `Pool` when it wants no team). `Pool` is not `Clone`, no method
@@ -149,13 +191,23 @@ pub(crate) struct Activation {
 /// # Ok::<(), threadteam::Error>(())
 /// ```
 pub struct Team {
-    // Field order matters: the members are released before the pool is dropped.
-    /// The CPU no member takes (`pin::Home`), or `0` when the members are not
-    /// placed, and the placement they are pinned by (the map the team's tokens
-    /// and scopes report). Written by every root scope over the whole budget,
-    /// read by the sections and reborrowed scopes of the team's tokens.
-    /// Holding it pins nothing.
+    // Field order matters: the calling thread has its mask back before the members
+    // are released, and the members are released before the pool is dropped.
+    /// The creating thread's side: the mark that it leads a team and its pin on
+    /// `S[0]`. Makes the `Team` neither `Send` nor `Sync`.
+    leads: crate::pin::Leads,
+    pub(crate) core: TeamCore,
+}
+
+/// The part of a [`Team`] its tokens refer to. It is `Sync`, so tokens and their
+/// children may cross threads while the `Team` itself stays on its own.
+pub(crate) struct TeamCore {
+    /// The CPU the leader is pinned to (`pin::Home`), or `0` when the team is not
+    /// placed, and the placement (the map the team's tokens and scopes report).
+    /// Written once, when the team is made.
     placement: crate::pin::TeamHome,
+    /// The owner the leader's pin is recorded under (`pin::Leads::owner`).
+    owner: crate::pin::Owner,
     reservation: Reservation,
     policy: WaitPolicy,
     gate: Gate,
@@ -171,7 +223,7 @@ pub struct Team {
     pool: Pool,
 }
 
-/// [`Pool::into_team`] could not reserve the members: the pool is handed back.
+/// [`Pool::into_team`] could not make the team: the pool is handed back.
 ///
 /// # Examples
 ///
@@ -193,7 +245,7 @@ pub struct IntoTeamError {
 }
 
 impl IntoTeamError {
-    /// Why the members could not be reserved.
+    /// Why the team could not be made.
     pub fn reason(&self) -> Refused {
         self.reason
     }
@@ -229,11 +281,22 @@ impl Pool {
     /// [`Exec::team`](crate::Exec::team)). Members park after the pool's spin
     /// budget without work ([`PoolBuilder::spin_polls`](crate::PoolBuilder::spin_polls)).
     ///
+    /// The calling thread becomes the leader, and every participant is pinned here,
+    /// once (see [`Team`]'s *Placement*): the caller's mask is one CPU until the
+    /// team is released. A team of width 1 pins nobody.
+    ///
     /// # Errors
     ///
-    /// [`IntoTeamError`] when the members could not all be reserved; it gives
-    /// the pool back with the [`Refused`] reason so the caller falls back to
-    /// plain tokens.
+    /// [`IntoTeamError`] gives the pool back with the [`Refused`] reason. Every thread
+    /// that was pinned is given its own mask back first, as far as the system allows
+    /// it (see [`Refused::PinFailed`]):
+    ///
+    /// * [`Refused::AlreadyLeads`]: this thread leads a live team with workers already,
+    ///   and `width` is above 1 (pinned or not);
+    /// * [`Refused::Unavailable`]: the members could not all be reserved; the caller
+    ///   falls back to plain tokens;
+    /// * [`Refused::PinFailed`]: the system refused to pin a participant, or to give
+    ///   a worker back the mask it had before an earlier reservation.
     ///
     /// # Examples
     ///
@@ -260,6 +323,22 @@ impl Pool {
     /// As [`into_team`](Pool::into_team).
     pub fn into_team_with(self, width: usize, over: WaitOverride) -> Result<Team, IntoTeamError> {
         let width = width.clamp(1, self.width().get());
+        // A team of one has no worker that could inherit the leader's one CPU and
+        // pins nobody, so it may stand next to another team. Any other team is
+        // refused on a leading thread, pinned or not.
+        let leads = if width == 1 {
+            crate::pin::Leads::alone()
+        } else {
+            match crate::pin::Leads::claim() {
+                Some(leads) => leads,
+                None => {
+                    return Err(IntoTeamError {
+                        pool: self,
+                        reason: Refused::AlreadyLeads,
+                    })
+                }
+            }
+        };
         let policy = self.wait_policy().with(over);
         // On drop the members leave at once.
         let release = WaitPolicy::new(Duration::ZERO, false);
@@ -273,48 +352,86 @@ impl Pool {
             };
         let workspace =
             WorkspaceStore::new(self.width().get(), self.topology(), self.workspace_limit());
-        // Nothing is pinned here. The acknowledgement scope below places the
-        // members on `S` minus `S[0]` (`domain_map::Placer`) and records `S[0]` in
-        // `placement`, so the first outermost entry of a token afterwards puts
-        // the leader on that one CPU and holds it there until the token drops
-        // (`pin::home_pin`, `pin::release`), while the calling thread keeps its
-        // own mask between tokens.
         let team = Team {
-            placement: crate::pin::TeamHome::new(),
-            reservation,
-            policy,
-            gate: Gate {
-                owner: Mutex::new(None),
-                free: Condvar::new(),
+            core: TeamCore {
+                placement: crate::pin::TeamHome::new(),
+                owner: leads.owner(),
+                reservation,
+                policy,
+                gate: Gate {
+                    owner: Mutex::new(None),
+                    free: Condvar::new(),
+                },
+                workspace,
+                exclusive_budget: 1,
+                active: OnceLock::new(),
+                pool: self,
             },
-            workspace,
-            exclusive_budget: 1,
-            active: OnceLock::new(),
-            pool: self,
+            leads,
         };
-        if width > 1 {
-            // Every participant acknowledges on its own thread.
-            let mut token = team.exec(width);
-            let _ = token.team(|mut t| t.acknowledge());
+        if width > 1 && !team.place() {
+            return Err(IntoTeamError {
+                pool: team.into_pool(),
+                reason: Refused::PinFailed,
+            });
         }
         // The default cap follows the pool's topology (D9): every domain of
         // it, not the domains of any one token's placement.
-        let topology = team.pool.topology();
+        let topology = team.core.pool.topology();
         let domains: Vec<crate::DomainKey> = (0..topology.domain_count())
             .map(crate::DomainKey::from_index)
             .collect();
-        team.workspace.set_team_width(width);
-        team.workspace
+        team.core.workspace.set_team_width(width);
+        team.core
+            .workspace
             .set_default_limit(default_limit(topology, &domains, width));
         Ok(team)
     }
 }
 
 impl Team {
+    /// Pins every participant, the calling thread included, on its own CPU: the one
+    /// placement of the team's life. Every participant acknowledges on its own
+    /// thread. `false` when a pin failed: every member has tried to undo its pin by
+    /// then (the release keeps one that was refused out of reach, `Awake::release`),
+    /// and releasing the team undoes the leader's.
+    fn place(&self) -> bool {
+        let mut token = self.exec(self.size().get());
+        token
+            .team(|mut team| {
+                use crate::exec::{place, Placing};
+                let placed =
+                    match place(&mut team, Some(&self.core.placement), None, |set, home| {
+                        self.leads.bind(set, home)
+                    }) {
+                        Placing::Off => {
+                            team.acknowledge();
+                            true
+                        }
+                        Placing::Unplaced => true,
+                        Placing::Placed {
+                            leader: true,
+                            members: true,
+                        } => true,
+                        Placing::Placed { .. } => {
+                            // Every member asks for its own mask back, on its own
+                            // thread, before this section returns. Only then may the
+                            // release make the slots claimable, and only those of the
+                            // members that got it (`Awake::release`).
+                            team.unpin_section();
+                            false
+                        }
+                    };
+                // A member may still have the mask of an earlier reservation.
+                placed && !self.core.pool.awake.any_refused(team.ids)
+            })
+            .unwrap_or(false)
+    }
+
     /// The owned pool, borrowed (for `width`, `resident_members`, or plain
     /// tokens next to the team). It cannot be cloned or moved out of a `&Team`.
     pub fn pool(&self) -> &Pool {
-        &self.pool
+        &self.core.pool
     }
 
     /// What the team's workspace retains: entries, bytes and the effective cap.
@@ -325,18 +442,18 @@ impl Team {
     /// from the pool's [`Topology`](crate::Topology) (an unknown cache size
     /// counts as zero).
     pub fn workspace_stats(&self) -> WorkspaceStats {
-        self.workspace.stats()
+        self.core.workspace.stats()
     }
 
     /// Sets the workspace cap. A cap below the retained bytes first frees the
     /// idle entries (all of them: `&mut self` means no reservation is live).
     pub fn set_workspace_limit(&mut self, bytes: usize) {
-        self.workspace.set_limit(bytes);
+        self.core.workspace.set_limit(bytes);
     }
 
     /// Frees every workspace entry and keeps the configured cap.
     pub fn clear_workspace(&mut self) {
-        self.workspace.clear();
+        self.core.workspace.clear();
     }
 
     /// Test support: the OS allocation after `n` more successful ones fails
@@ -344,14 +461,17 @@ impl Team {
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn fail_workspace_alloc_after(&self, n: Option<usize>) {
-        self.workspace.fail_after(n);
+        self.core.workspace.fail_after(n);
     }
 
-    /// Releases the members and gives the pool back.
+    /// Releases the members, gives the calling thread the CPU set it had before the
+    /// team was made, and gives the pool back.
     pub fn into_pool(self) -> Pool {
-        let Team {
+        let Team { leads, core } = self;
+        drop(leads);
+        let TeamCore {
             reservation, pool, ..
-        } = self; // the workspace pages go with the rest
+        } = core; // the workspace pages go with the rest
         drop(reservation);
         pool
     }
@@ -359,12 +479,12 @@ impl Team {
     /// The reserved member slots (tests).
     #[cfg(all(test, feature = "parallel", target_os = "linux"))]
     pub(crate) fn reservation_ids(&self) -> &[usize] {
-        &self.reservation.ids
+        &self.core.reservation.ids
     }
 
     /// Number of participants: the leader plus the reserved members.
     pub fn size(&self) -> NonZeroUsize {
-        NonZeroUsize::new(self.reservation.ids.len() + 1).unwrap_or(NonZeroUsize::MIN)
+        self.core.size()
     }
 
     /// A token of `budget` slots (clamped to `1..=size`) carrying the team's
@@ -394,6 +514,7 @@ impl Team {
         let me = std::thread::current().id();
         crate::probe::hit(crate::probe::Probe::GateLock);
         let mut owner = self
+            .core
             .gate
             .owner
             .lock()
@@ -408,6 +529,7 @@ impl Team {
                 }
                 Some(_) => {
                     owner = self
+                        .core
                         .gate
                         .free
                         .wait(owner)
@@ -417,7 +539,7 @@ impl Team {
         }
         *owner = Some(me);
         drop(owner);
-        self.token(budget)
+        self.core.token(budget)
     }
 
     /// Like [`exec`](Team::exec) without waiting.
@@ -428,6 +550,7 @@ impl Team {
     pub fn try_exec(&self, budget: usize) -> Result<Exec<'_>, Refused> {
         crate::probe::hit(crate::probe::Probe::GateLock);
         let mut owner = self
+            .core
             .gate
             .owner
             .lock()
@@ -438,7 +561,7 @@ impl Team {
         crate::probe::hit(crate::probe::Probe::ThreadId);
         *owner = Some(std::thread::current().id());
         drop(owner);
-        Ok(self.token(budget))
+        Ok(self.core.token(budget))
     }
 
     /// A token of `budget` slots (clamped to `1..=size`, as
@@ -456,9 +579,8 @@ impl Team {
     /// `exec`.
     ///
     /// **Setup is deferred to the first parallel entry.** The leadership work a
-    /// shared token does at mint and drop (the leader pin owner, the
-    /// oversubscription probe of the calling thread, the members' spin
-    /// budget, and releasing the pin) happens here only when the token, a
+    /// shared token does at mint (the oversubscription probe of the calling thread
+    /// and the members' spin budget) happens here only when the token, a
     /// [`reborrow`](Exec::reborrow), a [`limit`](Exec::limit) or a child of it
     /// first enters with two or more participants: a `fork` or `fork_sized`
     /// over two or more tasks, a [`for_ranges`](Exec::for_ranges) split into
@@ -518,17 +640,23 @@ impl Team {
         let budget = budget.clamp(1, self.size().get());
         // No token of this team lives (`&mut self`), so the previous exclusive
         // root's setup, if any, is over.
-        self.exclusive_budget = budget;
-        let _ = self.active.take();
-        let this = &*self;
+        self.core.exclusive_budget = budget;
+        let _ = self.core.active.take();
+        let this = &self.core;
         let auth = TeamAuth {
             // Fixed by the activation (`Exec::activate`); read from it until then.
             over: false,
-            owner: crate::pin::NO_OWNER,
             lazy: Some(this),
             ..this.auth(budget)
         };
-        Exec::from_team(&this.pool, auth, LeaderGuard::Exclusive(this), false)
+        Exec::from_team(&this.pool, auth, LeaderGuard::Exclusive, false)
+    }
+}
+
+impl TeamCore {
+    /// Number of participants.
+    fn size(&self) -> NonZeroUsize {
+        NonZeroUsize::new(self.reservation.ids.len() + 1).unwrap_or(NonZeroUsize::MIN)
     }
 
     /// The root setup of an exclusive token ([`exec_mut`](Team::exec_mut)),
@@ -537,9 +665,8 @@ impl Team {
     pub(crate) fn activation(&self, fresh: impl FnOnce()) -> &Activation {
         self.active.get_or_init(|| {
             fresh();
-            let (owner, over) = self.root_setup(self.exclusive_budget);
+            let over = self.root_setup(self.exclusive_budget);
             Activation {
-                owner,
                 over: AtomicBool::new(over),
             }
         })
@@ -552,40 +679,22 @@ impl Team {
         }
     }
 
-    /// The leadership setup of a root token of `budget` participants: its pin
-    /// owner and whether its root scope is oversubscribed, with the members'
-    /// spin budget set to match.
-    fn root_setup(&self, budget: usize) -> (crate::pin::Owner, bool) {
+    /// The leadership setup of a root token of `budget` participants: whether its
+    /// root scope is oversubscribed, with the members' spin budget set to match.
+    /// It makes no affinity call: the placement is the team's.
+    ///
+    /// The set that decides is the `S` the team was placed in, which the leader's
+    /// placement records, and not the one-CPU mask it runs on (threadteam-rs#33,
+    /// #49). `Exec::team_with` on the minted token repeats this on the thread that
+    /// enters each scope, so a token that travels to a thread with a different CPU
+    /// set is paced by that set.
+    fn root_setup(&self, budget: usize) -> bool {
         let ids = &self.reservation.ids[..budget - 1];
-        // The leader's pin is the token's, not the section's: the first outermost
-        // section or scope of this token pins it (`pin::home_pin`, `pin_scope`) and
-        // records it under `owner`, and dropping the token gives the calling thread
-        // its own set back (`pin::release`). So the leader lands on `S[0]` once and
-        // stays off the CPUs its members hold until the token ends
-        // (threadteam-rs#77). Nothing is pinned here, so a thread that creates a
-        // team keeps its whole set for the vendor code that builds a thread pool
-        // from it (#52).
-        let owner = if self.size().get() > 1 {
-            crate::pin::next_owner()
-        } else {
-            crate::pin::NO_OWNER
-        };
-        // Root-scope entry of the token: one leader at a time (the gate of
-        // `exec`, or the `&mut` borrow of `exec_mut`), so the calling thread's
-        // CPU set decides here whether the scope is oversubscribed. When it is,
-        // the members' waits get the throttled spin budget; otherwise the
-        // pool's. `Exec::team_with` on the minted token repeats this on the
-        // thread that enters each scope, so a token that travels to a thread
-        // with a different CPU set is paced by that set. This setup takes no
-        // pin, so the set it measures is the mask the calling thread has: `S`,
-        // or a narrower mask the caller gave it. `exec` panics when this thread
-        // already holds a token of the team, so the mask is never `{S[0]}` of
-        // another token of the same team.
         let oversubscribed = crate::pin::oversubscribed(budget);
         self.pool
             .awake
             .set_spin_budget(ids, self.pool.awake.spin_budget(oversubscribed));
-        (owner, oversubscribed)
+        oversubscribed
     }
 
     /// The authority of a root token of `budget` (clamped) participants,
@@ -596,13 +705,11 @@ impl Team {
             ids: &self.reservation.ids[..budget - 1],
             policy: self.policy,
             over: false,
-            reserved: self.reservation.ids.len(),
-            // The team's placement, shared: a whole-team scope of this token
-            // may replace it, and every token reads it at dispatch.
+            // Fixed when the team was made; every token reads it at dispatch.
             placement: Some(&self.placement),
             // Read from `placement` while it is set.
             lead_node: crate::pin::NO_NODE,
-            owner: crate::pin::NO_OWNER,
+            owner: self.owner,
             ws: Some(crate::workspace::WsCtx {
                 store: &self.workspace,
                 lead_uid: 0,
@@ -615,21 +722,12 @@ impl Team {
     fn token(&self, budget: usize) -> Exec<'_> {
         let budget = budget.clamp(1, self.size().get());
         // The shared path sets the root up eagerly, at mint.
-        let (owner, over) = self.root_setup(budget);
+        let over = self.root_setup(budget);
         let auth = TeamAuth {
             over,
-            owner,
             ..self.auth(budget)
         };
-        Exec::from_team(
-            &self.pool,
-            auth,
-            LeaderGuard::Shared {
-                gate: &self.gate,
-                owner,
-            },
-            true,
-        )
+        Exec::from_team(&self.pool, auth, LeaderGuard::Shared(&self.gate), true)
     }
 }
 

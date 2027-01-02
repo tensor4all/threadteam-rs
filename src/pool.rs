@@ -361,7 +361,10 @@ impl Drop for Pool {
                 while self.awake.resident() > 0 {
                     nap.poll();
                 }
-                cache::put(workers);
+                // A thread whose own mask the system refused is not reused.
+                if !self.awake.any_owed() {
+                    cache::put(workers);
+                }
             }
         }
     }
@@ -805,14 +808,15 @@ impl PoolBuilder {
     /// runs on the lowest CPU of the set its mask holds, its participant place
     /// names that CPU's node and domain, and its own mask is back when the
     /// region ends, on return and on unwind. This covers the inline entries of
-    /// a plain token (`fork`, `for_ranges`, `broadcast`, `external`, `team`).
-    /// A [`Team`](crate::Team) token of one participant resolves the same way:
-    /// when the team's last whole-team scope placed its members, the token
-    /// reports that placement's first participant (a CPU of the set, which the
-    /// leader already holds); a team that placed nobody (a team of one) is
-    /// placed like a plain token, and its inline entries and scopes pin and
-    /// restore the caller identically. A leader whose mask holds none of the
-    /// set's CPUs, or is already one CPU, is not pinned.
+    /// a plain token (`fork`, `for_ranges`, `broadcast`, `external`, `team`). A
+    /// caller whose mask holds none of the set's CPUs, or is already one CPU, is
+    /// not pinned.
+    ///
+    /// The entries of a [`Team`](crate::Team)'s token pin nobody. A one-slot token
+    /// of a team that was placed runs on, and reports, the CPU of the set that the
+    /// team gave its leader. **A `Team` of width 1 is not placed on the set**: it
+    /// has no worker, its leader stays where the caller put it, and its token
+    /// reports no place.
     ///
     /// # Errors
     ///
@@ -968,6 +972,10 @@ impl PoolBuilder {
     /// # Ok::<(), threadteam::Error>(())
     /// ```
     pub fn build(self) -> Result<Pool, Error> {
+        crate::pin::on_callers_set(move || self.build_here())
+    }
+
+    fn build_here(self) -> Result<Pool, Error> {
         if self.threads == Some(0) {
             return Err(Error::ZeroThreads);
         }

@@ -6,6 +6,8 @@
 //! submission hands out its `Thread` handle, so that the job can wake it.
 
 #[cfg(feature = "parallel")]
+use crate::error::Refused;
+#[cfg(feature = "parallel")]
 use crate::park::Latch;
 use crate::pool::Pool;
 #[cfg(feature = "parallel")]
@@ -27,23 +29,83 @@ pub(crate) fn in_pool(_pool: &Pool) -> bool {
     false
 }
 
-/// Restores the calling thread's own affinity mask when it is a reserved,
-/// pinned member of `pool`.
+/// Gives the calling thread its own affinity mask while the returned guard
+/// lives, when it is a reserved, pinned member of `pool`.
 ///
 /// A participant can be the thread that runs work which is not its team's: the
 /// member that leads a `fork` child and calls
 /// [`Exec::external`](crate::Exec::external), or a token used from inside a
 /// share. Such a thread must not keep the team's single-CPU placement while it
-/// serves that work, and only it may change its own affinity, so it restores
-/// the mask it saved before pinning (see `pin::SavedMask`). A no-op when the
-/// calling thread is not a worker of `pool` or is not pinned; the member
-/// re-pins at the next pin section.
+/// serves that work, and it must have it again before it goes on with its share,
+/// on return and on unwind (threadteam-rs#154). Only the thread itself changes
+/// its affinity (see `pin::SavedMask`). Nothing happens when the calling thread
+/// is not a worker of `pool` or is not pinned.
 #[cfg(feature = "parallel")]
-pub(crate) fn unpin_worker(pool: &Pool) {
-    if let Some(worker) = pool.inner().current_thread_index() {
-        pool.awake.unpin_member(worker);
+pub(crate) fn unpin_worker(pool: &Pool) -> UnpinnedWorker<'_> {
+    let worker = pool.inner().current_thread_index();
+    UnpinnedWorker {
+        awake: &pool.awake,
+        worker: worker.filter(|&id| pool.awake.lend_member(id)),
+        _thread_bound: core::marker::PhantomData,
     }
 }
+
+/// A pinned member that runs foreign work on its own mask; dropping it pins the
+/// member again ([`unpin_worker`]).
+#[cfg(feature = "parallel")]
+pub(crate) struct UnpinnedWorker<'a> {
+    awake: &'a crate::awake::Awake,
+    worker: Option<usize>,
+    _thread_bound: core::marker::PhantomData<*const ()>,
+}
+
+#[cfg(feature = "parallel")]
+impl UnpinnedWorker<'_> {
+    /// Ends the foreign work: the member is on its CPU when this returns.
+    ///
+    /// # Panics
+    ///
+    /// When the system refuses to put it there, so that it does not go on with its
+    /// share somewhere else.
+    pub(crate) fn repin(mut self) {
+        if let Some(id) = self.worker.take() {
+            let back = self.awake.rebind_in_share(id);
+            assert!(back, "{}", crate::pin::REBIND_REFUSED);
+        }
+    }
+}
+
+#[cfg(feature = "parallel")]
+impl Drop for UnpinnedWorker<'_> {
+    fn drop(&mut self) {
+        // Unwinding, so a refusal cannot panic here. The share may catch the panic
+        // and go on; the refusal marks it, and it fails at its end. The return is
+        // tried again before the next team entry of the share ([`settle_worker`])
+        // and before the member's next section (`awake::member_loop`).
+        if let Some(id) = self.worker {
+            let _ = self.awake.rebind_in_share(id);
+        }
+    }
+}
+
+/// Puts the calling thread back on its CPU before it leads team work, when it is a
+/// member of `pool` whose share strayed: it ran foreign work, could not return, and
+/// went on after catching the panic.
+///
+/// # Panics
+///
+/// When the system still refuses.
+#[cfg(feature = "parallel")]
+pub(crate) fn settle_worker(pool: &Pool) {
+    let worker = pool.inner().current_thread_index();
+    if let Some(id) = worker.filter(|&id| pool.awake.has_strayed(id)) {
+        let back = pool.awake.resume_member(id);
+        assert!(back, "{}", crate::pin::REBIND_REFUSED);
+    }
+}
+
+#[cfg(not(feature = "parallel"))]
+pub(crate) fn settle_worker(_pool: &Pool) {}
 
 /// Runs `task(0..tasks)` concurrently on `pool` and waits for all of them.
 ///
@@ -53,17 +115,30 @@ pub(crate) fn unpin_worker(pool: &Pool) {
 /// reached on a worker of `pool`, so it never touches the global registry.
 #[cfg(feature = "parallel")]
 pub(crate) fn run_tasks<F: Fn(usize) + Sync>(pool: &Pool, tasks: usize, track: &Track, task: F) {
-    enter(pool, track, || join_tree(0, tasks, &task));
+    enter(pool, track, || join_tree(pool, 0, tasks, &task));
+}
+
+/// Marks the calling worker of `pool` as having pool work on its stack
+/// (`Awake::working`) until the guard drops.
+#[cfg(feature = "parallel")]
+fn working(pool: &Pool) -> Option<impl Drop + '_> {
+    let worker = pool.inner().current_thread_index();
+    worker.map(|id| pool.awake.working(id))
 }
 
 /// Runs `task(lo..hi)` as a balanced join tree. Must run on a pool worker.
 #[cfg(feature = "parallel")]
-fn join_tree<F: Fn(usize) + Sync>(lo: usize, hi: usize, task: &F) {
+fn join_tree<F: Fn(usize) + Sync>(pool: &Pool, lo: usize, hi: usize, task: &F) {
+    // Here and not only in `enter`: another worker may have stolen this half.
+    let _working = working(pool);
     if hi - lo == 1 {
         task(lo);
     } else {
         let mid = lo + (hi - lo) / 2;
-        rayon::join(|| join_tree(lo, mid, task), || join_tree(mid, hi, task));
+        rayon::join(
+            || join_tree(pool, lo, mid, task),
+            || join_tree(pool, mid, hi, task),
+        );
     }
 }
 
@@ -85,6 +160,10 @@ pub(crate) fn run_tasks<F: Fn(usize) + Sync>(_pool: &Pool, tasks: usize, _track:
 /// The last two leave the calling thread and count one entry on `track`.
 #[cfg(feature = "parallel")]
 pub(crate) fn enter<R: Send>(pool: &Pool, track: &Track, f: impl FnOnce() -> R + Send) -> R {
+    let f = || {
+        let _working = working(pool);
+        f()
+    };
     if in_pool(pool) {
         f()
     } else if rayon::current_thread_index().is_some() {
@@ -210,8 +289,12 @@ impl Drop for AbortOnUnwind {
 
 /// Runs `f(i)` for every worker index `i < budget` at once.
 ///
-/// The caller must already have passed `Exec::refusal` (in particular, it is
+/// The caller must already have passed `Exec::ineligible` (in particular, it is
 /// not a worker of `pool`).
+///
+/// [`Refused::Unavailable`] when a worker is kept out because the system refuses it its
+/// own mask. The broadcast is announced before that check, so a restore that fails is
+/// either seen by the check, and nothing runs, or fails under an announced broadcast.
 ///
 /// Unlike [`enter`] / [`submit_wait`], `broadcast` intentionally keeps Rayon's
 /// own stealing wait (`ThreadPool::broadcast`), so the #89 non-stealing wait
@@ -219,8 +302,29 @@ impl Drop for AbortOnUnwind {
 /// own pool's jobs on its stack while it waits, and the foreign-pool
 /// precondition on [`Exec`](crate::Exec)'s `# Placement` applies here as well
 /// (https://github.com/tensor4all/threadteam-rs/issues/90).
+///
+/// A worker that another team holds passes `Exec::refusal`, and its restore can fail at
+/// the end of that reservation, after the check: with this broadcast queued, or about to
+/// be (Rayon has no way to queue it only if no worker is missing). It then runs its
+/// share on the mask it has (`awake::member_loop`, `OWED`): Rayon cannot take the job
+/// back, and the others may be in `f`, waiting for it. Nor do the participants meet
+/// before `f` so that the call could still be refused: one that waits there is kept from
+/// its team, or from the plain work of a leader, that the missing worker waits for.
 #[cfg(feature = "parallel")]
-pub(crate) fn broadcast(pool: &Pool, track: &Track, budget: usize, f: impl Fn(usize) + Sync) {
+pub(crate) fn broadcast(
+    pool: &Pool,
+    track: &Track,
+    budget: usize,
+    f: impl Fn(usize) + Sync,
+) -> Result<(), Refused> {
+    let _under_way = pool.awake.broadcasting();
+    #[cfg(test)]
+    pool.awake.meet(11, 12, 13);
+    if !pool.awake.all_have_their_masks() {
+        return Err(Refused::Unavailable);
+    }
+    #[cfg(test)]
+    pool.awake.meet(21, 22, 23);
     // No gate is needed: rayon pushes the per-worker jobs of one broadcast
     // under a single lock, so every worker sees concurrent broadcasts in the
     // same order and two of them cannot each hold part of the workers. A gate
@@ -230,8 +334,10 @@ pub(crate) fn broadcast(pool: &Pool, track: &Track, budget: usize, f: impl Fn(us
     pool.inner().broadcast(|ctx| {
         let i = ctx.index();
         if i < budget {
+            let _working = working(pool);
             let _live = track.task();
             f(i);
         }
     });
+    Ok(())
 }

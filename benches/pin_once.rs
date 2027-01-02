@@ -8,6 +8,7 @@
 //! taskset -c 0-3 cargo bench --bench pin_once -- split 4       # budget layouts
 //! taskset -c 0-3 cargo bench --bench pin_once -- gemm 4 0 2048 # threads, gap ms, largest n
 //! taskset -c 0-7 cargo bench --bench pin_once -- open 8 20     # threads, gap ms: a scope that widens
+//! taskset -c 0-7 cargo bench --bench pin_once -- external 8   # a call into a foreign library
 //! strace -f -c -e trace=sched_setaffinity <bench binary> count 4 new 1000
 //! ```
 
@@ -290,6 +291,29 @@ fn open(threads: usize, gap: Duration) {
     );
 }
 
+/// A call into a foreign library with a fresh token each, the library doing nothing:
+/// `Exec::external` lends the members to the pool, `TeamExec::external` only widens
+/// the leader. Alone, and followed by a section of the team.
+fn external(threads: usize) {
+    let team = team(threads);
+    let lend = || team.exec(threads).external(|n| drop(black_box(n)));
+    let widen = || {
+        team.exec(threads)
+            .team(|mut scope| scope.external(|| drop(black_box(0))))
+            .unwrap()
+    };
+    row("external_only", threads, time(lend));
+    row(
+        "external_then_fork",
+        threads,
+        time(|| {
+            lend();
+            fork(team.exec(threads), threads);
+        }),
+    );
+    row("team_external_only", threads, time(widen));
+}
+
 fn main() {
     let args: Vec<String> = std::env::args()
         .skip(1)
@@ -305,6 +329,7 @@ fn main() {
             Duration::from_millis(num(2, 0) as u64),
             num(3, 2048),
         ),
+        Some("external") => external(threads),
         Some("open") => open(threads, Duration::from_millis(num(2, 20) as u64)),
         Some("count") => count(threads, args.get(2).map_or("new", |s| s), num(3, 1000)),
         None => {

@@ -141,8 +141,8 @@ use threadteam::WakeGen;
 
 /// One pre-wake, no section: each of two members that decided to park on its own
 /// slot leaves its park, wherever the pre-wake falls in the handshake. Without
-/// the wake in `WakeGen::advance`, or with the generation left out of the
-/// member's condition, this deadlocks.
+/// the wake in `WakeGen::advance`, or with the wake before the generation
+/// changes, this deadlocks.
 #[test]
 fn a_pre_wake_ends_the_park_of_every_member() {
     model(|| {

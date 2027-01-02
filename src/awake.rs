@@ -38,7 +38,7 @@
 
 use crate::cost::{DispatchCosts, DispatchKind, WidthCosts};
 use crate::error::{CalibrationError, Refused};
-use crate::park::Parker;
+use crate::park::{Parker, WakeGen};
 use crate::policy::WaitPolicy;
 use core::num::NonZeroUsize;
 use core::sync::atomic::{
@@ -234,8 +234,12 @@ struct Slot {
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
     saved: crate::pin::SavedMask,
     /// Where this member sleeps once its spin and yields are spent; woken by
-    /// the leader after it changed `gen`, `state` or `lent` of this slot.
+    /// the leader after it changed `gen`, `state`, `lent` or `wake_gen` of this
+    /// slot.
     park: Parker,
+    /// Advanced by a leader that opens a team scope while members sleep
+    /// ([`Awake::pre_wake`]): the member wakes and spins, with nothing to run yet.
+    wake_gen: WakeGen,
 }
 
 impl Slot {
@@ -253,12 +257,14 @@ impl Slot {
             working: AtomicUsize::new(0),
             saved: crate::pin::SavedMask::new(),
             park: Parker::new(),
+            wake_gen: WakeGen::new(),
         }
     }
 }
 
 /// The member slots of a pool, and beside their address (which every publish
-/// reads) the word that keeps a narrow section from reading anything else.
+/// reads) the words that keep a narrow section, and the opening of a team scope
+/// with nobody asleep, from reading anything else.
 #[repr(C)]
 struct Slots {
     slots: Box<[Slot]>,
@@ -267,6 +273,9 @@ struct Slots {
     /// once installed, the calibrated one. A pricing hint read with Relaxed
     /// ordering: the fan-out table stays the authority above it.
     two_level_from: AtomicUsize,
+    /// Members of this pool asleep in their parkers: a hint for
+    /// [`Awake::pre_wake`] (Relaxed), written only around a sleep.
+    asleep: AtomicUsize,
 }
 
 impl core::ops::Deref for Slots {
@@ -396,6 +405,7 @@ impl Awake {
             slots: Slots {
                 slots: (0..width).map(|_| Slot::new()).collect(),
                 two_level_from: AtomicUsize::new(two_level_from(&fanout)),
+                asleep: AtomicUsize::new(0),
             },
             waits: Waits {
                 sync: Parker::new(),
@@ -929,6 +939,42 @@ impl Awake {
         }
     }
 
+    /// Wakes the reserved members `ids` if one of them sleeps, and returns without
+    /// waiting for them: the opening of a team scope. Each starts a new wait
+    /// episode, so the wake-ups overlap the leader's work before its first
+    /// sections instead of adding up, one section after another, in the sections
+    /// that first use each member (threadteam-rs#154).
+    ///
+    /// No section is published and nobody is joined. With no member of the pool
+    /// asleep it is one relaxed load. When others sleep but none of `ids`, it reads
+    /// their parkers and writes nothing, so a narrow scope beside sleeping members
+    /// does not disturb its own spinning ones. A member that goes to sleep right
+    /// after these reads is woken by its next section, as without a pre-wake.
+    pub(crate) fn pre_wake(&self, ids: &[usize]) {
+        if self.slots.asleep.load(Ordering::Relaxed) == 0
+            || !ids.iter().any(|&id| self.slots[id].park.parked_hint())
+        {
+            return;
+        }
+        // All of them: the others are likely at the end of their spin.
+        for &id in ids {
+            let s = &self.slots[id];
+            s.wake_gen.advance(&s.park);
+        }
+    }
+
+    /// Pre-wakes of member slot `id` so far (tests).
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) fn pre_wakes(&self, id: usize) -> usize {
+        self.slots[id].wake_gen.current()
+    }
+
+    /// Whether the member of slot `id` is in its parker now (tests).
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) fn is_parked(&self, id: usize) -> bool {
+        self.slots[id].park.parked_hint()
+    }
+
     /// Publishes `section` to its targets (position `p` gets argument `p + 1`).
     ///
     /// The caller leads every target (its slot is `RESERVED` for the caller)
@@ -1247,6 +1293,8 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
     // the member leaves for Rayon instead of sleeping).
     let mut idle_since: Option<(Instant, Waiter)> = None;
     let mut waiter: Option<Waiter> = None;
+    // The slot's pre-wake generation when that episode began.
+    let mut wake_seen = 0;
     // A wait in a state the loop is leaving (no waker: it naps).
     let mut transient: Option<Nap> = None;
     let mut was_lent = false;
@@ -1336,12 +1384,15 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
                 let g = slot.gen.load(Ordering::Acquire);
                 if g == seen {
                     let w = waiter.get_or_insert_with(|| {
+                        wake_seen = slot.wake_gen.current();
                         Waiter::new(throttle(slot.spin_budget.load(Ordering::Relaxed)))
                     });
                     if w.step() == Step::Sleep {
                         aw.waits.member_parks.fetch_add(1, Ordering::Relaxed);
                         trace!(aw, Some(id), ParkEnter);
-                        park_member(slot, seen);
+                        aw.slots.asleep.fetch_add(1, Ordering::Relaxed);
+                        park_member(slot, seen, wake_seen);
+                        aw.slots.asleep.fetch_sub(1, Ordering::Relaxed);
                         trace!(aw, Some(id), ParkExit);
                         waiter = None;
                     }
@@ -1447,14 +1498,16 @@ fn member_loop(aw: &Awake, id: usize, mut seen: usize, epoch: usize) {
     }
 }
 
-/// Sleeps (still reserved) until a section is published, the reservation ends
-/// or the thread is lent. The handshake lives in [`Parker`].
+/// Sleeps (still reserved) until a section is published, the reservation ends,
+/// the thread is lent, or a leader pre-woke the slot since the wait episode began
+/// (`wake_seen`). The handshake lives in [`Parker`].
 #[cfg(feature = "parallel")]
-fn park_member(slot: &Slot, seen: usize) {
+fn park_member(slot: &Slot, seen: usize, wake_seen: usize) {
     slot.park.park_while(|| {
         slot.gen.load(Ordering::SeqCst) == seen
             && slot.state.load(Ordering::SeqCst) == RESERVED
             && !slot.lent.load(Ordering::SeqCst)
+            && slot.wake_gen.current() == wake_seen
     });
 }
 

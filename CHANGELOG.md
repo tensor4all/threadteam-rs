@@ -33,6 +33,10 @@ All notable changes to `threadteam` are recorded here. The format follows
   mask is back.
 - **A whole-team scope no longer places the team again**, and an `Exec::proc_bind` clause on a `Team`'s token moves
   nobody. Change the granularity by splitting the budget.
+- **`Exec::team` on a `Team`'s token wakes the token's sleeping members without waiting for them (#154).** The pin
+  section of a whole-team scope woke them before. Without either, the narrow first sections of a blocked factorization
+  after a pause woke them one section after another. It makes no affinity call and publishes no section; with nobody
+  asleep it is one atomic load. An oversubscribed scope wakes nobody.
 
 ### Fixed
 

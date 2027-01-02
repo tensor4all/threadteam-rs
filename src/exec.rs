@@ -1702,6 +1702,14 @@ impl<'p> Exec<'p> {
                     }
                 }
             }
+            // Members that went to sleep since the last call wake while this thread
+            // opens the scope and works towards its first sections. Not in an
+            // oversubscribed scope: its members sleep again after a few polls, and
+            // until then they take CPU from the participants. After the spin budget
+            // above, which the woken members read.
+            if let Some(awake) = team.awake.filter(|_| !team.over) {
+                awake.pre_wake(team.ids);
+            }
             // No scope of a team token places anybody: the participants are where
             // the `Team` put them when it was made, and the scope reports that
             // placement (threadteam-rs#154).

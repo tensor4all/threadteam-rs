@@ -153,6 +153,49 @@ impl Parker {
     }
 }
 
+/// The pre-wake of one parked member: a generation that means "a section is
+/// likely soon", and no work.
+///
+/// A leader that opens a team scope advances it ([`advance`](Self::advance))
+/// and does not wait. The member remembers the value its wait episode began
+/// with, and its park ends once the value differs: it then starts a new episode
+/// (spin, yields, sleep), so that the scope's sections find it awake. A
+/// pre-wake that comes while the member still spins makes its next park
+/// return at once, which also gives it a new episode.
+///
+/// Nothing depends on a pre-wake for correctness: a member that misses one is
+/// woken by the publication of its next section, through the same [`Parker`].
+#[doc(hidden)]
+pub struct WakeGen(AtomicUsize);
+
+impl Default for WakeGen {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WakeGen {
+    /// No pre-wake yet.
+    pub fn new() -> Self {
+        WakeGen(AtomicUsize::new(0))
+    }
+
+    /// Leader: ends the park of the member that sleeps on `parker`, without
+    /// waiting for it.
+    pub fn advance(&self, parker: &Parker) {
+        // SeqCst: the state change of the `Parker` protocol (rule 2).
+        self.0.fetch_add(1, Ordering::SeqCst);
+        parker.wake();
+    }
+
+    /// Member: the generation now. Read when a wait episode begins, and again
+    /// under the parker's lock as part of the condition it sleeps on.
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    pub fn current(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Staged waits (`docs/design/waiting.md`): libgomp's waits. A bounded spin of
 // polls, a few yields, then a sleep on a `Parker`. The join and the barrier of

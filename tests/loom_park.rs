@@ -134,6 +134,105 @@ fn a_wake_of_one_slot_leaves_the_other_asleep_until_its_own_change() {
 }
 
 // ---------------------------------------------------------------------------
+// The pre-wake of a team scope's opening (`Awake::pre_wake`, threadteam-rs#154),
+// on the real `WakeGen`.
+
+use threadteam::WakeGen;
+
+/// One pre-wake, no section: each of two members that decided to park on its own
+/// slot leaves its park, wherever the pre-wake falls in the handshake. Without
+/// the wake in `WakeGen::advance`, or with the generation left out of the
+/// member's condition, this deadlocks.
+#[test]
+fn a_pre_wake_ends_the_park_of_every_member() {
+    model(|| {
+        let slots: [Arc<(WakeGen, Parker)>; 2] =
+            std::array::from_fn(|_| Arc::new((WakeGen::new(), Parker::new())));
+        let ms = slots.clone().map(|slot| {
+            // The episode began before the scope opened.
+            let wake_seen = slot.0.current();
+            thread::spawn(move || {
+                slot.1.park_while(|| slot.0.current() == wake_seen);
+                assert_eq!(slot.0.current(), 1);
+            })
+        });
+        for slot in &slots {
+            slot.0.advance(&slot.1);
+        }
+        for m in ms {
+            m.join().unwrap();
+        }
+    });
+}
+
+/// A pre-wake, then the section it announces: the member runs the section exactly
+/// once, whether the pre-wake finds it asleep, entering its park or before its
+/// episode, and whether it is back asleep when the section comes. The member is
+/// the loop of `member_loop` with an empty spin: an episode reads the pre-wake
+/// generation, looks for a section, and parks.
+#[test]
+fn a_section_after_a_pre_wake_is_not_lost() {
+    model(|| {
+        let gen = Arc::new(AtomicUsize::new(0));
+        let wake = Arc::new(WakeGen::new());
+        let parker = Arc::new(Parker::new());
+        let data = Arc::new(AtomicUsize::new(0));
+        let m = {
+            let (gen, wake, parker, data) =
+                (gen.clone(), wake.clone(), parker.clone(), data.clone());
+            thread::spawn(move || {
+                let mut parks = 0;
+                loop {
+                    let wake_seen = wake.current();
+                    if gen.load(Ordering::Acquire) != 0 {
+                        break;
+                    }
+                    parks += 1;
+                    parker.park_while(|| {
+                        gen.load(Ordering::SeqCst) == 0 && wake.current() == wake_seen
+                    });
+                }
+                // One pre-wake ends at most one park; the section ends the last.
+                assert!(parks <= 2);
+                assert_eq!(data.load(Ordering::Relaxed), 7);
+            })
+        };
+        // `Awake::pre_wake`, then `Awake::publish_to`.
+        wake.advance(&parker);
+        data.store(7, Ordering::Relaxed);
+        gen.fetch_add(1, Ordering::SeqCst);
+        parker.wake();
+        m.join().unwrap();
+    });
+}
+
+/// A pre-wake races with the end of the reservation (the scope's token is dropped
+/// right after the scope opened): the member leaves, whichever it sees first.
+#[test]
+fn a_release_after_a_pre_wake_is_not_lost() {
+    model(|| {
+        let state = Arc::new(AtomicUsize::new(RESERVED));
+        let wake = Arc::new(WakeGen::new());
+        let parker = Arc::new(Parker::new());
+        let m = {
+            let (state, wake, parker) = (state.clone(), wake.clone(), parker.clone());
+            thread::spawn(move || {
+                while state.load(Ordering::Acquire) == RESERVED {
+                    let wake_seen = wake.current();
+                    parker.park_while(|| {
+                        state.load(Ordering::SeqCst) == RESERVED && wake.current() == wake_seen
+                    });
+                }
+            })
+        };
+        wake.advance(&parker);
+        state.store(IDLE, Ordering::SeqCst);
+        parker.wake();
+        m.join().unwrap();
+    });
+}
+
+// ---------------------------------------------------------------------------
 // The staged waits of a section (`docs/design/waiting.md`): the exact
 // `Completion` and `Barrier` code, with a zero spin budget so every waiter goes
 // straight to sleep on the shared parker.

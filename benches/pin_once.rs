@@ -7,6 +7,7 @@
 //! taskset -c 0-3 cargo bench --bench pin_once -- entry 4       # empty sections
 //! taskset -c 0-3 cargo bench --bench pin_once -- split 4       # budget layouts
 //! taskset -c 0-3 cargo bench --bench pin_once -- gemm 4 0 2048 # threads, gap ms, largest n
+//! taskset -c 0-7 cargo bench --bench pin_once -- open 8 20     # threads, gap ms: a scope that widens
 //! strace -f -c -e trace=sched_setaffinity <bench binary> count 4 new 1000
 //! ```
 
@@ -248,6 +249,47 @@ fn gemm(threads: usize, gap: Duration, largest: usize) {
     }
 }
 
+/// A scope after a `gap` of sleep whose sections widen (2, 4, .. `threads`
+/// participants, about 20 us of work each, 10 us by the leader before each): the
+/// opening of a blocked factorization on members that may have gone to sleep.
+fn open(threads: usize, gap: Duration) {
+    fn work(us: u64) {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_micros(us) {
+            std::hint::spin_loop();
+        }
+    }
+    let team = team(threads);
+    let once = || {
+        if !gap.is_zero() {
+            std::thread::sleep(gap);
+        }
+        let t = Instant::now();
+        team.exec(threads)
+            .team(|mut scope| {
+                let mut width = 2;
+                while width <= threads {
+                    work(10);
+                    scope
+                        .reborrow()
+                        .split(&[width], |_, child| child.run(|_, _| work(20)))
+                        .unwrap();
+                    width *= 2;
+                }
+            })
+            .unwrap();
+        t.elapsed().as_nanos() as f64
+    };
+    for _ in 0..20 {
+        once();
+    }
+    row(
+        &format!("open_gap{}ms", gap.as_millis()),
+        threads,
+        quantiles((0..401).map(|_| once()).collect()),
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args()
         .skip(1)
@@ -263,6 +305,7 @@ fn main() {
             Duration::from_millis(num(2, 0) as u64),
             num(3, 2048),
         ),
+        Some("open") => open(threads, Duration::from_millis(num(2, 20) as u64)),
         Some("count") => count(threads, args.get(2).map_or("new", |s| s), num(3, 1000)),
         None => {
             entry(threads);

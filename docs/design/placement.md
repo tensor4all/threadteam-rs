@@ -595,7 +595,7 @@ calls are placement, not leadership, and work as on a shared token.
 **Parking.** A reserved member that finds no new section within its staged
 wait (spin budget, a few yields; [`waiting.md`](waiting.md)) parks and stays
 reserved. Each member slot has its own `Parker`, and a leader wakes only
-the slots it changed (a publish, a release, a lend); the joins and barriers
+the slots it changed (a publish, a release, a lend, a pre-wake); the joins and barriers
 sleep on one pool-wide `Parker`. The protocol of every `Parker`:
 
 * A sleeper raises `parked` (acquire-release increment), takes the lock,
@@ -613,12 +613,39 @@ sleep on one pool-wide `Parker`. The protocol of every `Parker`:
   Spurious wake-ups loop. Which parker each wait uses, and when it sleeps, is
   in [`waiting.md`](waiting.md).
 
+**Pre-wake.** `Exec::team` on a team token wakes the token's members when one of
+them sleeps, and does not wait for them (`Awake::pre_wake`). Until the next release
+the pin section of a whole-team scope did this by the way: it woke all members at
+once. With the placement made once per `Team` there is no such section, and a caller
+whose first sections are narrow (a blocked QR) then woke its members a few at a time,
+section after section, each paying a wake latency (+4.7 to 5.5 % on QR 256 at 8 and 16
+threads after a gap of 20 ms, evo2).
+
+* The leader advances the `wake_gen` of each of its members' slots and wakes its
+  parker. No section is published, nobody is joined, and no affinity call is made. The
+  wakes overlap the leader's work before its first sections.
+* A member notes `wake_gen` when a wait episode begins, and its park ends once the
+  value differs. It then begins a new episode: spin, yields, sleep. So a member that the
+  scope never uses spins one episode, as it did after the pin section.
+* Nothing depends on it for correctness. A member that falls asleep just after the
+  leader looked is woken by its next section.
+* With no member of the pool asleep it costs one relaxed load (`Slots::asleep`, on the
+  line every publish reads). When only members outside the token sleep, the leader reads
+  its own members' parkers and writes nothing, so a narrow token beside sleeping members
+  does not disturb its spinning ones.
+* An oversubscribed scope wakes nobody: its members would sleep again after 100 polls,
+  and take CPU from the participants until then.
+* `fork`, `for_ranges` and `broadcast` outside a team scope do not pre-wake: they publish
+  to all the members they use at once.
+
 The handshake is the small `Parker` type in `src/park.rs`, built on a `sync`
 shim (`std`, or `loom` under `--cfg loom`), and checked three ways:
 
 * **Model check.** `tests/loom_park.rs` runs the real `Parker` under `loom` with
   one leader and two members: a published section, a released reservation, a
-  member that parks twice, and per-slot parkers; and the exact join and barrier
+  member that parks twice, and per-slot parkers; the pre-wake (`WakeGen`) against
+  members entering their park, against the section it announces and against a release;
+  and the exact join and barrier
   code (`Completion`, `Barrier`): a leader asleep in a join, consecutive
   barrier rounds, and a cancellation waking a sleeper. It also runs the
   submission `Latch` (`sched::submit_wait`) with one setter and one waiter: a

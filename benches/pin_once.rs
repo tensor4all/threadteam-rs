@@ -296,10 +296,10 @@ fn open(threads: usize, gap: Duration) {
 /// the leader. Alone, and followed by a section of the team.
 fn external(threads: usize) {
     let team = team(threads);
-    let lend = || team.exec(threads).external(|n| drop(black_box(n)));
+    let lend = || team.exec(threads).external(|n| black_box(n).get());
     let widen = || {
         team.exec(threads)
-            .team(|mut scope| scope.external(|| drop(black_box(0))))
+            .team(|mut scope| scope.external(|| black_box(0)))
             .unwrap()
     };
     row("external_only", threads, time(lend));

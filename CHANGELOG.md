@@ -37,7 +37,7 @@ All notable changes to `threadteam` are recorded here. The format follows
   section of a whole-team scope woke them before. Without either, the narrow first sections of a blocked factorization
   after a pause woke them one section after another. It makes no affinity call and publishes no section; with nobody
   asleep it is one atomic load. An oversubscribed scope wakes nobody.
-- **`Exec::external` on a `Team`'s token costs up to 0.7 us more per call, and `TeamExec::external` 4 to 5 us less
+- **`Exec::external` on a `Team`'s token costs below 1 us more per call, and `TeamExec::external` 4 to 5 us less
   (#154).** Each member lent by `Exec::external` takes its own mask for the call and its CPU again after it. Medians with
   an empty callback and a fresh token per call (`benches/pin_once.rs -- external`, Ryzen AI 9 HX 470):
   `Exec::external` 2.48 -> 2.70 us at 4 threads (within the noise) and 1.97 -> 2.66 us at 8; a team scope with one

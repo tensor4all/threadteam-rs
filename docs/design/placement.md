@@ -594,21 +594,31 @@ calls are placement, not leadership, and work as on a shared token.
 
 **Parking.** A reserved member that finds no new section within its staged
 wait (spin budget, a few yields; [`waiting.md`](waiting.md)) parks and stays
-reserved. Each member slot has its own `Parker`, and a leader wakes only
+reserved. Each member slot has its own `SlotParker`, and a leader wakes only
 the slots it changed (a publish, a release, a lend, a pre-wake); the joins and barriers
-sleep on one pool-wide `Parker`. The protocol of every `Parker`:
+sleep on one pool-wide `Parker`. The protocol of both:
 
-* A sleeper raises `parked` (acquire-release increment), takes the lock,
-  re-checks the state it waits on and waits only while it is unchanged; it
-  lowers `parked` when it leaves.
+* A sleeper raises `parked` (acquire-release increment), re-checks the state it
+  waits on and sleeps only while it is unchanged; it lowers `parked` when it
+  leaves.
 * A waker changes the state (SeqCst), then reads `parked` with an
-  acquire-release `fetch_add(0)`. If it is nonzero, it takes and drops the lock
-  and calls `notify_all`. Either the sleeper sees the changed state after
-  raising `parked`, or the waker sees `parked` (both are read-modify-writes of
-  one atomic, so the argument needs only its modification order and release
-  sequences, not a total order of SeqCst accesses, which `loom` does not
-  model); and because the waker takes the lock before notifying, the
-  notification cannot fall between a sleeper's check and its wait.
+  acquire-release `fetch_add(0)`, and notifies if it is nonzero. Either the
+  sleeper sees the changed state after raising `parked`, or the waker sees
+  `parked` (both are read-modify-writes of one atomic, so the argument needs only
+  its modification order and release sequences, not a total order of SeqCst
+  accesses, which `loom` does not model).
+* A notification must not be lost between a sleeper's check and its sleep. A
+  `SlotParker` has one sleeper, the worker of its slot, which sleeps in
+  `std::thread::park`: an `unpark` in that window leaves its token, and the `park`
+  returns at once. **So a leader never waits for a member it wakes**, also when the
+  member is descheduled in that window. (`unpark` is an atomic swap and a system call
+  on Linux, macOS and Windows; on a Unix without futexes `std` uses a mutex.) A
+  `Parker` has many sleepers on a condition variable, which keeps no token: they
+  check under a lock, and the waker takes and drops it before `notify_all`, so it
+  waits for a sleeper that is in the window.
+* A wake can leave a token on a member that was just leaving its park. The next
+  `park` on that thread returns early, which the contract of `std::thread::park`
+  allows at any time; the crate's own two parks (`SlotParker`, `Latch`) re-check.
 * With nobody asleep a wake costs one uncontended atomic read-modify-write.
   Spurious wake-ups loop. Which parker each wait uses, and when it sleeps, is
   in [`waiting.md`](waiting.md).
@@ -622,7 +632,8 @@ section after section, each paying a wake latency (+4.7 to 5.5 % on QR 256 at 8 
 threads after a gap of 20 ms, evo2).
 
 * The leader advances the `wake_gen` of each of its members' slots and wakes its
-  parker. No section is published, nobody is joined, and no affinity call is made. The
+  parker. No section is published, nobody is joined, and no lock is taken that a member
+  can hold, so nothing here waits for a member. The
   wakes overlap the leader's work before its first sections.
 * A member notes `wake_gen` when a wait episode begins, and its park ends once the
   value differs. It then begins a new episode: spin, yields, sleep. So a member that the
@@ -634,17 +645,25 @@ threads after a gap of 20 ms, evo2).
   its own members' parkers and writes nothing, so a narrow token beside sleeping members
   does not disturb its spinning ones.
 * An oversubscribed scope wakes nobody: its members would sleep again after 100 polls,
-  and take CPU from the participants until then.
+  and take CPU from the participants until then. Whether the scope is oversubscribed is
+  decided when a root scope opens (`Team::exec`'s token), from the CPU set of the thread
+  that opens it. Scopes of `reborrow`s, narrower tokens and children inherit the answer;
+  they do not look at the mask of the thread they open on.
+* The pre-wake makes no affinity call, and on the `Team`'s own thread neither does the
+  rest of the scope's opening. A token that was carried to another thread is different:
+  nothing holds a pin for it there, so the scope pins that thread for its own duration
+  (`pin::home_pin`), two `sched_setaffinity` calls.
 * `fork`, `for_ranges` and `broadcast` outside a team scope do not pre-wake: they publish
   to all the members they use at once.
 
-The handshake is the small `Parker` type in `src/park.rs`, built on a `sync`
+The handshakes are the small types `SlotParker` and `Parker` in `src/park.rs`, built on a `sync`
 shim (`std`, or `loom` under `--cfg loom`), and checked three ways:
 
-* **Model check.** `tests/loom_park.rs` runs the real `Parker` under `loom` with
+* **Model check.** `tests/loom_park.rs` runs the real types under `loom` with
   one leader and two members: a published section, a released reservation, a
   member that parks twice, and per-slot parkers; the pre-wake (`WakeGen`) against
-  members entering their park, against the section it announces and against a release;
+  members entering their park, against the section it announces, against a release, and
+  repeated from two threads at once; a token left by a wake against the `Latch`;
   and the exact join and barrier
   code (`Completion`, `Barrier`): a leader asleep in a join, consecutive
   barrier rounds, and a cancellation waking a sleeper. It also runs the
@@ -653,16 +672,17 @@ shim (`std`, or `loom` under `--cfg loom`), and checked three ways:
   latch at once (a lost wake-up only: the model still passes with relaxed
   accesses to the flag, so the ordering rests on `Latch::set`'s Release store
   pairing with `Latch::wait`'s Acquire load, which the model does not check).
-  The `Parker`'s correctness argument therefore uses only
+  The correctness argument of the parkers therefore uses only
   what loom models (modification order and release sequences of `parked`). CI job `loom`:
   `RUSTFLAGS="--cfg loom" cargo test --release --test loom_park`.
 * **Forced interleavings.** With the feature `test-hooks`, `test_hooks` lets a
-  test pause the member between raising `parked` and taking the lock, between its
-  re-check and its wait, and the leader between the state change and reading
+  test pause the member before and after it raises `parked`, between its
+  re-check and its sleep, and the leader between the state change and reading
   `parked` (`tests/team_hooks.rs`). Deliberate breakages (`Mutation`: the member
-  skips its re-check, the leader skips the lock handoff) must stall in exactly
+  skips its re-check, its sleep drops the token of a wake) must stall in exactly
   these interleavings, which shows the scenarios can see a lost wake-up; the real
-  protocol completes them in well under a second. The hooks cost nothing when the
+  protocol completes them in well under a second. A scope also has to open and end
+  while a member is stopped between its re-check and its sleep. The hooks cost nothing when the
   feature is off.
 * Every team test has a watchdog that aborts the process when the test body
   stalls.
@@ -868,6 +888,16 @@ own mask; the **leader** path (`TeamExec::external`) sets the leader's mask to
 * **Where nothing was placed** (pinning off, a team of one, `|S|` smaller than
   the team, a non-Linux target, a thread that does not lead a placed scope) it
   is a plain call to `f`.
+* **Only the scope's own placement is widened, and only while it lasts.** Every
+  leader pin has an id (`pin::Owner`: the `Team`'s, or a fresh one per
+  `pin::LeaderPin`), and a `TeamExec` carries the id of the pin it stands on. On
+  the thread of a placed `Team`, `external` on a serial scope, or on a scope of
+  another pool that was not placed, is a plain call: the `Team`'s pin is not
+  that scope's to change. And `f` may release a `Team`, which gives the thread its
+  set back; the guard of `external` then finds its placement gone and leaves the mask
+  alone, as narrowing it again would leave a pin with no owner. For the same reason
+  the end of a scope's pin does not bring back the placement of a `Team` that was
+  released under it; it gives the thread that team's `S`.
 * **The default path takes no vendor call** and so pays nothing: a scope that
   only runs sections has the leader on `S[0]` from entry to exit.
 * **The members are not lent.** They stay reserved on `S[1..]`, so the vendor

@@ -35,13 +35,19 @@ All notable changes to `threadteam` are recorded here. The format follows
   nobody. Change the granularity by splitting the budget.
 - **`Exec::team` on a `Team`'s token wakes the token's sleeping members without waiting for them (#154).** The pin
   section of a whole-team scope woke them before. Without either, the narrow first sections of a blocked factorization
-  after a pause woke them one section after another. It makes no affinity call and publishes no section; with nobody
-  asleep it is one atomic load. An oversubscribed scope wakes nobody.
-- **`Exec::external` on a `Team`'s token costs below 1 us more per call, and `TeamExec::external` 4 to 5 us less
-  (#154).** Each member lent by `Exec::external` takes its own mask for the call and its CPU again after it. Medians with
-  an empty callback and a fresh token per call (`benches/pin_once.rs -- external`, Ryzen AI 9 HX 470):
+  after a pause woke them one section after another. The wake publishes no section, joins nobody and takes no lock that a
+  member can hold; with nobody asleep it is one atomic load. It makes no affinity call, and on the thread that made the
+  `Team` neither does the rest of the opening; a token used on another thread pins that thread for the scope, which is two
+  calls. An oversubscribed scope wakes nobody; that is decided when the root scope opens, and reborrowed, narrower and
+  child tokens inherit it.
+- **`TeamExec::external` widens only the placement its own scope stands on (#154).** On the thread of a placed `Team`, a
+  serial scope (`Exec::serial().team(..)`), or a scope of another pool that was not placed, widened the `Team`'s leader
+  before. It is now a plain call, which runs on the leader's one CPU. Call `external` on a scope of the `Team`'s own token.
+- **`Exec::external` on a `Team`'s token costs more per call, and `TeamExec::external` less (#154).** Each member lent by
+  `Exec::external` takes its own mask for the call and its CPU again after it. Measured on one host, not bounds: medians
+  with an empty callback and a fresh token per call (`benches/pin_once.rs -- external`, Ryzen AI 9 HX 470):
   `Exec::external` 2.48 -> 2.70 us at 4 threads (within the noise) and 1.97 -> 2.66 us at 8; a team scope with one
-  `TeamExec::external` 6.06 -> 2.17 us at 4 threads and 7.48 -> 2.18 us at 8. The known library caller of the first is
+  `TeamExec::external` 6.06 -> 2.17 us at 4 threads (3.89 us less) and 7.48 -> 2.18 us at 8 (5.30 us less). The known library caller of the first is
   `fftw_region` in `tenferro-fft`, for threaded FFTW plans on a team token: it makes two calls per transformed axis (plan
   and execute), so about 0.4 us more per one-dimensional FFT at 4 threads and 1.4 us at 8.
 
@@ -58,6 +64,9 @@ All notable changes to `threadteam` are recorded here. The format follows
 - **A worker that waits inside a plain `fork`, `for_ranges` or `broadcast`, or in the callback of `Exec::external`, joins
   no team (#154).** It could be claimed there, and the call then returned only after that team ended. An acquisition that
   counted on such a worker returns `Refused::Unavailable`.
+- **A leader no longer waits for a member that is on its way to sleep (#154).** Publishing a section, lending and
+  releasing members took a mutex that the member holds between its last check and its sleep, so a member descheduled there
+  held up the leader. A member now sleeps in `std::thread::park`.
 - **`PoolBuilder::acquire_timeout(Duration::MAX)` no longer panics in an acquisition**, which left members reserved.
 - **A `Pool` built by a placed leader starts its workers on the leader's whole CPU set**, not on its one CPU.
 

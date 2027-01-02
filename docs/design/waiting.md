@@ -61,11 +61,11 @@ Every wait is an episode of three phases.
 
 1. **Spin.** Poll the condition with one PAUSE (YIELD on aarch64) per poll, for at most `spin_polls` polls. The budget is a count, so it is consumed only while the waiter runs.
 2. **Yield.** Then `yield_now` between polls, for at most `YIELD_POLLS = 16` polls. A peer queued on the same CPU then gets the CPU without paying a futex round trip.
-3. **Sleep.** Then sleep on a `Parker`, until the condition changes or the episode is ended for that waiter.
+3. **Sleep.** Then sleep on a parker, until the condition changes or the episode is ended for that waiter.
 
 | wait | condition | sleeps on |
 | --- | --- | --- |
-| reserved member | `gen` changed, the reservation ended, the member was lent, or a team scope opened while members slept (`wake_gen`; [`placement.md`](placement.md), "Pre-wake": the member begins a new episode) | its slot's `Parker` (unchanged: the leader wakes only the slots it changed) |
+| reserved member | `gen` changed, the reservation ended, the member was lent, or a team scope opened while members slept (`wake_gen`; [`placement.md`](placement.md), "Pre-wake": the member begins a new episode) | its slot's `SlotParker` (`thread::park`; the leader wakes only the slots it changed, and never waits for the member) |
 | leader in `join` | `remaining == 0` | the pool's `sync` `Parker`, woken by the member that brings `remaining` to 0 (in a two-level section, the member that brings its group's counter and then `remaining` to 0; [`placement.md`](placement.md), "Dispatch") |
 | participant in `barrier` | `epoch` changed, or the section was cancelled | the pool's `sync` `Parker`, woken by the last arrival and by `fail` |
 | unreserved `IDLE` member (after a scoped `Exec::team` ended) | claimed, released, `idle_spin` elapsed, **or the episode's spin and yields spent** | returns to Rayon (whose idle worker sleeps after 33 rounds); a team released between calls no longer keeps its members polling for the whole `idle_spin`, and no longer yields on every poll after 2^14 PAUSEs |

@@ -1595,15 +1595,18 @@ impl<'p> Exec<'p> {
     /// participants stay where the `Team` put them when it was made, whatever the
     /// token's budget. A vendor call from the leader goes through
     /// [`TeamExec::external`], which widens its mask for that call. If one of the
-    /// token's members sleeps, the call wakes them all and does not wait for them,
+    /// token's members sleeps, the call wakes them all and does not wait for them
+    /// (no section, no join, no lock that a member can hold),
     /// so that they are awake when the first sections come. A member that the
     /// scope never uses then spins for one wait and sleeps again. An
-    /// oversubscribed scope wakes nobody.
+    /// oversubscribed scope wakes nobody. On a thread other than the one that made
+    /// the `Team`, the call pins the calling thread for the scope, inside the mask it
+    /// has.
     ///
-    /// Whether or not pinning is on, it records whether the scope is
+    /// Whether or not pinning is on, a root scope records whether it is
     /// *oversubscribed* (more participants than CPUs in the mask), which decides
-    /// how the members park and how a joining leader waits. See the design
-    /// record.
+    /// how the members park and how a joining leader waits. Scopes of reborrowed,
+    /// narrower and child tokens inherit that answer. See the design record.
     ///
     /// # Errors
     ///

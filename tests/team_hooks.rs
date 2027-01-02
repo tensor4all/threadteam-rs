@@ -321,7 +321,7 @@ fn a_scope_opens_while_a_member_is_stopped_on_its_way_to_sleep() {
         team.exec(2)
             .team(|_| {})
             .expect("a team token opens its scope");
-        done_tx.send(()).unwrap();
+        let _ = done_tx.send(()); // nobody receives it when the scope waited
         waited.join().unwrap()
     });
     assert!(opened, "the scope waited for the member");

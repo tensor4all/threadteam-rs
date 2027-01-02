@@ -410,6 +410,8 @@ fn team_external_is_a_plain_call_where_nothing_was_placed() {
 /// A `Team` released inside the `external` of a scope that is not its own gives
 /// the caller its set back for good: a serial scope neither widens the team's
 /// placement nor puts it back when its call ends, on return or on unwind.
+/// Other code has widened the leader to two CPUs, so the call is not confined to
+/// one, which a debug build refuses.
 #[test]
 fn a_team_released_in_a_foreign_external_gives_the_caller_its_set_back() {
     use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -423,6 +425,7 @@ fn a_team_released_in_a_foreign_external_gives_the_caller_its_set_back() {
         let team = builder(2, true).build().unwrap().into_team(2);
         let team = team.expect("an idle pool on a thread that leads no team");
         assert_eq!(own_cpus(), set[..1], "into_team pins the leader");
+        assert!(set_own_cpus(&set[..2]));
         team
     };
     for unwinds in [false, true] {
@@ -431,7 +434,7 @@ fn a_team_released_in_a_foreign_external_gives_the_caller_its_set_back() {
             Exec::serial()
                 .team(|mut scope| {
                     scope.external(|| {
-                        assert_eq!(own_cpus(), set[..1], "not this scope's to widen");
+                        assert_eq!(own_cpus(), set[..2], "not this scope's to widen");
                         drop(team);
                         assert_eq!(own_cpus(), set, "the release restores the set");
                         assert!(!unwinds, "a vendor call panics");
@@ -457,6 +460,62 @@ fn a_team_released_in_a_foreign_external_gives_the_caller_its_set_back() {
     }));
     assert!(r.is_err());
     assert_eq!(own_cpus(), set, "after an unwind that released the team");
+}
+
+/// `widenable` says whether `external` widens: on a scope of the team's own token,
+/// not on a serial scope, a token of another thread or an unplaced thread. Where the
+/// team's placement confines a serial scope's call to one CPU, a debug build panics.
+#[test]
+fn widenable_tells_which_scope_external_widens() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let _w = watchdog();
+    let set = own_cpus();
+    if set.len() < 2 {
+        eprintln!("skipped: need at least 2 allowed CPUs");
+        return;
+    }
+    let serial = || Exec::serial().team(|t| t.widenable()).unwrap();
+    let serial_external = || {
+        let call = || Exec::serial().team(|mut t| t.external(own_cpus)).unwrap();
+        catch_unwind(AssertUnwindSafe(call))
+    };
+    assert!(!serial(), "an unplaced thread");
+    assert_eq!(serial_external().expect("no placement, no panic"), set);
+
+    let team = builder(2, true).build().unwrap().into_team(2);
+    let team = team.expect("an idle pool on a thread that leads no team");
+    for budget in [1, 2] {
+        team.exec(budget)
+            .team(|mut t| {
+                assert!(t.widenable() && t.reborrow().widenable());
+                assert_eq!(t.external(own_cpus), set, "budget {budget}");
+                t.external(|| {
+                    assert!(!serial(), "the placement is not the serial scope's");
+                    let inside = serial_external().expect("the leader is wide here");
+                    assert_eq!(inside, set);
+                });
+                assert!(t.widenable(), "again after the call");
+                std::thread::scope(|s| {
+                    let t = &t;
+                    let elsewhere = s.spawn(move || t.widenable()).join().unwrap();
+                    assert!(!elsewhere, "the placement is the leader's");
+                });
+            })
+            .expect("a team token opens its scope");
+    }
+    assert!(!serial(), "a serial scope on the team's leader");
+    let confined = serial_external();
+    assert_eq!(
+        confined.is_err(),
+        cfg!(debug_assertions),
+        "a debug build, and only that, refuses the call"
+    );
+    if let Ok(cpus) = confined {
+        assert_eq!(cpus, set[..1], "a plain call on the leader's CPU");
+    }
+    assert_eq!(own_cpus(), set[..1], "the placement is untouched");
+    drop(team);
+    assert_eq!(own_cpus(), set);
 }
 
 /// A `Team` released while the scope of another pool has its thread pinned: the

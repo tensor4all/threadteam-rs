@@ -7,7 +7,8 @@
 //!
 //! * [`SlotParker`]: the one member that owns a slot waits for its leader (a
 //!   generation, a reservation state, the lent flag). It sleeps in
-//!   `std::thread::park`, and a wake takes no lock.
+//!   `std::thread::park`, and a wake takes no lock (on a Unix without futexes
+//!   `std` uses a mutex in `unpark`).
 //! * [`Parker`]: any number of threads wait for a section (its join, its
 //!   barrier). They sleep on a condition variable.
 //!

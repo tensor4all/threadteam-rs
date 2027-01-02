@@ -478,7 +478,16 @@ impl<'team> TeamExec<'team> {
     ///   scope of another pool that was not placed, on the thread of a placed
     ///   `Team` is a plain call to `f` too: **`f` then runs on the leader's one
     ///   CPU**. Call `external` on a scope of the `Team`'s own token instead.
+    ///   [`widenable`](Self::widenable) tells the two apart.
     /// * When `f` ends that placement, the thread keeps the mask it got back.
+    ///
+    /// # Panics
+    ///
+    /// With `debug_assertions` on, before `f` runs, when the calling thread is on
+    /// one CPU because of a placement that is not this scope's (the case above). It
+    /// does not panic on a thread that nobody placed, nor inside the `external` of
+    /// the scope that owns the placement, where the thread is wide already. Without
+    /// `debug_assertions` the call is made on the one CPU.
     ///
     /// # Examples
     ///
@@ -497,8 +506,34 @@ impl<'team> TeamExec<'team> {
     ///     team.external(|| team.reborrow().run(|_, _| {}));
     /// }).unwrap();
     /// ```
+    #[track_caller]
     pub fn external<R>(&mut self, f: impl FnOnce() -> R) -> R {
         crate::pin::widened(self.owner, f)
+    }
+
+    /// Whether [`external`](Self::external) would widen the calling thread now: this
+    /// scope stands on the placement the thread has.
+    ///
+    /// `false` means that `external` is a plain call. That is harmless on a thread
+    /// that nobody placed. On the leader of a placed [`Team`](crate::Team) it means
+    /// that this is not a scope of the `Team`'s own token (a serial scope, say), and
+    /// a vendor call runs on the leader's one CPU, unless it is made inside the
+    /// `external` of a scope that is. It is `false` too on a member
+    /// that leads a child of [`split`](Self::split) or [`fork`](Self::fork), and off
+    /// Linux.
+    ///
+    /// One thread-local read: no system call, no panic. It cannot foresee that the
+    /// system refuses the wider mask.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use threadteam::Exec;
+    /// // A serial scope stands on no placement.
+    /// assert!(!Exec::serial().team(|team| team.widenable()).unwrap());
+    /// ```
+    pub fn widenable(&self) -> bool {
+        crate::pin::widens(self.owner)
     }
 
     /// Runs `f(index, size)` on every participant at once and returns when

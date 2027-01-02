@@ -11,7 +11,8 @@ All notable changes to `threadteam` are recorded here. The format follows
 
 - **A `Team` pins every participant once, when it is made (#154):** `Pool::into_team` pins the calling thread (the
   leader) and the members, checks the result, and the placement stays for the life of the `Team`. A fresh token per
-  operation makes no `sched_setaffinity` (two before, and one more per member for a whole-team scope). The caller's
+  operation makes no `sched_setaffinity` on that thread (two before, and one more per member for a whole-team scope); a
+  token used on another thread can take a temporary pin there, for a section or a scope. The caller's
   original mask comes back when the `Team` is released, also on unwind, and no longer between tokens: **threads, vendor
   thread pools and child processes the leader starts meanwhile inherit one CPU** unless `TeamExec::external` starts
   them.
@@ -37,12 +38,15 @@ All notable changes to `threadteam` are recorded here. The format follows
   section of a whole-team scope woke them before. Without either, the narrow first sections of a blocked factorization
   after a pause woke them one section after another. The wake publishes no section, joins nobody and takes no lock that a
   member can hold; with nobody asleep it is one atomic load. It makes no affinity call, and on the thread that made the
-  `Team` neither does the rest of the opening; a token used on another thread pins that thread for the scope, which is two
-  calls. An oversubscribed scope wakes nobody; that is decided when the root scope opens, and reborrowed, narrower and
+  `Team` neither does the rest of the opening; a token used on another thread can pin that thread for the scope, which is
+  two calls. An oversubscribed scope wakes nobody; that is decided when the root scope opens, and reborrowed, narrower and
   child tokens inherit it.
 - **`TeamExec::external` widens only the placement its own scope stands on (#154).** On the thread of a placed `Team`, a
   serial scope (`Exec::serial().team(..)`), or a scope of another pool that was not placed, widened the `Team`'s leader
   before. It is now a plain call, which runs on the leader's one CPU. Call `external` on a scope of the `Team`'s own token.
+  With `debug_assertions` on, a call that another placement confines to one CPU panics before the callback.
+- **New public method `TeamExec::widenable(&self) -> bool` (#154):** whether `TeamExec::external` would widen the calling
+  thread now, that is, whether the scope stands on the thread's placement. One thread-local read; it never panics.
 - **`Exec::external` on a `Team`'s token costs more per call, and `TeamExec::external` less (#154).** Each member lent by
   `Exec::external` takes its own mask for the call and its CPU again after it. Measured on one host, not bounds: medians
   with an empty callback and a fresh token per call (`benches/pin_once.rs -- external`, Ryzen AI 9 HX 470):
